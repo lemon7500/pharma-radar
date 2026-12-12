@@ -72,7 +72,7 @@ export function StarButton({ item, size = 26, className = "" }: { item: Pick<Fee
           publishedAt: item.publishedAt, score: item.score, aiSelected: item.selected,
           ...(item.publicationTime?.precision === "day" ? {publishedDate:item.publicationTime.date} : {}),
           ...(item.publicationTime ? {publicationTime:item.publicationTime} : {}),
-        });
+        }, !on);
         setSaveError(added === "limit" ? "limit" : added === null ? "storage" : null);
         if (added === true) setPulse((p) => p + 1);
       }}
@@ -84,7 +84,7 @@ export function StarButton({ item, size = 26, className = "" }: { item: Pick<Fee
       </span>
     </button>
     {saveError && <div role="alert" className="fixed bottom-[calc(80px+env(safe-area-inset-bottom))] left-4 right-4 z-[70] mx-auto flex max-w-md items-center gap-3 rounded-tile border border-line bg-surface px-4 py-3 text-[13px] text-hot shadow-[var(--shadow-pop)] lg:bottom-6">
-      <div className="flex-1">{saveError === "limit" ? <><p>阅读清单已达 {STARRED_LIMIT} 条上限，这条未添加，已有收藏已保留。可先导出备份，再移除不需要的收藏后添加。</p><Link to="/starred" className="relative z-10 inline-flex min-h-11 items-center underline underline-offset-4">管理阅读清单 →</Link></> : <p>浏览器存储已满或不可用，收藏状态未能保存。请检查浏览器存储后重试。</p>}</div>
+      <div className="flex-1">{saveError === "limit" ? <><p>阅读清单已达 {STARRED_LIMIT} 条上限，这条未添加，已有收藏已保留。可先导出备份，再移除不需要的收藏后添加。</p><Link to="/starred" className="relative z-10 inline-flex min-h-11 items-center underline underline-offset-4">管理阅读清单 →</Link></> : <p>收藏未能保存，请在阅读清单检查原有记录和浏览器存储。</p>}</div>
       <button type="button" aria-label="关闭收藏错误提示" onClick={() => setSaveError(null)} className="min-h-11 min-w-11 shrink-0 px-2">关闭</button>
     </div>}</>
   );
