@@ -8,7 +8,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import "react-dom";
 import "react/jsx-runtime";
-import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
+import { createMemoryRouter, MemoryRouter, Outlet, RouterProvider } from "react-router";
 import { transformSync } from "rolldown/utils";
 import { FACET_GROUPS } from "@aihot/contracts/research";
 import type { PoolResponse } from "@aihot/contracts/site";
@@ -38,7 +38,7 @@ const hooks = registerHooks({
 });
 after(() => hooks.deregister());
 const { loader, default: AllPage, SearchBusy } = await import("../app/routes/all.tsx");
-const { PageLoadError, currentPageRetryHref } = await import("../app/components/ui/PageLoadError.tsx");
+const { PageLoadError, currentPageRetryHref, restoreRetryAnchor } = await import("../app/components/ui/PageLoadError.tsx");
 const { ErrorBoundary } = await import("../app/root.tsx");
 
 const pool = (q: string): PoolResponse => ({
@@ -112,6 +112,66 @@ test("a busy API response redirects to a recovery page whose retry executes the 
     const hostile = renderToStaticMarkup(createElement(MemoryRouter, { initialEntries: ["/all/search-busy?retry=" + encodeURIComponent("//outside.example/all")] }, createElement(SearchBusy)));
     assert.ok(!hostile.includes("outside.example")); assert.ok(hostile.includes('href="/all"'));
   } finally { globalThis.fetch = original; }
+});
+
+test("restricted history access cannot interrupt a successfully loaded detail", () => {
+  const denied = () => { throw new Error("unavailable"); };
+  for (const view of [{ get history() { return denied(); } }, { history: { get state() { return denied(); } } }]) {
+    assert.doesNotThrow(() => restoreRetryAnchor(view as unknown as Window));
+  }
+});
+
+test("fragment recovery runs once after an explicit retry and respects the current history entry", () => {
+  for (const mode of ["outside", "seen", "scrolled", "different", "missing", "denied", "ordinary", "invalid"]) {
+    const calls: string[] = [];
+    const hash = mode === "invalid" ? "#with space" : "#research-citation";
+    const entry = { idx: 2, key: "paper", usr: { source: "library" } };
+    const history = {
+      state: mode === "ordinary" ? entry : { ...entry, retryAnchor: hash },
+      replaceState(state: typeof entry) { if (mode === "denied") throw Error("unavailable"); this.state = state; },
+    };
+    const view = { history, location: { hash: mode === "different" ? "#research-object" : hash },
+      scrollY: mode === "scrolled" ? 200 : 0, innerHeight: 840,
+      document: { getElementById(id: string) {
+        if (mode === "missing") return null;
+        return { getBoundingClientRect: () => ({ top: mode === "seen" ? 200 : 1000 }), scrollIntoView: () => calls.push(id) };
+      } },
+    } as unknown as Window;
+    restoreRetryAnchor(view);
+    restoreRetryAnchor(view);
+    assert.deepEqual(calls, mode === "outside" ? ["research-citation"] : [], mode);
+    if (mode !== "denied") assert.deepEqual(history.state, entry);
+  }
+});
+
+test("an item error stays under the library shell, keeps its safe fragment and distinguishes 503 from 404", async () => {
+  const itemRoute = await import("../app/routes/item.tsx");
+  const href = "/items/test?context=record#research-citation";
+  assert.equal(currentPageRetryHref("/items/test", "?context=record", "#research-citation"), href);
+  for (const bad of ["//other.test", "#bad\n", "?#test", "#a b"]) {
+    assert.equal(currentPageRetryHref("/items/test", "?context=record", bad), "/items/test?context=record");
+  }
+  assert.equal(currentPageRetryHref("//other.test", "", "#research-citation"), "/");
+  for (const status of [503, 404]) {
+    const router = createMemoryRouter([{
+      id: "shell", Component: () => createElement("main", { id: "retained-shell" }, createElement(Outlet)),
+      ErrorBoundary: () => createElement("main", null, "lost shell"),
+      children: [{ path: "/items/:id", id: "paper", ErrorBoundary: itemRoute.ErrorBoundary,
+        loader: () => { throw new Response("fixture", { status }); } }],
+    }], { initialEntries: [href] });
+    try {
+      await idle(router);
+      const html = render(router);
+      assert.ok(html.includes("retained-shell"));
+      assert.equal(html.includes("重新加载此页"), status === 503);
+      assert.equal(html.includes("内容已不再公开"), status === 404);
+      if (status === 503) assert.ok(html.includes('href="/items/test?context=record"'));
+      assert.ok(!html.includes("fixture"));
+      const tags = itemRoute.meta({ error: router.state.errors?.paper, loaderData: undefined } as Parameters<typeof itemRoute.meta>[0]);
+      assert.match(JSON.stringify(tags), status === 503 ? /暂时无法加载/ : /内容不存在/);
+      assert.match(JSON.stringify(tags), /noindex/);
+    } finally { router.dispose(); }
+  }
 });
 
 test("temporary failures render a same-page reload link usable without JavaScript while 404s do not encourage retries", () => {

@@ -1,11 +1,45 @@
+import type { MouseEvent } from "react";
 import { Link } from "react-router";
 import { RingMark } from "../Logo";
 import { buttonClass } from "./Controls";
 
-export function currentPageRetryHref(pathname: string, search: string) {
+export function currentPageRetryHref(pathname: string, search: string, hash = "") {
   if (!pathname.startsWith("/") || pathname.startsWith("//") || /[\\?#\u0000-\u0020]/.test(pathname)) return "/";
   if ((search && !search.startsWith("?")) || /[#\u0000-\u0020]/.test(search)) return pathname;
-  return pathname + search;
+  // Keep in-page document anchors without accepting arbitrary URL syntax.
+  return pathname + search + (/^#[A-Za-z][A-Za-z0-9_-]*$/.test(hash) ? hash : "");
+}
+
+// A link to the current fragment can otherwise leave the reader on the failed document.
+function reloadCurrentAnchor(event: MouseEvent<HTMLAnchorElement>) {
+  if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const link = event.currentTarget;
+  if (!link.hash || link.href !== window.location.href) return;
+  event.preventDefault();
+  // A reload can restore the error page's scroll offset instead of following the
+  // fragment. Keep a one-use hint on this history entry, never in site storage.
+  try {
+    history.replaceState({ ...history.state, retryAnchor: link.hash }, "");
+  } catch { /* A restricted history API must not prevent a real reload. */ }
+  window.location.reload();
+}
+
+export function restoreRetryAnchor(view: Window = window) {
+  let retryAnchor: string;
+  try {
+    const { history } = view;
+    const state = history.state;
+    if (typeof state?.retryAnchor !== "string") return;
+    const { retryAnchor: fragment, ...rest } = state;
+    retryAnchor = fragment;
+    history.replaceState(rest, "");
+  } catch { return; }
+  const { location, document, scrollY, innerHeight } = view;
+  if (retryAnchor !== location.hash || !/^#[A-Za-z][A-Za-z0-9_-]*$/.test(retryAnchor)) return;
+  const target = document.getElementById(retryAnchor.slice(1));
+  if (target && scrollY === 0 && target.getBoundingClientRect().top >= innerHeight - 48) {
+    target.scrollIntoView({ block: "start", behavior: "instant" });
+  }
 }
 
 export function PageLoadError({ status, retryHref }: { status: number; retryHref: string }) {
@@ -19,7 +53,7 @@ export function PageLoadError({ status, retryHref }: { status: number; retryHref
         {notFound ? "你访问的页面不存在，或内容已不再公开。" : "本页暂时无法加载，请稍后重新加载此页。保存在当前浏览器的收藏不会因服务加载失败而被删除。"}
       </p>
       <div className="mt-6 flex flex-wrap justify-center gap-2.5">
-        {!notFound && <Link to={retryHref} reloadDocument className={buttonClass("primary")}>重新加载此页</Link>}
+        {!notFound && <Link to={retryHref} reloadDocument onClick={reloadCurrentAnchor} className={buttonClass("primary")}>重新加载此页</Link>}
         <Link to="/" className={buttonClass(notFound ? "primary" : "secondary")}>回到导读</Link>
         <Link to="/all" className={buttonClass("secondary")}>浏览资料库</Link>
       </div>
