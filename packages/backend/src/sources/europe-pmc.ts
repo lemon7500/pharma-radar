@@ -23,6 +23,8 @@ function pageUrl(source: SourceRow, query: string, cursor: string): string {
  */
 export async function fetchEuropePmc(source: SourceRow, options: {
   now?: number; read?: (url: string) => Promise<Record<string, any>>;
+  /** One-based request ordinal for this run, never the cursor or the URL. */
+  onRequest?: (ordinal: number) => void;
 } = {}): Promise<{ candidates: Candidate[]; cursor: EuropePmcCursor; detail: Record<string, unknown> }> {
   const now = options.now ?? Date.now(), today = day(now), from = day(now - 7 * 86_400_000);
   const queryKey = europePmcQuery(String(source.config.url), "DATE_FROM", "DATE_TO");
@@ -41,8 +43,10 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   let pages = 0, seen = 0;
   const candidates: Candidate[] = [];
   const fetchPage = async (query: string, cursor: string) => {
-    const data = await read(pageUrl(source, query, cursor)); pages++;
-    if (!Array.isArray(data.resultList?.result)) throw new FetchError("Europe PMC missing result list");
+    const url = pageUrl(source, query, cursor);
+    options.onRequest?.(pages + 1);
+    const data = await read(url); pages++;
+    if (!Array.isArray(data?.resultList?.result)) throw new FetchError("Europe PMC missing result list");
     const mapped = jsonListCandidates(source, data);
     if (mapped.length !== data.resultList.result.length) throw new FetchError("Europe PMC unmapped records; cursor retained");
     candidates.push(...mapped); seen += data.resultList.result.length;
