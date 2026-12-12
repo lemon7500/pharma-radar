@@ -3,6 +3,7 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { sql, closeDb } from "@aihot/backend/db";
 import { collectSource } from "@aihot/backend/sources/collect";
+import { sweepUnprocessed } from "@aihot/backend/jobs/content";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { FetchError } from "@aihot/backend/sources/types";
 
@@ -24,6 +25,7 @@ const cases = [
   [2, "缺少续页标记", () => ({ ...page(2), nextCursorMark: " " })],
   [2, "缺少续页标记", () => ({ ...page(2), nextCursorMark: fixture + 1 })],
   [2, "缺少续页标记", () => ({ hitCount: 32, nextCursorMark: "tail", resultList: { result: [] } })],
+  [3, "缺少续页标记", () => ({ ...page(3), nextCursorMark: fixture + 1 })],
   [1, "请求超时", () => { throw new DOMException(fixture, "TimeoutError"); }],
   [1, "连接超时", () => { throw new Error(fixture, { cause: Object.assign(new Error(fixture), { code: "UND_ERR_CONNECT_TIMEOUT" }) }); }],
   [1, "域名解析失败", () => { throw new Error(fixture, { cause: Object.assign(new Error(fixture), { code: "EAI_AGAIN" }) }); }],
@@ -87,6 +89,8 @@ test("Europe PMC resumes after a short page and accepts a full final page withou
   } });
   assert.equal(result.status, "ok");
   assert.deepEqual(cursors, ["*", "tail"]);
+  assert.equal(result.found, 16);
+  assert.equal(result.created, 16);
   const [saved] = await sql`SELECT cursor FROM sources WHERE id=${id}`;
   assert.deepEqual(saved!.cursor.europePmc.windows, []);
 });
@@ -106,16 +110,23 @@ test("Europe PMC rolls back cursor and last success when the success receipt is 
       RETURN NEW;
     END $$`);
   await sql.unsafe(`CREATE TRIGGER ${fn} BEFORE UPDATE ON fetch_runs FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
-  const empty = async () => ({ hitCount: 0, resultList: { result: [] } });
-  const failed = await collectSource(id, { europePmcRead: empty });
+  const item = { id: tag(), title: "Synthetic replay" };
+  const read = async () => ({ hitCount: "1", resultList: { result: [item] } });
+  const failed = await collectSource(id, { europePmcRead: read });
   assert.equal(failed.status, "failed");
   assert.equal(failed.error, "Europe PMC · 记录采集结果失败");
   const [row] = await sql`SELECT s.cursor, s.last_ok_at, s.fail_count, r.status FROM sources s
     JOIN fetch_runs r ON r.source_id=s.id WHERE s.id=${id}`;
   assert.deepEqual({ ...row }, { cursor: initial, last_ok_at: null, fail_count: 1, status: "failed" });
   await sql.unsafe(`DROP TRIGGER ${fn} ON fetch_runs`);
-  const retry = await collectSource(id, { europePmcRead: empty });
+  const retry = await collectSource(id, { europePmcRead: read });
   assert.equal(retry.status, "ok");
+  assert.equal(retry.created, 0);
+  assert.equal(retry.revised, 0);
+  const [counts] = await sql`SELECT count(DISTINCT a.id)::int AS articles, count(j.id)::int AS jobs
+    FROM articles a LEFT JOIN pgboss.job j ON j.data->>'articleId'=a.id
+    AND j.name IN ('content.analyze','content.extract-body') WHERE a.source_id=${id}`;
+  assert.deepEqual({ ...counts }, { articles: 1, jobs: 1 });
   const [after] = await sql`SELECT s.fail_count, s.last_ok_at IS NOT NULL AS recovered, r.status FROM sources s
     JOIN fetch_runs r ON r.source_id=s.id WHERE s.id=${id} AND r.status='ok'`;
   assert.deepEqual({ ...after }, { fail_count: 0, recovered: true, status: "ok" });
@@ -137,4 +148,37 @@ test("a stale Europe PMC failure cannot overwrite a newer successful source chec
   assert.deepEqual({ ...row }, { health: "ok", fail_count: 0, last_error: null, refreshed: true, delay: 10800 });
   const runs = await sql`SELECT status FROM fetch_runs WHERE source_id=${id} ORDER BY status::text`;
   assert.deepEqual(Array.from(runs, r => r.status), ["failed", "ok"]);
+});
+
+test("Europe PMC processing missed during enqueue is recoverable by the existing sweep", async t => {
+  const key = tag(), id = "safe-pmc-" + key, fn = "prevent_pmc_job_" + key;
+  await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes)
+    VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(config)},${sql.json(initial)},180)`;
+  t.after(async () => {
+    await sql.unsafe(`DROP TRIGGER IF EXISTS ${fn} ON articles`);
+    await sql.unsafe(`DROP FUNCTION IF EXISTS ${fn}()`);
+    await sql`UPDATE sources SET enabled=false WHERE id=${id}`;
+  });
+  await sql.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.source_id = '${id}' AND NEW.processing_queued_at IS NOT NULL THEN RAISE EXCEPTION 'synthetic queue write'; END IF;
+      RETURN NEW;
+    END $$`);
+  await sql.unsafe(`CREATE TRIGGER ${fn} BEFORE UPDATE OF processing_queued_at ON articles FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+  const item = { id: tag(), title: "Synthetic sweep" };
+  const read = async () => ({ hitCount: 1, resultList: { result: [item] } });
+  const result = await collectSource(id, { europePmcRead: read });
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, "Europe PMC · 入库与排队失败");
+  const [source] = await sql`SELECT cursor FROM sources WHERE id=${id}`;
+  assert.deepEqual(source!.cursor, initial);
+  await sql.unsafe(`DROP TRIGGER ${fn} ON articles`);
+  const jobs = async () => (await sql`SELECT j.id FROM pgboss.job j JOIN articles a ON j.data->>'articleId'=a.id
+    WHERE a.source_id=${id} AND j.name IN ('content.analyze','content.extract-body')`).length;
+  assert.equal(await jobs(), 0);
+  await sql`UPDATE articles SET created_at=now()-interval '5 minutes' WHERE source_id=${id}`;
+  await sweepUnprocessed();
+  assert.equal(await jobs(), 1);
+  assert.equal((await collectSource(id, { europePmcRead: read })).status, "ok");
+  assert.equal(await jobs(), 1);
 });

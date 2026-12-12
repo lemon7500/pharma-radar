@@ -151,6 +151,29 @@ test('Europe PMC caps at three pages, moves sorting into the query and continues
  const second=await fetchEuropePmc(saved,{now:Date.parse('2026-10-03T12:00:00Z'),read:async url=>{const u=new URL(url);secondRequests.push(u);return page(secondRequests.length*15,15,'continued'+secondRequests.length);}});
  assert.equal(secondRequests[0]!.searchParams.get('cursorMark'),'*');assert.equal(secondRequests[1]!.searchParams.get('cursorMark'),'cursor3');assert.match(secondRequests[1]!.searchParams.get('query')!,/2026-09-25 TO 2026-10-02/);assert.equal(second.cursor.windows.length,2);assert.equal(saved.cursor.europePmc.windows[0]!.cursor,'cursor3');
 });
+test('Europe PMC rejects a multi-run cursor cycle without mistaking the newest page for the saved window',async()=>{
+ const now=Date.parse('2026-10-02T12:00:00Z');
+ let n=0;
+ const first=await fetchEuropePmc(source,{now,read:async()=>page(++n*15,15,'private-token-'+n)});
+ const saved={...source,cursor:{europePmc:first.cursor}};
+ const before=JSON.stringify(saved.cursor);
+ assert.ok(!before.includes('private-token-1'));
+ const resumed=async(next:string)=>{
+  let count=0;
+  return fetchEuropePmc(saved,{now:now+86400000,read:async()=>{
+   count++;
+   if(count===1)return page(1,15,'private-token-1');
+   return page(count*15,15,count===2?next:'private-token-5');
+  }});
+ };
+ await assert.rejects(resumed('private-token-1'),/missing continuation cursor/);
+ assert.equal(JSON.stringify(saved.cursor),before);
+ const retry=await resumed('private-token-4');
+ assert.equal(retry.cursor.windows[0]!.cursor,'private-token-5');
+ assert.equal(retry.cursor.windows[0]!.read,75);
+ assert.equal(retry.cursor.windows[1]!.read,0);
+ assert.equal(JSON.stringify(saved.cursor),before);
+});
 test('pagination duplicates, empty tail, failures and source-query changes keep a safe resume position',async()=>{
  let count=0;
  const duplicate=await fetchEuropePmc(source,{now:Date.parse('2026-10-02'),read:async()=>{count++;return count<3?page(1,15,'cursor'+count,30):page(1,0,null,30);}});

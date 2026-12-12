@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 import { fetchJsonData, jsonListCandidates } from "./json-list.ts";
 
-interface Window { from: string; to: string; query: string; cursor: string; read: number; hitCount: number; }
+interface Window { from: string; to: string; query: string; cursor: string; read: number; hitCount: number; recentCursorHashes?: string[]; }
+const cursorHash = (cursor: string) => createHash("sha256").update(cursor).digest("hex");
 export interface EuropePmcCursor { version: 1; queryKey: string; windows: Window[]; queuedThrough: string; }
 const day = (time: number) => new Date(time).toISOString().slice(0, 10);
 const validDay = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v));
@@ -63,7 +65,14 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   const advance = (window: Window, result: Awaited<ReturnType<typeof fetchPage>>) => {
     window.read += result.count; window.hitCount = result.hitCount;
     if (!result.count || !result.next) state.windows.shift();
-    else window.cursor = result.next;
+    else {
+      // Detect cycles across runs without copying old raw tokens or mixing date windows.
+      const recent = Array.isArray(window.recentCursorHashes) ? window.recentCursorHashes.slice(-7) : [];
+      if (window.cursor !== "*") recent.push(cursorHash(window.cursor));
+      if (recent.includes(cursorHash(result.next))) throw new FetchError("Europe PMC missing continuation cursor");
+      window.recentCursorHashes = recent;
+      window.cursor = result.next;
+    }
   };
   const latestQuery = europePmcQuery(String(source.config.url), from, today);
   const latest = await fetchPage(latestQuery, "*");
