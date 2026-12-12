@@ -207,7 +207,8 @@
   ::selection {
     background: var(--selection);
   }
-  :focus-visible {
+  :focus-visible,
+  .publication-range input[type="date"]:focus-within {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
     border-radius: 6px;
@@ -784,7 +785,7 @@
 .publication-navigator p { font-size:10px; color:var(--ink-3); line-height:1.8; margin-top:14px; }
 .publication-range { display:flex; flex-wrap:wrap; align-items:end; gap:10px; font-size:11px; color:var(--ink-3); padding-top:14px; }
 .publication-range label { flex:1; min-width:0; }
-.publication-range input { display:block; width:100%; min-width:0; margin-top:6px; min-height:36px; border:1px solid var(--line-strong); background:var(--surface); color:var(--ink); border-radius:4px; padding:5px; font-size:11px; }
+.publication-range input { scroll-margin-block:4px; display:block; width:100%; min-width:0; margin-top:6px; min-height:36px; border:1px solid var(--line-strong); background:var(--surface); color:var(--ink); border-radius:4px; padding:5px; font-size:11px; }
 .publication-range button,.publication-range>a { display:inline-flex; align-items:center; min-height:36px; padding:6px 10px; border:1px solid var(--line-strong); border-radius:4px; cursor:pointer; }
 .publication-navigator .publication-range label { flex-basis:100%; }
 .library-layout { display:grid; grid-template-columns:190px minmax(0,1fr); gap:28px; }
