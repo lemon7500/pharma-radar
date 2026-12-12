@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Presence } from "../components/ui/Presence";
 import { pageMeta } from "../lib/seo";
-import { STARRED_LIMIT, exportBundle, importBundle, removeStar, useStarred, useReadSet, markRead, type ImportReport } from "../lib/local-state";
+import { backupParts, STARRED_LIMIT, IMPORT_MAX_CHARS, retryLocalReading, useReadingIssues, exportBundle, importBundle, removeStar, useStarred, useReadSet, markRead, type ImportReport } from "../lib/local-state";
 import { publicationTime, publicationLabel } from "@aihot/contracts/publication-time";
 import { fullDateTime, shortSourceName } from "../lib/format";
 import { IconBookmark, IconDownload, IconClose } from "../components/icons";
@@ -30,45 +30,85 @@ function reportText(r: ImportReport): string {
 export default function StarredPage() {
   const starred = useStarred();
   const read = useReadSet();
+  const issues = useReadingIssues();
+  const partial = !!(issues.read || issues.starred);
   const [sort,setSort] = useState("saved"); const [unread,setUnread] = useState(false);
   const timeOf = (s:typeof starred[number]) => s.publicationTime ?? publicationTime({publishedAt:s.publishedAt,research:s.publishedDate ? {bibliography:{publishedDate:s.publishedDate}} : null});
-  const visible = starred.filter(s => !unread || !read.has(s.id)).slice().sort((a,b) => {
+  const visible = starred.filter(s => issues.read || !unread || !read.has(s.id)).slice().sort((a,b) => {
     if(sort === "saved") return Date.parse(b.savedAt) - Date.parse(a.savedAt);
     const at = timeOf(a).date, bt = timeOf(b).date;
     if(!at || !bt) return at ? -1 : bt ? 1 : Date.parse(b.savedAt) - Date.parse(a.savedAt);
     return `${bt} ${timeOf(b).time || ""}`.localeCompare(`${at} ${timeOf(a).time || ""}`) || Date.parse(b.savedAt) - Date.parse(a.savedAt);
   });
   const [mounted, setMounted] = useState(false);
-  const [availability, setAvailability] = useState<Record<string, BookmarkAvailability>>({});
+  const [availability, setAvailability] = useState<Record<string, BookmarkAvailability>>(() => Object.create(null));
+  const [checking, setChecking] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [backup, setBackup] = useState<ReturnType<typeof backupParts> | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   useEffect(() => setMounted(true), []);
 
   const starredIds = starred.map((s) => s.id).join(",");
+  const unconfirmed = starred.filter(s => !Object.hasOwn(availability, s.id)).length;
+  // A retry must never re-enable an entry already confirmed as withdrawn.
+  const confirmed = useRef<Record<string, BookmarkAvailability>>(Object.create(null));
   useEffect(() => {
-    if (!mounted || !starredIds) return;
+    const ids = starredIds ? starredIds.split(",") : [];
+    const known: Record<string, BookmarkAvailability> = Object.create(null);
+    for (const id of ids) {
+      if (Object.hasOwn(confirmed.current, id)) known[id] = confirmed.current[id]!;
+    }
+    confirmed.current = known;
+    setAvailability(known);
+    const pending = ids.filter(id => !Object.hasOwn(known, id));
+    setChecking(pending.length > 0);
+    if (!pending.length) return;
     const controller = new AbortController();
-    loadBookmarkAvailability(starredIds.split(","), { signal: controller.signal })
-      .then((data) => { if (!controller.signal.aborted) setAvailability(data); });
+    loadBookmarkAvailability(pending, { signal: controller.signal }).then(data => {
+      if (controller.signal.aborted) return;
+      confirmed.current = Object.assign(Object.create(null), known, data);
+      setAvailability(confirmed.current);
+      setChecking(false);
+    });
     return () => controller.abort();
-  }, [mounted, starredIds]);
+  }, [starredIds, attempt]);
+
+  useEffect(() => { setBackup(null); }, [starred, read]);
+
+  const download = (text: string, suffix = "") => {
+    try {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+      a.download = `${SITE.mcpPrefix}-local-data${partial ? "-partial" : ""}-${new Date().toISOString().slice(0, 10)}${suffix}.json`;
+      try { a.click(); } finally { URL.revokeObjectURL(a.href); }
+    } catch {
+      setNotice({ kind: "error", text: "下载未完成，请检查浏览器下载设置后重试。" });
+    }
+  };
 
   const doExport = () => {
-    const blob = new Blob([JSON.stringify(exportBundle(), null, 2)], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `${SITE.mcpPrefix}-local-data-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    try {
+      const files = backupParts(exportBundle(partial));
+      if (!files.parts.length && !files.recovery) throw new Error("empty");
+      setNotice(partial ? { kind: "ok", text: "备份仅包含可读取的记录。请保留原来的浏览器数据和完整备份。" } : null);
+      if (files.parts.length === 1 && !files.recovery) download(files.parts[0]!);
+      else setBackup(files);
+    } catch {
+      retryLocalReading();
+      setNotice({ kind: "error", text: "导出未完成，请重新读取本机记录后重试。" });
+    }
   };
 
   const doImport = async (file: File | undefined) => {
     if (!file) return;
     try {
+      if (file.size > IMPORT_MAX_CHARS * 3 + 3) throw new Error("文件过大，请选择本站导出的备份文件。");
       const report = importBundle(await file.text());
-      setNotice({ kind: report.readFailed ? "error" : "ok", text: `导入完成：${reportText(report)}` });
+      setNotice({ kind: report.readFailed ? "error" : "ok", text: reportText(report) });
     } catch (e) {
-      setNotice({ kind: "error", text: e instanceof Error ? e.message : "导入失败" });
+      retryLocalReading();
+      setNotice({ kind: "error", text: e instanceof Error && !(e instanceof DOMException) ? e.message : "文件读取失败，请选择可读取的备份文件。" });
     }
   };
 
@@ -84,17 +124,50 @@ export default function StarredPage() {
           <button type="button" onClick={() => fileRef.current?.click()} className={action}>
             导入文件
           </button>
-          {mounted && starred.length > 0 && (
+          {mounted && (starred.length > 0 || read.size > 0) && (
             <button type="button" onClick={doExport} className={`${action} inline-flex items-center gap-1`}>
-              <IconDownload size={13} /> 导出
+              <IconDownload size={13} /> {partial ? "仅导出可读取记录" : "导出"}
             </button>
           )}
-          <input ref={fileRef} type="file" accept="application/json,.json" className="sr-only" onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; void doImport(file); }} />
+          <input ref={fileRef} type="file" aria-label="导入阅读清单备份" accept="application/json,.json" className="sr-only" onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; void doImport(file); }} />
         </div>
       </header>
-      <p className="rounded-tile border border-line bg-surface px-4 py-2.5 text-[12.5px] text-ink-3">收藏只保存在当前浏览器；清除浏览器数据或换设备后不会同步。导入文件保留日期，具体发表时刻请打开资料页核对。</p>
-      <p className="mt-2 text-[12.5px] leading-relaxed text-ink-3">本机最多保存 {STARRED_LIMIT} 条收藏。达到上限后会保留已有收藏并暂停新增；可先导出备份，再移除不需要的收藏后继续添加。</p>
-      {mounted && starred.length > 0 && <div className="reading-list-toolbar"><span>{visible.length} 条资料</span><label>排序<select value={sort} onChange={e => setSort(e.target.value)}><option value="saved">最近收藏</option><option value="published">最近发表</option></select></label><label><input type="checkbox" checked={unread} onChange={e => setUnread(e.target.checked)} /> 仅看未读</label></div>}
+      <p className="rounded-tile border border-line bg-surface px-4 py-2.5 text-[12.5px] text-ink-3">收藏和已读记录保存在当前浏览器，换设备前请先导出。导入时保留原有收藏和发表日期，具体发表时刻请打开资料页核对。</p>
+      <p className="mt-2 text-[12.5px] leading-relaxed text-ink-3">本机最多保存 {STARRED_LIMIT} 条收藏。达到上限后会暂停新增。请先导出备份，再移除不需要的收藏。</p>
+      {backup && (
+        <section className="mt-3 rounded-tile border border-line bg-surface px-4 py-2 text-[13px]" aria-label="分卷备份">
+          {backup.parts.length > 0 && <p>备份已分为 {backup.parts.length} 份。请逐份下载，恢复时按顺序导入全部文件。更改清单后需重新导出。</p>}
+          <div className="flex flex-wrap gap-x-4">
+            {backup.parts.map((part,i) => <button type="button" key={i} className={action} onClick={() => download(part, `-${i+1}-of-${backup.parts.length}`)}>下载第 {i+1} 份</button>)}
+          </div>
+          {backup.recovery && <><p role="alert">存在单条超大收藏，无法直接导入，已从常规备份中分离。请另存原始内容并保留本机数据。</p>
+            <button type="button" className={action} onClick={() => download(backup.recovery!, "-manual")}>另存超大收藏供手动恢复</button></>}
+        </section>
+      )}
+      {mounted && partial && (
+        <div role="alert" className="mt-3 rounded-tile border border-line bg-surface px-4 py-2 text-[13px]">
+          <p>{issues.starred && issues.read ? "收藏和已读记录" : issues.starred ? "收藏" : "已读记录"}未能完整读取。
+            {issues.starred === "invalid" || issues.read === "invalid"
+              ? "部分记录格式异常，已暂停改写受影响的记录。请保留原始数据并备份可读取的记录。"
+              : "请检查浏览器是否允许本站使用本机存储。请勿清除浏览器数据。"}
+          </p>
+          <button type="button" className={action} onClick={() => { retryLocalReading(); setNotice(null); }}>重新读取</button>
+        </div>
+      )}
+      {mounted && starred.length > 0 && <div className="reading-list-toolbar"><span>{visible.length} 条资料</span><label>排序<select value={sort} onChange={e => setSort(e.target.value)}><option value="saved">最近收藏</option><option value="published">最近发表</option></select></label><label><input type="checkbox" disabled={!!issues.read} checked={!issues.read && unread} onChange={e => setUnread(e.target.checked)} /> 仅看未读</label></div>}
+      {mounted && starred.length > 0 && (
+        <div className="mt-2 text-[12.5px] text-ink-3">
+          <p>使用资料编号核验公开状态，收藏标题、摘要和已读记录留在本机。<Link to="/privacy" className="underline">查看隐私说明</Link></p>
+          <div role="status">
+            {checking ? "正在核验公开状态…" : unconfirmed > 0 ? (
+              <div className="flex flex-wrap items-center gap-x-3">
+                <p>有 {unconfirmed} 条资料暂未核实公开状态，已保留本机收藏。</p>
+                <button type="button" className={action} onClick={() => setAttempt(n => n + 1)}>重新核验</button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      )}
       <Presence show={!!notice} enter="anim-notice-in" exit="anim-fade-out" duration={160}>
         <div
           role="status"
@@ -106,7 +179,7 @@ export default function StarredPage() {
           </button>
         </div>
       </Presence>
-      {!mounted ? null : starred.length === 0 ? (
+      {!mounted || (issues.starred && !starred.length) ? null : starred.length === 0 ? (
         <div className="mt-3 flex flex-col items-center rounded-card border border-dashed border-line-strong px-6 py-12 text-center">
           <IconBookmark size={20} className="text-ink-4" />
           <p className="mt-3 text-[13px] text-ink-3">还没有收藏内容。点开任意一条内容，在详情页点击收藏即可添加。</p>
@@ -127,7 +200,7 @@ export default function StarredPage() {
                   <span className="ml-auto hidden shrink-0 sm:inline">
                     收藏于 <span className="num">{fullDateTime(s.savedAt)}</span>
                   </span>
-                  <button type="button" aria-label="取消收藏" title="取消收藏" onClick={() => { if (!removeStar(s.id)) setNotice({ kind:"error", text:"浏览器存储已满或不可用，未能取消收藏。请检查浏览器存储后重试。" }); }} className="relative z-10 -my-1 ml-auto grid size-11 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-bg-sunk hover:text-ink sm:ml-0">
+                  <button type="button" aria-label="取消收藏" title="取消收藏" disabled={!!issues.starred} onClick={() => { if (!removeStar(s.id)) setNotice({ kind:"error", text:"浏览器存储已满或不可用，未能取消收藏。请检查浏览器存储后重试。" }); }} className="relative z-10 -my-1 ml-auto grid size-11 disabled:opacity-50 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-bg-sunk hover:text-ink sm:ml-0">
                     <IconClose size={14} />
                   </button>
                 </div>
@@ -142,6 +215,7 @@ export default function StarredPage() {
                 </h2>
                 {s.summary && <p className="mt-1.5 line-clamp-2 text-[14px] leading-[1.75] text-ink-3">{s.summary}</p>}
                 <p className="mt-2 text-[11px] text-ink-4">{read.has(s.id) ? "已读 · " : ""}收藏于 {fullDateTime(s.savedAt)}</p>
+                {!checking && !status && <p className="mt-2 text-[12.5px] text-ink-3">公开状态待核验</p>}
                 {unavailable && <p className="mt-2 text-[12.5px] text-hot">这条内容已不再公开，收藏会保留直到你手动移除。</p>}
                 {status === "summary-only" && <p className="mt-2 text-[12.5px] text-amber-ink">应来源方要求，这条内容现在只提供摘要。</p>}
               </li>
