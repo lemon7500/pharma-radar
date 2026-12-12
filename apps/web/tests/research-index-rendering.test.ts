@@ -116,6 +116,20 @@ test("processed pending and insufficient research keep their own material scope,
   assert.ok(!html.includes(INDEX_CONTENT_SUMMARY));
 });
 
+test("review results use the same label in the note, the reading navigation and missing information", () => {
+  for (const results of ["Review findings", null]) {
+    const profile: ResearchProfile = { ...research, documentType: "review", clinicalPhase: null, claims: { ...research.claims, results } };
+    const html = render(createElement(ResearchDetail, { item: { ...detail, contentStage: "processed", research: profile, body: null } }));
+    if (results) {
+      assert.match(html, /<h2>综述要点<\/h2>/);
+      assert.match(html, /href="#research-results">综述要点<\/a>/);
+    } else {
+      assert.match(html, /class="claim-missing">综述要点/);
+      assert.ok(!html.includes('href="#research-results"'));
+    }
+  }
+});
+
 test("validated publication clocks render on their own line while date-only and unknown entries never use arrival clocks", () => {
   const cases=[
     {date:"2026-10-01",time:"09:35",precision:"time" as const},
@@ -129,5 +143,32 @@ test("validated publication clocks render on their own line while date-only and 
     assert.ok(!html.includes("08:30"),"discovery clock must not enter publication display");
     if(time.date) assert.match(html,/[dD]ate[tT]ime="2026-10-01"[^>]*>10\/01<\/time>/);
     else assert.ok(html.includes("发表时间待确认"));
+  }
+});
+
+test("stable reference links appear next to the source, prefer DOI, and keep PubMed available in citations", () => {
+  const html = render(createElement(ResearchDetail, { item: detail }));
+  const actions = html.match(/class="reading-actions reading-primary-actions">([\s\S]*?)<\/div>/)?.[1];
+  assert.ok(actions);
+  assert.ok(actions.includes('href="https://publisher.example/article"'));
+  assert.ok(actions.includes('href="https://doi.org/10.1234/source-record" target="_blank" rel="noopener noreferrer"'));
+  assert.ok(!actions.includes("PubMed"));
+  assert.ok(html.includes('href="https://pubmed.ncbi.nlm.nih.gov/12345678/" target="_blank" rel="noopener noreferrer"'));
+});
+
+test("source alternatives handle missing identifiers, reserved DOI characters and duplicate originals", () => {
+  function actions(doi: string | null, pmid: string | null, original = detail.links.original) {
+    const profile = { ...research, bibliography: { ...research.bibliography, doi, pmid } };
+    const html = render(createElement(ResearchDetail, { item: { ...detail, links: { ...detail.links, original }, research: profile } }));
+    const block = html.match(/class="reading-actions reading-primary-actions">([\s\S]*?)<\/div>/)?.[1];
+    assert.ok(block);
+    return block;
+  }
+  assert.ok(actions(null, "12345678").includes("PubMed 记录"));
+  assert.ok(actions("10.1234/abc?x#y", null).includes("https://doi.org/10.1234/abc%3Fx%23y"));
+  assert.ok(actions("10.1234/abc", "12345678", "https://doi.org/10.1234/abc").includes("PubMed 记录"));
+  for (const invalid of [null, "bad", "10.1234/../escape"]) {
+    const block = actions(invalid, "not-a-pmid");
+    assert.ok(!block.includes("pubmed.ncbi") && !block.includes("doi.org"));
   }
 });

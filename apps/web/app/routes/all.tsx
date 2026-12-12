@@ -1,7 +1,7 @@
 import { Link, useLoaderData, useNavigation, useSearchParams } from "react-router";
 import type { Route } from "./+types/all";
 import type { PoolResponse } from "@aihot/contracts/site";
-import { libraryBusyHref, librarySearchFields, safeLibraryRetryHref } from "../lib/library-search";
+import { libraryBusyHref, librarySearchFields, librarySearchScope, safeLibraryRetryHref } from "../lib/library-search";
 import { loadOr404, queryString } from "../lib/api.server";
 import { pageMeta } from "../lib/seo";
 import { SearchField, hrefWith } from "../features/feed/Filters";
@@ -19,7 +19,7 @@ export function headers() { return { "Cache-Control": "public, max-age=0, s-maxa
 export default function AllPage() {
   const { data } = useLoaderData<typeof loader>(); const [params] = useSearchParams(); const navigation = useNavigation();
   const loading = navigation.state === "loading" && navigation.location?.pathname === "/all";
-  const keep = Object.fromEntries([...params].filter(([k]) => !["q","page","cursor","search"].includes(k)));
+  const keep = librarySearchScope(params);
   const pageHref = (p: number) => { const sp = new URLSearchParams(params); sp.delete("cursor"); sp.delete("search"); p > 1 ? sp.set("page",String(p)) : sp.delete("page"); return "/all" + (sp.size ? "?" + sp : ""); };
   return <div className="library-page">
     <header className="reader-page-header"><div><h1>资料库</h1><p>按研究环节、专题、证据与发表日期组合检索</p></div><SearchField variant="bar" defaultValue={data.filters.q || ""} keep={keep} autoFocus={params.get("search") === "1"} /></header>

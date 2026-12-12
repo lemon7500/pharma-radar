@@ -177,3 +177,101 @@ test("a slow request failing through the real root boundary clears pending statu
     assert.ok(failed.includes("保存在当前浏览器的收藏"));
   } finally { router.dispose(); }
 });
+
+const { default: HomePage } = await import("../app/routes/home.tsx");
+const { default: TopicPage } = await import("../app/routes/topic.tsx");
+const readerDates = { from: "2026-01-01", to: "2026-10-11" };
+const focusOptions = FACET_GROUPS.find(group => group.param === "focus")!.values;
+const bothFoci = focusOptions.slice(0, 2).map(option => option.key);
+
+async function renderReaderPage(path: string, Component: typeof AllPage, data: object) {
+  const router = createMemoryRouter([{ path: "*", Component, loader: () => data }], { initialEntries: [path] });
+  try {
+    await idle(router);
+    return render(router);
+  } finally { router.dispose(); }
+}
+
+function assertLibraryLink(html: string, label: string, expected: Record<string, string>) {
+  const link = [...html.matchAll(/<a\b[^>]*>[\s\S]*?<\/a>/g)]
+    .map(match => match[0]).find(anchor => anchor.replace(/<[^>]+>/g, "").includes(label));
+  const href = link?.match(/\bhref="([^"]+)"/)?.[1];
+  assert.ok(href, "Missing link for " + label);
+  const url = new URL(href.replaceAll("&amp;", "&"), "http://local");
+  assert.equal(url.origin + url.pathname, "http://local/all");
+  assert.deepEqual([...url.searchParams].sort(), Object.entries(expected).sort(), label);
+}
+
+function assertSearchScope(html: string, expected: Record<string, string>) {
+  const form = html.match(/<form\b[^>]*\brole="search"[^>]*>[\s\S]*?<\/form>/)?.[0];
+  assert.ok(form, "Missing search form");
+  assert.match(form, /<form\b[^>]*\bmethod="get"/i);
+  assert.match(form, /<form\b[^>]*\baction="\/all"/);
+  const inputs = [...form.matchAll(/<input\b[^>]*>/g)].map(match => match[0]);
+  const hidden = inputs.filter(input => input.includes('type="hidden"'));
+  assert.equal(inputs.filter(input => input.includes('name="q"') && !hidden.includes(input)).length, 1);
+  const fields = hidden.map(input => [input.match(/\bname="([^"]+)"/)?.[1], input.match(/\bvalue="([^"]*)"/)?.[1]]);
+  assert.deepEqual(fields.sort(), Object.entries(expected).sort());
+}
+
+test("home search and research area links carry the editorial scope, both foci and publication dates without paging", async () => {
+  assert.equal(bothFoci.length, 2);
+  const scope = { view: "selected", focus: bothFoci.join(","), ...readerDates };
+  const data = pool("");
+  const html = await renderReaderPage("/?" + new URLSearchParams({ ...scope, page: "2", cursor: "stale" }), HomePage, {
+    overview: { refreshAt: null, hot: null, total: 0, updatedAt: null,
+      foci: focusOptions.map(f => ({ ...f, description: "", total: 0 })),
+      areas: [{ key: "mechanisms", label: "药理机制", total: 0 }] },
+    pool: { ...data, page: 2, pageCount: 3, filters: { ...data.filters, selectedOnly: true } },
+  });
+  assertSearchScope(html, scope);
+  assert.match(html, /药理机制<\/span><span>查看 →<\/span>/);
+  assertLibraryLink(html, "药理机制", { ...scope, area: "mechanisms" });
+});
+
+test("topic-to-library links translate the topic identity and keep only the area and date range", async () => {
+  for (const [slug, key] of [["tcm-natural-products", "focus"], ["legacy-topic", "topic"]] as const) {
+    const params = new URLSearchParams({ view: "areas", area: "mechanisms", ...readerDates, page: "2", unexpected: "ignore" });
+    const html = await renderReaderPage("/topics/" + slug + "/page/2?" + params, TopicPage, {
+      data: { topic: { slug, name: "研究专题", definition: "", total: 0, indexable: false, related: [] },
+        items: [], page: 2, pageCount: 3, filteredTotal: 0, area: "mechanisms" },
+    });
+    assertLibraryLink(html, "在资料库组合筛选", { [key]: slug, area: "mechanisms", ...readerDates });
+  }
+});
+
+test("editorial selection is visible and can be removed independently or with the other facets", async () => {
+  const search = { q: "RNA", sort: "oldest", ...readerDates };
+  const filtered = { ...search, area: "mechanisms", focus: "tcm-natural-products" };
+  const params = new URLSearchParams({ ...filtered, view: "selected", page: "2" });
+  const data = pool(search.q);
+  const html = await renderReaderPage("/all?" + params, AllPage, {
+    data: { ...data, page: 2, pageCount: 3, filters: { ...data.filters, selectedOnly: true, sort: search.sort } },
+  });
+  assertLibraryLink(html, "编辑精选", filtered);
+  assertLibraryLink(html, "清除筛选", search);
+});
+
+test("library search preserves repeated valid area and focus keys as single fields and drops stale or unknown input", async () => {
+  const params = new URLSearchParams("q=old&area=mechanisms&area=translation&area=bad-value&channel=invalid&page=3&search=1&cursor=stale&returnTo=ignore");
+  for (const focus of bothFoci) params.append("focus", focus);
+  params.append("focus", "bad-value");
+  const html = await renderReaderPage("/all?" + params, AllPage, { data: pool("old") });
+  assertSearchScope(html, { area: "mechanisms,translation", focus: bothFoci.join(",") });
+});
+
+test("topic empty states offer a real way out with and without area and date filters", async () => {
+  const base = "/topics/tcm-natural-products";
+  const topic = { slug: "tcm-natural-products", name: "研究专题", definition: "", total: 0, indexable: false, related: [] };
+  for (const [query, area, target] of [
+    ["?area=mechanisms&from=2026-01-01", "mechanisms", base + "?from=2026-01-01"],
+    ["?from=2026-01-01&view=areas", null, base + "?view=areas"],
+    ["", null, "/all"],
+  ] as const) {
+    const html = await renderReaderPage(base + query, TopicPage, {
+      data: { topic, items: [], page: 1, pageCount: 1, filteredTotal: 0, area },
+    });
+    const empty = html.match(/class="library-empty"[^>]*>[\s\S]*?<a\b[^>]*href="([^"]+)"/);
+    assert.equal(empty?.[1], target);
+  }
+});

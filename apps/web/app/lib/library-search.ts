@@ -15,6 +15,15 @@ export function librarySearchFields(params: URLSearchParams): Record<string, str
   };
 }
 
+/** Keep validated filters when submitting a new query, without a stale page or query. */
+export function librarySearchScope(params: URLSearchParams): Record<string, string> {
+  const keep: Record<string, string> = {};
+  for (const [key, value] of Object.entries(librarySearchFields(params))) {
+    if (key !== "q" && key !== "page" && typeof value === "string" && value) keep[key] = value;
+  }
+  return keep;
+}
+
 export function librarySearchHref(params: URLSearchParams): string {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(librarySearchFields(params))) {
