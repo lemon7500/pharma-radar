@@ -554,6 +554,7 @@ for (const [label, field, source, quote, text, expected, reason] of [
 });
 
 for (const expr of [
+  "A<B<C with n=10", "A<B<C in patients' responses", "A <B<C (n=20)", "A<B<C at t = 2",
   "0.01<P<0.05", "0.01<p<0.05", "0.01<P≤0.05", "0.01<P < 0.05", "0.01 < P < 0.05",
   "0.01 <P<0.05", "0.01 <P < 0.05", "0.01 <p≤0.05", "０.０１ <P<０.０５", "A <B<C",
   "0.01<P-value<0.05", "0.01<P", "A<B<C", "A < B < C", "A<B", "A<B且保留", "A<BC<D",
@@ -591,6 +592,16 @@ for (const [html, expected] of [
   ['A<b hidden title="secret 0.01<P<0.05">visible</b>C', "AvisibleC"],
   ['A<b hidden title="secret 0.01>P>0.05">visible</b>C', "AvisibleC"],
   ["A<b hidden>bold</b>C", "AboldC"],
+  ["A<b class='main'>bold</b>C", "AboldC"],
+  ["A<b lang=en>bold</b>C", "AboldC"],
+  ["A<b title=ignored", "A"],
+  ["A<i class=ignored", "A"],
+  ["A<p data-n=10", "A"],
+  ["A<a href=ignored", "A"],
+  ["A<q cite=ignored", "A"],
+  ["A<b title=ignored n=10", "A"],
+  ["A<i hidden random=ignored", "A"],
+  ["A<b title='ignored'", "A"],
 ] as const) test("scientific text retains markup boundaries / " + html, () => {
   assert.equal(scientificText(html), expected);
   assert.equal(scientificText(expected), expected);

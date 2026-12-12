@@ -14,7 +14,15 @@ export function scientificText(value: string): string {
   const markup = value.replace(/&lt;(\/?(?:i|b|em|strong|p|h[1-6]|div|br|sup|sub|span)(?:\s[^&<>]*?)?\s*\/?)&gt;/gi, "<$1>");
   // A letter immediately after '<' can start an element and swallow a
   // comparison and its caveats. Leave normal tags and attributes intact.
-  const protectedMarkup = markup.replace(/([a-z0-9０-９]\s*)<(?=(?:[a-z]{1,4}|p-value)\s*(?:[<≤≥=]|&lt;)|[a-z](?:$|[.,;:!?)\]，。；：！？）\u3400-\u9fff]|\s(?![^<>"'=]*[>"'=])))/gi, "$1&lt;");
+  const protectedMarkup = markup.replace(
+    /([a-z0-9０-９]\s*)<(?=(?:[a-z]{1,4}|p-value)\s*(?:[<≤≥=]|&lt;)|[a-z](?:$|[.,;:!?)\]，。；：！？）\u3400-\u9fff]|\s([^<>]*)(?:<|$)))/gi,
+    (match: string, left: string, tail?: string) => {
+      // A truncated tag may still carry attributes. Only excuse numeric
+      // assignments in the following text, e.g. "with n=10" or "(t = 3)".
+      if (tail && tail.replace(/(?:^|[\s(])[ntxp]\s*=(?=\s*\d)/gi, "").includes("=")) return match;
+      return left + "&lt;";
+    },
+  );
   const $ = load(protectedMarkup, {}, false);
   $("script,style,noscript").remove();
   for (const [selector, alphabet, marker] of [["sup", superscript, "^"], ["sub", subscript, "_"]] as const) {
