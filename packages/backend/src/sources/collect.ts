@@ -1,8 +1,8 @@
 // Collection run for one source: fetch listing → filter → store material → enqueue processing.
 // A failed fetch never advances the success cursor; the source's health reflects consecutive failures.
-import { sql } from "../db.ts";
+import { sql, type Tx } from "../db.ts";
 import { identityKeyFor, upsertMaterial } from "../content/materials.ts";
-import { enqueue, QUEUES } from "../jobs/queue.ts";
+import { enqueue, ensureQueue, QUEUES } from "../jobs/queue.ts";
 import { queueProcessing } from "../jobs/content.ts";
 import { publishArticle } from "../publication/publish.ts";
 import { BudgetExceededError } from "../providers/receipts.ts";
@@ -22,6 +22,9 @@ type PmcPhase = "配置检查" | "准备检索" | "整理候选资料" | "入库
 function pmcFailure(error: unknown, phase: PmcPhase, ordinal: number): string {
   const prefix = "Europe PMC · ";
   if (error instanceof BudgetExceededError) return prefix + "预算等待";
+  if (phase === "准备检索" && ordinal === 0 && error instanceof FetchError && error.message === "Europe PMC invalid saved progress") {
+    return prefix + "已保存的检索进度异常，保留原进度";
+  }
   if (phase !== "准备检索" || ordinal === 0) return prefix + phase + "失败";
   const where = prefix + `第 ${ordinal} 次请求（${ordinal === 1 ? "最新页" : "固定窗口"}）· `;
   if (error instanceof FetchError) {
@@ -377,38 +380,73 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
 /** X accounts read by shard: a plain query and a watermark (the first fetch of an account is its own). */
 const sharded = () => sql`kind = 'x_search' AND config->>'query' ~* ${SHARDABLE_SQL} AND coalesce(config->>'searchType', 'Latest') = 'Latest' AND cursor->>'lastTweetId' IS NOT NULL`;
 
+// A worker must not see the job until its temporary lease has committed with it.
+// Callers lock the sources and recheck eligibility before entering this helper.
+async function leaseFetch(tx: Tx, queue: string, key: string, data: object, dueIds: string[]): Promise<number> {
+  // pg-boss's short policy deduplicates created jobs only. A worker may still
+  // be processing the same scheduled key when its previous lease expires.
+  const [existing] = await tx`
+    SELECT 1 FROM pgboss.job WHERE name = ${queue} AND singleton_key = ${key}
+      AND state IN ('created', 'active', 'retry') LIMIT 1`;
+  const job = existing ? null : await enqueue(queue, data, { singletonKey: key }, tx);
+  // A null send alone does not establish that a worker will fetch this source.
+  if (!existing && !job) return 0;
+  const leased = await tx`
+    UPDATE sources SET next_fetch_at = now() + interval '10 minutes'
+    WHERE id IN ${tx(dueIds)} AND (next_fetch_at IS NULL OR next_fetch_at <= now())`;
+  if (leased.count !== dueIds.length) throw new Error("source lease not recorded");
+  return job ? 1 : 0;
+}
+
+type ShardRow = Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { due: boolean };
+
 /** Every minute: a shard is read when any of its accounts is due, all of them at once. */
 async function scheduleXShards(): Promise<number> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { due: boolean }>>`
+  const rows = await sql<ShardRow[]>`
     SELECT id, kind, config, cursor, participation_mode, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
     FROM sources WHERE enabled AND ${sharded()}`;
   const due = new Set(rows.filter((r) => r.due).map((r) => r.id));
   let enqueued = 0;
   for (const shard of planXShards(rows)) {
     if (!shard.sourceIds.some((id) => due.has(id))) continue;
-    await enqueue(QUEUES.fetchXShard, { key: shard.key, sourceIds: shard.sourceIds }, { singletonKey: shard.key });
-    await sql`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id IN ${sql(shard.sourceIds)}`;
-    enqueued += 1;
+    await ensureQueue(QUEUES.fetchXShard);
+    enqueued += await sql.begin(async (tx) => {
+      const locked = await tx<ShardRow[]>`
+        SELECT id, kind, config, cursor, participation_mode, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
+        FROM sources WHERE enabled AND ${sharded()} AND id IN ${tx(shard.sourceIds)}
+        ORDER BY id FOR UPDATE`;
+      const dueIds = locked.filter((r) => r.due).map((r) => r.id);
+      if (!dueIds.length || locked.length !== shard.sourceIds.length || planXShards(locked)[0]?.key !== shard.key) return 0;
+      // Keep whole-shard reads, without shortening a non-due member's interval.
+      return leaseFetch(tx, QUEUES.fetchXShard, shard.key, { key: shard.key, sourceIds: shard.sourceIds }, dueIds);
+    });
   }
   return enqueued;
 }
 
+const scheduledKinds = () => (process.env.COLLECT_KINDS || "rss,web_list,json_list,x_search").split(",");
+const dueSingle = () => sql`
+  enabled AND kind IN ${sql(scheduledKinds())} AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
+    ${process.env.COLLECT_SKIP_JINA === "true" ? sql`AND config::text NOT LIKE '%r.jina.ai%'` : sql``}`;
+
+/** The candidate may have completed or been disabled since the scheduling scan. */
+export async function scheduleSourceIfDue(id: string): Promise<number> {
+  await ensureQueue(QUEUES.fetchSource);
+  return sql.begin(async (tx) => {
+    const [locked] = await tx`SELECT id FROM sources WHERE id = ${id} AND ${dueSingle()} FOR UPDATE`;
+    if (!locked) return 0;
+    return leaseFetch(tx, QUEUES.fetchSource, id, { sourceId: id }, [id]);
+  });
+}
+
 /** Every minute: enqueue due sources (enabled, not WeChat/external), oldest due first; X accounts by shard. */
 export async function scheduleDueSources(limit = Number(process.env.FETCH_SCHEDULE_BATCH || 40)): Promise<{ enqueued: number; shards: number }> {
-  const kinds: string[] = (process.env.COLLECT_KINDS || "rss,web_list,json_list,x_search").split(",");
-  // Listings fetched through Jina Reader are paid; development can leave them out.
-  const skipJina = process.env.COLLECT_SKIP_JINA === "true";
   const rows = await sql<{ id: string }[]>`
-    SELECT id FROM sources
-    WHERE enabled AND kind IN ${sql(kinds)} AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
-      ${skipJina ? sql`AND config::text NOT LIKE '%r.jina.ai%'` : sql``}
-    ORDER BY next_fetch_at NULLS FIRST LIMIT ${limit}`;
-  for (const r of rows) {
-    await enqueue(QUEUES.fetchSource, { sourceId: r.id }, { singletonKey: r.id });
-    await sql`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id = ${r.id}`;
-  }
-  const shards = kinds.includes("x_search") ? await scheduleXShards() : 0;
-  return { enqueued: rows.length, shards };
+    SELECT id FROM sources WHERE ${dueSingle()} ORDER BY next_fetch_at NULLS FIRST LIMIT ${limit}`;
+  let enqueued = 0;
+  for (const r of rows) enqueued += await scheduleSourceIfDue(r.id);
+  const shards = scheduledKinds().includes("x_search") ? await scheduleXShards() : 0;
+  return { enqueued, shards };
 }
 
 /**

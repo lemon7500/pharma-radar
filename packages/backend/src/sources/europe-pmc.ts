@@ -6,12 +6,32 @@ interface Window { from: string; to: string; query: string; cursor: string; read
 const cursorHash = (cursor: string) => createHash("sha256").update(cursor).digest("hex");
 export interface EuropePmcCursor { version: 1; queryKey: string; windows: Window[]; queuedThrough: string; }
 const day = (time: number) => new Date(time).toISOString().slice(0, 10);
-const validDay = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v));
+const validDay = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v)
+  && Number.isFinite(Date.parse(v)) && day(Date.parse(v)) === v;
 
 export function europePmcQuery(url: string, from: string, to: string): string {
   const query = new URL(url).searchParams.get("query") || "";
   return `${query.replace(/\s*sort_date:[yn]\b/gi, "").replace(/FIRST_PDATE:\[[^\]]+\]/gi, `FIRST_PDATE:[${from} TO ${to}]`)} sort_date:y`;
 }
+
+/** Validate the entire saved chain before the newest request. Dropping a damaged
+ * window or trusting its query could lose earlier pages even if this run succeeds. */
+function validProgress(saved: EuropePmcCursor, url: string): boolean {
+  if (!Array.isArray(saved.windows) || !validDay(saved.queuedThrough)) return false;
+  let previousEnd: string | undefined;
+  for (const w of saved.windows) {
+    if (!w || !validDay(w.from) || !validDay(w.to) || w.from > w.to
+      || (previousEnd !== undefined && w.from !== previousEnd)
+      || w.query !== europePmcQuery(url, w.from, w.to)
+      || typeof w.cursor !== "string" || !w.cursor.trim()
+      || !Number.isSafeInteger(w.read) || w.read < 0
+      || !Number.isSafeInteger(w.hitCount) || w.hitCount < 0) return false;
+    // The total can shrink between reads. A pending token may outlive that change.
+    previousEnd = w.to;
+  }
+  return previousEnd === undefined || previousEnd === saved.queuedThrough;
+}
+
 function pageUrl(source: SourceRow, query: string, cursor: string): string {
   const url = new URL(String(source.config.url));
   url.searchParams.delete("sort_date");
@@ -32,9 +52,9 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   const queryKey = europePmcQuery(String(source.config.url), "DATE_FROM", "DATE_TO");
   const saved = source.cursor?.europePmc;
   // A changed source query starts a new bounded window instead of applying an old cursor to it.
-  const valid = saved?.version === 1 && saved.queryKey === queryKey && Array.isArray(saved.windows) && validDay(saved.queuedThrough)
-    && saved.windows.every((w: Window) => validDay(w.from) && validDay(w.to) && typeof w.query === "string" && typeof w.cursor === "string" && w.cursor.length > 0 && Number.isFinite(w.read) && Number.isFinite(w.hitCount));
-  const state: EuropePmcCursor = valid ? structuredClone(saved) : { version: 1, queryKey, windows: [], queuedThrough: today };
+  const resume = saved?.version === 1 && saved.queryKey === queryKey;
+  if (resume && !validProgress(saved, String(source.config.url))) throw new FetchError("Europe PMC invalid saved progress");
+  const state: EuropePmcCursor = resume ? structuredClone(saved) : { version: 1, queryKey, windows: [], queuedThrough: today };
   const makeWindow = (start: string, end: string): Window => ({ from: start, to: end, query: europePmcQuery(String(source.config.url), start, end), cursor: "*", read: 0, hitCount: 0 });
   if (!state.windows.length) { state.windows.push(makeWindow(from, today)); state.queuedThrough = today; }
   else if (state.queuedThrough < today) {
