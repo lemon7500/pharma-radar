@@ -20,7 +20,7 @@ import { IssueDots } from "./IssueDots";
 import { EDITION, KIND_LABEL, MOTTO, dateLine, dateMark, headline, issueNumber, metricItems, neighbourLabel, reportPath, shortDay } from "./format";
 
 const pad = (n: number) => String(n).padStart(2, "0");
-const keyOf = (c: ReportCitation) => c.itemId ?? c.title;
+const keyOf = (c: ReportCitation) => c.itemId ?? JSON.stringify([c.title, originalHref(c.sourceUrl) ?? c.sourceId ?? c.sourceName]);
 const anchorOf = (c: ReportCitation) => (c.itemId ? `r-${c.itemId}` : null);
 const LINK = "inline-flex min-h-7 items-center gap-0.5 font-medium transition-colors hover:text-accent";
 
@@ -85,13 +85,23 @@ function Source({ c, size = 16 }: { c: ReportCitation; size?: number }) {
   );
 }
 
-/**
- * The way on from a story: its original. Each story is one report (for an event, the one the edition
- * chose: first-hand first, then the best scored), so there is one place to go.
- */
+/** Older editions may contain a missing or relative publisher link. */
+function originalHref(value: string): string | null {
+  if (!/^https?:\/\/[^/\s]/i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.username || url.password ? null : url.href;
+  } catch {
+    return null;
+  }
+}
+
 function Original({ c, className = "" }: { c: ReportCitation; className?: string }) {
+  if (!c.available) return null;
+  const href = originalHref(c.sourceUrl);
+  if (!href) return <span className="text-[12.5px] text-ink-4">原文链接待核对</span>;
   return (
-    <a href={c.sourceUrl} target="_blank" rel="noopener noreferrer" aria-label={`阅读${shortSourceName(c.sourceName)}原文：${c.title}（新标签页）`} className={`${LINK} text-[12.5px] text-ink-3 ${className}`}>
+    <a href={href} target="_blank" rel="noopener noreferrer" aria-label={`阅读${shortSourceName(c.sourceName)}原文：${c.title}（新标签页）`} className={`${LINK} text-[12.5px] text-ink-3 ${className}`}>
       原文 <IconArrowUpRight size={12} />
     </a>
   );
@@ -122,7 +132,7 @@ function Story({ c, dated, className = "" }: { c: ReportCitation; dated: boolean
           </div>
         </>
       ) : (
-        <p className="mt-3 text-[14px] leading-relaxed text-ink-4">
+        <p className="mt-3 text-[14px] leading-relaxed text-ink-4 [overflow-wrap:anywhere]">
           <span className="line-through">{c.title}</span> · 该内容已按来源方要求下架或调整展示方式。
         </p>
       )}
@@ -158,7 +168,9 @@ interface Page {
 /** A daily without an editors' lead leads with its first highlight (else its first story). */
 function leadStoryOf(report: ReportDetail): ReportCitation | null {
   if (report.lead || report.kind !== "daily") return null;
-  return report.highlights[0] ?? report.sections.find((s) => s.items.length > 0)?.items[0] ?? null;
+  return report.highlights.find((item) => item.available)
+    ?? report.sections.flatMap((section) => section.items).find((item) => item.available)
+    ?? null;
 }
 
 /**
@@ -167,7 +179,7 @@ function leadStoryOf(report: ReportDetail): ReportCitation | null {
  */
 function pagesOf(report: ReportDetail, leadStory: ReportCitation | null): Page[] {
   const seen = new Set<string>(leadStory ? [keyOf(leadStory)] : []);
-  return report.sections
+  const pages = report.sections
     .map((s, i) => ({
       id: `s-${i + 1}`,
       label: s.label,
@@ -181,6 +193,18 @@ function pagesOf(report: ReportDetail, leadStory: ReportCitation | null): Page[]
         }),
     }))
     .filter((p) => p.items.length > 0);
+
+  // A legacy edition may carry references only in highlights. Give each a
+  // regular story row with its original link or its withdrawal notice.
+  for (const flash of report.flashes) seen.add(keyOf(flash));
+  const extra = report.highlights.filter((item) => {
+    const key = keyOf(item);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (extra.length) pages.push({ id: "s-highlights", label: "本期看点", summary: null, items: extra });
+  return pages;
 }
 
 /**
@@ -211,10 +235,10 @@ function FrontPage({ report, pages, leadStory, count }: { report: ReportDetail; 
   const cover = report.cover && report.cover.url !== broken ? report.cover : null;
   // A landscape picture opens the lead above its headline; a squarer one sits beside the paragraph.
   const wide = !cover?.width || !cover.height || cover.width / cover.height >= 1.25;
-  const title = report.lead?.title ?? leadStory?.title ?? headline(report.kind, report.key, count);
+  const title = report.lead?.title || leadStory?.title || (count ? headline(report.kind, report.key, count) : "本期导读");
   const dek = report.lead?.leadParagraph ?? leadStory?.summary ?? report.overview;
-  const highlights = report.highlights.filter((h) => !leadStory || keyOf(h) !== keyOf(leadStory)).slice(0, 3);
-  const inPage = new Set(pages.flatMap((p) => p.items.map((c) => c.itemId)).filter(Boolean));
+  const inPage = new Set(pages.flatMap((p) => p.items.filter((c) => c.available).map((c) => c.itemId)).filter(Boolean));
+  const highlights = report.highlights.filter((h) => h.available && h.itemId && inPage.has(h.itemId)).slice(0, 3);
   const period = daily ? "今日" : report.kind === "weekly" ? "本周" : "本月";
   const index = [...pages.map((p) => ({ id: p.id, label: p.label, n: `${p.items.length} 件` })), ...(report.flashes.length > 0 ? [{ id: "s-flash", label: "快讯", n: `${report.flashes.length} 条` }] : [])];
 
@@ -223,7 +247,7 @@ function FrontPage({ report, pages, leadStory, count }: { report: ReportDetail; 
       <div id={leadStory ? (anchorOf(leadStory) ?? undefined) : undefined} className="min-w-0 scroll-mt-6 py-7 @[880px]:border-r @[880px]:border-line @[880px]:py-10 @[880px]:pr-10">
         <Kicker>{daily ? "头条" : "本期导读"}</Kicker>
         {cover && wide && <LeadPicture cover={cover} onError={() => setBroken(cover.url)} priority className="mt-5" />}
-        <h2 className="mt-4 text-[32px] font-black leading-[1.28] tracking-[-0.03em] text-ink [text-wrap:balance] @[520px]:text-[40px] @[1040px]:text-[48px] @[1040px]:leading-[1.22]">
+        <h2 className="mt-4 text-[32px] font-black leading-[1.28] tracking-[-0.03em] text-ink [overflow-wrap:anywhere] [text-wrap:balance] @[520px]:text-[40px] @[1040px]:text-[48px] @[1040px]:leading-[1.22]">
           {leadStory?.itemId ? (
             <Link to={`/items/${leadStory.itemId}`} prefetch="intent" className="transition-colors hover:text-accent">
               {title}
@@ -234,7 +258,7 @@ function FrontPage({ report, pages, leadStory, count }: { report: ReportDetail; 
         </h2>
         {dek && (
           <div className={cover && !wide ? "mt-6 grid gap-6 @[640px]:grid-cols-[minmax(0,1fr)_minmax(0,38%)] @[880px]:mt-7" : ""}>
-            <p className={`text-[16.5px] leading-[1.9] text-ink-2 @[880px]:text-[17.5px] ${cover && !wide ? "" : "mt-6 @[560px]:text-justify @[880px]:mt-7"}`}>{dek}</p>
+            <p className={`text-[16.5px] leading-[1.9] [overflow-wrap:anywhere] text-ink-2 @[880px]:text-[17.5px] ${cover && !wide ? "" : "mt-6 @[560px]:text-justify @[880px]:mt-7"}`}>{dek}</p>
             {cover && !wide && <LeadPicture cover={cover} onError={() => setBroken(cover.url)} />}
           </div>
         )}
@@ -252,14 +276,13 @@ function FrontPage({ report, pages, leadStory, count }: { report: ReportDetail; 
             <Kicker>{period}看点</Kicker>
             <ol className="mt-2">
               {highlights.map((h, i) => {
-                const anchor = anchorOf(h);
-                const to = anchor && inPage.has(h.itemId) ? `#${anchor}` : h.itemId ? `/items/${h.itemId}` : h.sourceUrl;
+                const to = `#${anchorOf(h)}`;
                 return (
                   <li key={keyOf(h)}>
                     <Link to={to} className="group flex gap-3.5 border-b border-line py-4">
                       <span className="num w-6 shrink-0 text-[26px] font-black leading-[0.95] tracking-[-0.03em] text-accent">{i + 1}</span>
                       <span className="min-w-0">
-                        <span className="block text-[15px] font-bold leading-[1.55] text-ink transition-colors group-hover:text-accent">{h.title}</span>
+                        <span className="block text-[15px] font-bold leading-[1.55] [overflow-wrap:anywhere] text-ink transition-colors group-hover:text-accent">{h.title}</span>
                         <span className="mt-1.5 block truncate text-[12px] text-ink-4">{shortSourceName(h.sourceName)}</span>
                       </span>
                     </Link>
@@ -362,14 +385,19 @@ export function ReportPaper({ report, index }: { report: ReportDetail; index: Re
   const daily = report.kind === "daily";
   const leadStory = leadStoryOf(report);
   const pages = pagesOf(report, leadStory);
-  const count = pages.reduce((sum, p) => sum + p.items.length, 0) + (leadStory ? 1 : 0);
+  const count = pages.reduce((sum, p) => sum + p.items.filter((c) => c.available).length, 0)
+    + (leadStory ? 1 : 0) + report.flashes.filter((f) => f.available).length;
+  const hasRecords = pages.length > 0 || report.flashes.length > 0;
+  const standaloneNote = !hasRecords && !!(report.lead?.title || report.lead?.leadParagraph || report.overview);
   return (
     <article className="@container">
       <Masthead report={report} index={index} />
-      {count === 0 && report.flashes.length === 0 ? (
-        <p className="py-16 text-center text-[14px] text-ink-4">本期没有入选内容。</p>
-      ) : (
-        <FrontPage report={report} pages={pages} leadStory={leadStory} count={count} />
+      {(count > 0 || standaloneNote) && <FrontPage report={report} pages={pages} leadStory={leadStory} count={count} />}
+      {count === 0 && (
+        <div className="py-16 text-center text-[14px]">
+          <p className="text-ink-3">{hasRecords || standaloneNote ? "本期暂无可阅读的研究条目。" : "本期没有入选内容。"}</p>
+          <Link to="/all" className="mt-3 inline-block font-medium text-accent hover:underline">浏览资料库中的最新研究 →</Link>
+        </div>
       )}
 
       {pages.map((p, i) => (
@@ -390,15 +418,20 @@ export function ReportPaper({ report, index }: { report: ReportDetail; index: Re
             {report.flashes.map((f, i) => (
               <li key={`${keyOf(f)}-${i}`} className="flex break-inside-avoid gap-2.5 border-b border-line py-3 text-[14.5px] leading-[1.65]">
                 <span className="mt-[9px] size-1.5 shrink-0 rounded-full bg-accent" aria-hidden="true" />
-                <span className="min-w-0">
-                  {f.itemId ? (
+                <span className="min-w-0 [overflow-wrap:anywhere]">
+                  {!f.available ? (
+                    <span className="text-ink-4"><s>{f.title}</s> · 该内容已下架或调整展示方式。</span>
+                  ) : f.itemId ? (
                     <Link to={`/items/${f.itemId}`} className="text-ink transition-colors hover:text-accent">
                       {f.title}
                     </Link>
                   ) : (
                     <span className="text-ink">{f.title}</span>
                   )}
-                  <span className="ml-2 text-[12px] text-ink-4">{shortSourceName(f.sourceName)}</span>
+                  {f.available && <span className="pl-2 inline-flex max-w-full flex-wrap items-center gap-x-2 text-[12px] text-ink-4">
+                    {shortSourceName(f.sourceName)}
+                    <Original c={f} />
+                  </span>}
                 </span>
               </li>
             ))}
@@ -411,10 +444,12 @@ export function ReportPaper({ report, index }: { report: ReportDetail; index: Re
       <footer className="py-10 text-center">
         <div className="text-[13px] font-semibold tracking-[0.6em] text-ink-4">（本期完）</div>
         <p className="mt-3 text-[12px] text-ink-4">
-          {SITE.name} {KIND_LABEL[report.kind]}由编辑系统根据公开来源自动{daily ? "编辑" : "综合"}，每条均附原文 ·{" "}
-          <Link to={daily ? "/daily/archive" : "#report-history"} className="font-medium text-ink-3 transition-colors hover:text-accent">
-            {daily ? "日报合订本" : `往期${KIND_LABEL[report.kind]}`}
-          </Link>
+          {SITE.name} {KIND_LABEL[report.kind]}由编辑系统根据公开来源自动{daily ? "编辑" : "综合"}。
+          {(daily || index.some((entry) => entry.key !== report.key)) && (
+            <Link to={daily ? "/daily/archive" : "#report-history"} className="ml-2 font-medium text-ink-3 transition-colors hover:text-accent">
+              {daily ? "日报合订本" : `往期${KIND_LABEL[report.kind]}`}
+            </Link>
+          )}
         </p>
       </footer>
     </article>

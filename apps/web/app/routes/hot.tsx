@@ -249,7 +249,9 @@ export default function HotPage() {
 
       {!lead ? (
         <div className="card rounded-sheet">
-          <EmptyState title="暂时没有热点">还没有足够多来源共同讨论的事件。</EmptyState>
+          <EmptyState title="暂时没有热点" action={<Link to="/topics" className="font-medium text-accent hover:underline">按研究专题浏览 →</Link>}>
+            还没有足够多来源共同讨论的事件。
+          </EmptyState>
         </div>
       ) : (
         <>
