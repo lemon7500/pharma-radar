@@ -1,5 +1,5 @@
 import { SITE, withSubject } from "@aihot/industry/site";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { Presence } from "../components/ui/Presence";
 import { pageMeta, siteUrl } from "../lib/seo";
@@ -58,6 +58,8 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
   const [state, setState] = useState<{ kind: "idle" | "sending" | "done" | "error"; message?: string; id?: number }>({ kind: "idle" });
   const [dragging, setDragging] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const shotAction = useRef<HTMLButtonElement>(null);
+  const followShotFocus = useRef(false);
   const sending = useRef(false);
   const submission = useRef(new FeedbackSubmission());
 
@@ -109,8 +111,19 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
     return () => URL.revokeObjectURL(previewUrl);
   }, [previewUrl]);
 
+  // The add and remove buttons replace each other. Leave focus alone on paste in a text field.
+  const hasShot = Boolean(shot);
+  function replaceShot(next: typeof shot) {
+    followShotFocus.current = Boolean(next) !== hasShot && shotAction.current === document.activeElement;
+    setShot(next);
+  }
+  useLayoutEffect(() => {
+    if (followShotFocus.current && document.activeElement === document.body) shotAction.current?.focus();
+    followShotFocus.current = false;
+  }, [hasShot]);
+
   function rejectShot(message: string) {
-    setShot(null);
+    replaceShot(null);
     setMissingScreenshot(true);
     change(draft, true);
     setState({ kind: "error", message });
@@ -125,7 +138,7 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
     catch { return rejectShot("无法预览截图，请重新选图。"); }
     setMissingScreenshot(false);
     change(draft, true);
-    setShot({ file, url, loaded: false });
+    replaceShot({ file, url, loaded: false });
     setState({ kind: "idle" });
   };
 
@@ -313,13 +326,14 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
                   <div className="truncate text-[13px] font-medium text-ink-2">{shot.file.name}</div>
                   <div className="mono mt-0.5 text-[11.5px] text-ink-4">{(shot.file.size / 1024 / 1024).toFixed(2)} MB</div>
                 </div>
-                <button type="button" aria-label="移除截图" onClick={() => { setShot(null); setLegacyAttachment(false); change(draft, false); }} className="grid size-11 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-surface hover:text-ink">
+                <button ref={shotAction} type="button" aria-label="移除截图" onClick={() => { replaceShot(null); setLegacyAttachment(false); change(draft, false); }} className="grid size-11 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-surface hover:text-ink">
                   <IconClose size={15} />
                 </button>
               </div>
             ) : (
               <button
                 type="button"
+                ref={shotAction}
                 onClick={() => fileRef.current?.click()}
                 className={`group flex w-full items-center gap-3.5 rounded-card border border-dashed px-4 py-3.5 text-left transition-colors ${dragging ? "border-accent bg-accent-softer" : "border-line-strong hover:border-ink-4 hover:bg-bg-sunk/60"}`}
               >
@@ -332,7 +346,7 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
                 </span>
               </button>
             )}
-            <input ref={fileRef} type="file" aria-label="选择问题截图" accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={(e) => { pick(e.target.files?.[0]); e.target.value = ""; }} />
+            <input ref={fileRef} type="file" aria-label="选择问题截图" accept="image/png,image/jpeg,image/webp" hidden onChange={(e) => { pick(e.target.files?.[0]); e.target.value = ""; }} />
           </div>
 
           <Presence show={state.kind === "error"} enter="anim-notice-in" exit="anim-fade-out" duration={160}>
