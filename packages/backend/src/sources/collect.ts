@@ -251,16 +251,20 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
 
     if (firstImport) nextCursor.initializedAt = new Date().toISOString();
     nextCursor.lastOkAt = new Date().toISOString();
-    const advanced = await sql`
-      UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
-        health = 'ok', cursor = ${sql.json(nextCursor as never)}, updated_at = now(),
-        next_fetch_at = now() + make_interval(mins => interval_minutes)
-      WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}
-      RETURNING id`;
-    if (!advanced.count) throw new FetchError("source cursor changed during collection; replay retained");
-    phase = "记录采集结果";
-    await sql`UPDATE fetch_runs SET status = 'ok', finished_at = now(), found_count = ${found}, new_count = ${created},
-                detail = ${detail ? sql.json(detail as never) : null} WHERE id = ${run!.id}`;
+    // Store and queue outside the transaction. Only advance alongside the successful run receipt.
+    await sql.begin(async tx => {
+      const advanced = await tx`
+        UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
+          health = 'ok', cursor = ${tx.json(nextCursor as never)}, updated_at = now(),
+          next_fetch_at = now() + make_interval(mins => interval_minutes)
+        WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? tx.json(source.cursor as never) : null}
+        RETURNING id`;
+      if (!advanced.count) throw new FetchError("source cursor changed during collection; replay retained");
+      phase = "记录采集结果";
+      const completed = await tx`UPDATE fetch_runs SET status = 'ok', finished_at = now(), found_count = ${found}, new_count = ${created},
+                  detail = ${detail ? tx.json(detail as never) : null} WHERE id = ${run!.id}`;
+      if (!completed.count) throw new FetchError("fetch result not recorded");
+    });
     return { sourceId, status: "ok", found, created, revised };
   } catch (error) {
     const budget = error instanceof BudgetExceededError;
@@ -272,8 +276,8 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
         health = CASE WHEN ${budget} THEN health WHEN fail_count + 1 >= 5 THEN 'failing' ELSE 'degraded' END,
         next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 ELSE LEAST(interval_minutes * (fail_count + 2), 360) END),
         updated_at = now()
-      WHERE id = ${sourceId}`;
-    await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created}, error = ${message} WHERE id = ${run!.id}`;
+      WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}`;
+    await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created}, error = ${message} WHERE id = ${run!.id} AND status <> 'ok'`;
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
 }

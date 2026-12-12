@@ -42,7 +42,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   const read = options.read ?? (url => fetchJsonData(source, url));
   let pages = 0, seen = 0;
   const candidates: Candidate[] = [];
-  const fetchPage = async (query: string, cursor: string) => {
+  const fetchPage = async (query: string, cursor: string, alreadyRead = 0) => {
     const url = pageUrl(source, query, cursor);
     options.onRequest?.(pages + 1);
     const data = await read(url); pages++;
@@ -50,11 +50,15 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     const mapped = jsonListCandidates(source, data);
     if (mapped.length !== data.resultList.result.length) throw new FetchError("Europe PMC unmapped records; cursor retained");
     candidates.push(...mapped); seen += data.resultList.result.length;
-    const hitCount = Number(data.hitCount);
-    if (!Number.isFinite(hitCount) || hitCount < 0) throw new FetchError("Europe PMC invalid hit count");
-    const next = typeof data.nextCursorMark === "string" && data.nextCursorMark !== cursor ? data.nextCursorMark : null;
-    if (data.resultList.result.length === 15 && !next && hitCount > 15) throw new FetchError("Europe PMC missing continuation cursor");
-    return { next, hitCount, count: data.resultList.result.length };
+    const rawHits = data.hitCount;
+    const hitCount = typeof rawHits === "string" && /^\d+$/.test(rawHits) ? Number(rawHits) : rawHits;
+    const count = data.resultList.result.length;
+    if (!Number.isSafeInteger(hitCount) || hitCount < count || count > 15) throw new FetchError("Europe PMC invalid hit count");
+    const token = data.nextCursorMark;
+    const next = typeof token === "string" && token.trim() && token !== cursor && token !== "*" ? token : null;
+    // Count rows in this fixed window only. A short page need not be the last one.
+    if (alreadyRead + count < hitCount && (!next || !count)) throw new FetchError("Europe PMC missing continuation cursor");
+    return { next, hitCount, count };
   };
   const advance = (window: Window, result: Awaited<ReturnType<typeof fetchPage>>) => {
     window.read += result.count; window.hitCount = result.hitCount;
@@ -67,7 +71,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   if (state.windows[0]?.query === latestQuery && state.windows[0]?.cursor === "*") advance(state.windows[0], latest);
   while (pages < 3 && state.windows.length) {
     const window = state.windows[0]!;
-    advance(window, await fetchPage(window.query, window.cursor));
+    advance(window, await fetchPage(window.query, window.cursor, window.read));
   }
   const unique = [...new Map(candidates.map(c => [c.bibliography?.doi ?? c.url, c])).values()];
   return { candidates: unique, cursor: state, detail: {

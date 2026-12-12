@@ -3,9 +3,10 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { sql, closeDb } from "@aihot/backend/db";
 import { collectSource } from "@aihot/backend/sources/collect";
+import { stopBoss } from "@aihot/backend/jobs/queue";
 import { FetchError } from "@aihot/backend/sources/types";
 
-after(async () => { await closeDb(); });
+after(async () => { await stopBoss(); await closeDb(); });
 const config = {
   url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=drug",
   itemsPath: "resultList.result", titlePaths: ["title"], urlTemplate: "https://europepmc.org/article/MED/{id}",
@@ -16,6 +17,13 @@ const page = (n: number) => ({
   hitCount: 32, nextCursorMark: fixture + n, resultList: { result: [{ id: String(n), title: "Drug study" }] },
 });
 const cases = [
+  [1, "命中数异常", () => ({ hitCount: null, resultList: { result: [] } })],
+  [1, "命中数异常", () => ({ hitCount: 1.5, resultList: { result: [] } })],
+  [1, "缺少续页标记", () => ({ hitCount: 4, resultList: { result: [] } })],
+  [1, "缺少续页标记", () => ({ ...page(1), hitCount: 2, nextCursorMark: null })],
+  [2, "缺少续页标记", () => ({ ...page(2), nextCursorMark: " " })],
+  [2, "缺少续页标记", () => ({ ...page(2), nextCursorMark: fixture + 1 })],
+  [2, "缺少续页标记", () => ({ hitCount: 32, nextCursorMark: "tail", resultList: { result: [] } })],
   [1, "请求超时", () => { throw new DOMException(fixture, "TimeoutError"); }],
   [1, "连接超时", () => { throw new Error(fixture, { cause: Object.assign(new Error(fixture), { code: "UND_ERR_CONNECT_TIMEOUT" }) }); }],
   [1, "域名解析失败", () => { throw new Error(fixture, { cause: Object.assign(new Error(fixture), { code: "EAI_AGAIN" }) }); }],
@@ -62,3 +70,71 @@ for (const [badPage, category, fail] of cases) {
     assert.deepEqual({ ...ok }, {health: "ok", fail_count: 0, last_error: null, delay: 10800});
   });
 }
+
+test("Europe PMC resumes after a short page and accepts a full final page without an extra cursor", async t => {
+  const id = "safe-pmc-" + tag();
+  await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes)
+    VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(config)},${sql.json(initial)},180)`;
+  t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${id}`; });
+  const rows = Array.from({ length: 15 }, (_, i) => ({ id: tag() + i, title: "Synthetic study " + i }));
+  const first = { hitCount: 16, nextCursorMark: "tail", resultList: { result: [{id: tag(), title: "Synthetic study"}] } };
+  const tail = { hitCount: 16, resultList: { result: rows } };
+  const cursors: string[] = [];
+  const result = await collectSource(id, { europePmcRead: async url => {
+    const cursor = new URL(url).searchParams.get("cursorMark")!;
+    cursors.push(cursor);
+    return cursor === "*" ? first : tail;
+  } });
+  assert.equal(result.status, "ok");
+  assert.deepEqual(cursors, ["*", "tail"]);
+  const [saved] = await sql`SELECT cursor FROM sources WHERE id=${id}`;
+  assert.deepEqual(saved!.cursor.europePmc.windows, []);
+});
+
+test("Europe PMC rolls back cursor and last success when the success receipt is not stored", async t => {
+  const key = tag(), id = "safe-pmc-" + key, fn = "prevent_pmc_receipt_" + key;
+  await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes)
+    VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(config)},${sql.json(initial)},180)`;
+  t.after(async () => {
+    await sql.unsafe(`DROP TRIGGER IF EXISTS ${fn} ON fetch_runs`);
+    await sql.unsafe(`DROP FUNCTION IF EXISTS ${fn}()`);
+    await sql`UPDATE sources SET enabled=false WHERE id=${id}`;
+  });
+  await sql.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      IF NEW.source_id = '${id}' AND NEW.status = 'ok' THEN RETURN NULL; END IF;
+      RETURN NEW;
+    END $$`);
+  await sql.unsafe(`CREATE TRIGGER ${fn} BEFORE UPDATE ON fetch_runs FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+  const empty = async () => ({ hitCount: 0, resultList: { result: [] } });
+  const failed = await collectSource(id, { europePmcRead: empty });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error, "Europe PMC · 记录采集结果失败");
+  const [row] = await sql`SELECT s.cursor, s.last_ok_at, s.fail_count, r.status FROM sources s
+    JOIN fetch_runs r ON r.source_id=s.id WHERE s.id=${id}`;
+  assert.deepEqual({ ...row }, { cursor: initial, last_ok_at: null, fail_count: 1, status: "failed" });
+  await sql.unsafe(`DROP TRIGGER ${fn} ON fetch_runs`);
+  const retry = await collectSource(id, { europePmcRead: empty });
+  assert.equal(retry.status, "ok");
+  const [after] = await sql`SELECT s.fail_count, s.last_ok_at IS NOT NULL AS recovered, r.status FROM sources s
+    JOIN fetch_runs r ON r.source_id=s.id WHERE s.id=${id} AND r.status='ok'`;
+  assert.deepEqual({ ...after }, { fail_count: 0, recovered: true, status: "ok" });
+});
+
+test("a stale Europe PMC failure cannot overwrite a newer successful source check", async t => {
+  const id = "safe-pmc-" + tag();
+  await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes)
+    VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(config)},${sql.json(initial)},180)`;
+  t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${id}`; });
+  const empty = async () => ({ hitCount: 0, resultList: { result: [] } });
+  const stale = await collectSource(id, { europePmcRead: async () => {
+    assert.equal((await collectSource(id, { europePmcRead: empty })).status, "ok");
+    return empty();
+  } });
+  assert.equal(stale.status, "failed");
+  const [row] = await sql`SELECT health, fail_count, last_error, last_ok_at IS NOT NULL AS refreshed,
+    extract(epoch FROM (next_fetch_at-last_ok_at))::int AS delay FROM sources WHERE id=${id}`;
+  assert.deepEqual({ ...row }, { health: "ok", fail_count: 0, last_error: null, refreshed: true, delay: 10800 });
+  const runs = await sql`SELECT status FROM fetch_runs WHERE source_id=${id} ORDER BY status::text`;
+  assert.deepEqual(Array.from(runs, r => r.status), ["failed", "ok"]);
+});

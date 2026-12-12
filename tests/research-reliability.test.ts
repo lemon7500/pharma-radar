@@ -153,7 +153,7 @@ test('Europe PMC caps at three pages, moves sorting into the query and continues
 });
 test('pagination duplicates, empty tail, failures and source-query changes keep a safe resume position',async()=>{
  let count=0;
- const duplicate=await fetchEuropePmc(source,{now:Date.parse('2026-10-02'),read:async()=>{count++;return count<3?page(1,15,'cursor'+count):page(1,0,null);}});
+ const duplicate=await fetchEuropePmc(source,{now:Date.parse('2026-10-02'),read:async()=>{count++;return count<3?page(1,15,'cursor'+count,30):page(1,0,null,30);}});
  assert.equal(duplicate.candidates.length,15);assert.equal(duplicate.cursor.windows.length,0);assert.equal(duplicate.detail.duplicates,15);
  const pending=await fetchEuropePmc(source,{now:Date.parse('2026-10-02'),read:async()=>page(1,15,'cursor'+(++count))});
  const saved={...source,cursor:{europePmc:pending.cursor}},before=JSON.stringify(saved.cursor);count=0;
