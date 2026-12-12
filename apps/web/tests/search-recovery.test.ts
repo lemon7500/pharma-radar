@@ -275,3 +275,77 @@ test("topic empty states offer a real way out with and without area and date fil
     assert.equal(empty?.[1], target);
   }
 });
+
+async function inFlight(path: string, destination: string, Component: typeof AllPage, data: object) {
+  let release!: () => void;
+  const router = createMemoryRouter([{ path: "*", Component, loader: ({ request }) => {
+    if (new URL(request.url).pathname + new URL(request.url).search === destination)
+      return new Promise<object>(resolve => { release = () => resolve(data); });
+    return data;
+  } }], { initialEntries: [path] });
+  try {
+    await idle(router);
+    const pending = router.navigate(destination);
+    const html = render(router);
+    release(); await pending;
+    return html;
+  } finally { router.dispose(); }
+}
+
+test("while a query loads, the next library action includes its intent without treating old results as new", async () => {
+  const path = "/all?q=older&page=2&view=selected";
+  const next = { q: "newer", focus: "ai-pharma", area: "mechanisms", view: "selected", ...readerDates };
+  const data = { data: { ...pool("older"), page: 2, pageCount: 3 } };
+  const html = await inFlight(path, "/all?" + new URLSearchParams(next), AllPage, data);
+  assertLibraryLink(html, "发表最早", { ...next, sort: "oldest" });
+  assertLibraryLink(html, "编辑精选", { q: "newer", focus: "ai-pharma", area: "mechanisms", ...readerDates });
+  assertSearchScope(html, { focus: "ai-pharma", area: "mechanisms", view: "selected", ...readerDates });
+  assert.match(html, /aria-label="移除研究环节筛选：药理机制"/);
+  assert.match(html, /name="from"[^>]*value="2026-01-01"/);
+  assert.match(html, /“older”/);
+  assert.doesNotMatch(html, /暂时没有匹配的资料|aria-label="分页"/);
+});
+
+test("a pending selection on the timeline can be combined with another topic", async () => {
+  const foci = focusOptions.map(f => ({ ...f, description: "", total: 1 }));
+  const data = { overview: { refreshAt: null, hot: null, total: 0, updatedAt: null, foci, areas: [] }, pool: pool("") };
+  const html = await inFlight("/", "/?focus=" + bothFoci[0], HomePage, data);
+  assert.ok(html.includes('href="/?focus=' + encodeURIComponent(bothFoci.join(",")) + '"'));
+  assert.match(html, /role="status"/);
+  assert.ok(html.indexOf('aria-busy="true"') > html.indexOf('role="status"'));
+  assert.doesNotMatch(html, /当前条件下暂无资料/);
+});
+
+test("topic navigation carries pending area and dates only for the same topic", async () => {
+  const path = "/topics/ai-pharma";
+  const topic = { slug: "ai-pharma", name: "Test", definition: "", total: 0, indexable: false, related: [] };
+  const data = { data: { topic, items: [], page: 1, pageCount: 1, filteredTotal: 0, area: null } };
+  const query = "?area=mechanisms&from=2026-01-01";
+  const same = await inFlight(path + "/page/2", path + query, TopicPage, data);
+  assertLibraryLink(same, "在资料库组合筛选", { focus: "ai-pharma", area: "mechanisms", from: "2026-01-01" });
+  assert.match(same, /role="status"/);
+  const other = await inFlight(path, "/topics/other" + query, TopicPage, data);
+  assertLibraryLink(other, "在资料库组合筛选", { focus: "ai-pharma" });
+});
+
+test("an unrelated destination never supplies filters to a page still on screen", async () => {
+  const html = await inFlight("/all?q=older", "/items/another?focus=ai-pharma&q=other", AllPage, { data: pool("older") });
+  assertLibraryLink(html, "发表最早", { q: "older", sort: "oldest" });
+  assert.doesNotMatch(html, /上一次的结果|aria-busy="true"/);
+});
+
+test("outdated pages link to page one without dropping a reader's valid criteria", async () => {
+  const sp = { q: "old", focus: "ai-pharma", area: "mechanisms", sort: "oldest", ...readerDates };
+  const data = { ...pool("old"), page: 9, pageCount: 1, total: 7 };
+  const html = await renderReaderPage("/all?" + new URLSearchParams({ ...sp, page: "9", cursor: "stale" }), AllPage, { data });
+  assertLibraryLink(html, "返回第 1 页", sp);
+  assert.doesNotMatch(html, /没有匹配|清除条件，浏览/);
+  const topic = { slug: "ai-pharma", name: "Test", definition: "", total: 7, indexable: false, related: [] };
+  const issue = await renderReaderPage("/topics/ai-pharma/page/9?area=mechanisms&page=9&cursor=stale", TopicPage, {
+    data: { topic, items: [], page: 9, pageCount: 1, filteredTotal: 7, area: "mechanisms" },
+  });
+  assert.match(issue, /href="\/topics\/ai-pharma\?area=mechanisms"[^>]*>返回第 1 页/);
+  const overview = { refreshAt: null, hot: null, total: 7, updatedAt: null, foci: [], areas: [] };
+  const home = await renderReaderPage("/?page=9&focus=ai-pharma&cursor=stale", HomePage, { pool: data, overview });
+  assert.match(home, /href="\/\?focus=ai-pharma"[^>]*>返回第 1 页/);
+});

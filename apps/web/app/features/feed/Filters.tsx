@@ -1,9 +1,27 @@
 // Feed filters: the channel and category row, and search.
 import { useEffect, useRef, useState } from "react";
-import { Form, Link, useNavigation, useSearchParams } from "react-router";
+import { Form, Link, useLocation, useNavigation, useSearchParams } from "react-router";
 import { CATEGORY_KEYS, CATEGORY_LABELS, CHANNEL_LABELS, type CategoryKey, type ChannelKey } from "@aihot/contracts/taxonomy";
 import { IconClose, IconSearch } from "../../components/icons";
 import { PillTabs } from "../../components/ui/Tabs";
+
+/**
+ * During a slow load, build the next action from the destination already requested.
+ * Only controls use the pending URL. Counts and records stay tied to loaded data.
+ */
+export function useReaderNavigation(base: string) {
+  const [current] = useSearchParams();
+  const navigation = useNavigation();
+  const next = navigation.state === "loading" ? navigation.location : undefined;
+  const samePage = next && (next.pathname === base || (
+    base.startsWith("/topics/") && next.pathname.startsWith(base + "/page/") &&
+    /^\d+$/.test(next.pathname.slice(base.length + 6))
+  ));
+  return {
+    params: samePage ? new URLSearchParams(next.search) : current,
+    loading: !!samePage,
+  };
+}
 
 /** Same page with some query parameters changed (paging state dropped). */
 export function hrefWith(base: string, params: URLSearchParams, patch: Record<string, string | null>) {
@@ -55,7 +73,12 @@ export function SearchField({ action = "/all", defaultValue = "", keep = {}, var
   const [value, setValue] = useState(defaultValue);
   const navigation = useNavigation();
   const inputRef = useRef<HTMLInputElement>(null);
-  useEffect(() => setValue(defaultValue), [defaultValue]);
+  // A response for a query already submitted must not overwrite newer typing.
+  const { pathname } = useLocation();
+  const requested = pathname === action && navigation.state === "loading" && navigation.location?.pathname === action
+    ? new URLSearchParams(navigation.location.search).get("q")?.trim().slice(0, 200) ?? ""
+    : defaultValue;
+  useEffect(() => setValue(requested), [requested]);
   useSlashFocus(inputRef);
   useEffect(() => {
     if (autoFocus) inputRef.current?.focus();
