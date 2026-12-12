@@ -52,3 +52,76 @@ test("publication ordering happens before paging, not within an arrival-ordered 
   assert.deepEqual([...first.items,...second.items].map(i=>i.id),ids.reverse());
   assert.equal(new Set([...first.items,...second.items].map(i=>i.id)).size,42);
 });
+
+test("publication date filters keep rows, totals and pages together immediately after an edit", async () => {
+  // No q or fixed now: exercise the same pool path as a reader reopening a bookmarked range.
+  const oldDay = "2018-12-01", newDay = "2018-11-29";
+  const ids: string[] = [];
+  for (let i = 0; i < 41; i++) {
+    ids.push(await record(300 + i, oldDay, new Date(oldDay), new Date(oldDay)));
+  }
+  await sql`UPDATE publications SET tags=ARRAY[${S}]::text[] WHERE article_id IN ${sql(ids)}`;
+  const range = {channel:"all" as const, category:null, tag:S, timeBasis:"publication" as const};
+  const old = { ...range, from:oldDay, to:oldDay };
+  const revised = { ...range, from:newDay, to:newDay };
+  const corrected = ids[0]!;
+  const move = async (day: string) => {
+    await sql`UPDATE publications SET research=jsonb_set(research,'{bibliography,publishedDate}',to_jsonb(${day}::text))
+      WHERE article_id=${corrected}`;
+  };
+  const counts = async (oldTotal: number, newTotal: number) => {
+    for (const sort of ["newest", "oldest"] as const) {
+      const a = await loadPool({ ...old, sort });
+      const b = await loadPool({ ...old, sort, page:2 });
+      const c = await loadPool({ ...revised, sort });
+      assert.equal(a.total,oldTotal);
+      assert.equal(a.pageCount,oldTotal > 40 ? 2 : 1);
+      assert.equal(b.total,oldTotal);
+      assert.equal(b.pageCount,a.pageCount);
+      assert.equal(b.items.length,oldTotal-40);
+      assert.equal(new Set([...a.items,...b.items].map(item => item.id)).size,oldTotal);
+      assert.equal(c.total,newTotal);
+      assert.deepEqual(c.items.map(item => item.id),newTotal ? [corrected] : []);
+      if (newTotal) assert.equal(c.items[0]!.publicationTime!.date,newDay);
+    }
+    assert.equal((await loadPool({ ...range, from:oldDay })).total,oldTotal);
+    assert.equal((await loadPool({ ...range, to:newDay })).total,newTotal);
+  };
+  await counts(41,0);
+  await move(newDay);
+  await counts(40,1);
+  await sql`UPDATE publications SET eligible=false WHERE article_id=${corrected}`;
+  await counts(40,0);
+  await sql`UPDATE publications SET eligible=true WHERE article_id=${corrected}`;
+  await move(oldDay);
+  await counts(41,0);
+});
+
+test("bounded date scans cap after sorting, keeping both ends reachable in their own direction", async () => {
+  const prefix = `pool-cap-${T}-`;
+  const range = {channel:"all" as const, category:null, tag:prefix, timeBasis:"publication" as const,
+    from:"2017-01-01", to:"2017-01-31"};
+  try {
+    // Tied dates force the stable article-id tie-breaker across the 50-page boundary.
+    await sql`INSERT INTO articles(id,source_id,identity_key,url,title,discovered_at,timeline_at,published_at)
+      SELECT id,${S},id,'https://example.org/' || id,id,ts,ts,ts
+      FROM (SELECT ${prefix}::text || lpad(i::text,4,'0') AS id, '2017-01-07 10:00+08'::timestamptz AS ts
+        FROM generate_series(1,2001) AS i) x`;
+    await sql`INSERT INTO publications(article_id,source_id,url,title,channel,eligible,tags,discovered_at,timeline_at,sort_at,published_at)
+      SELECT id,source_id,url,title,'news',true,ARRAY[${prefix}]::text[],discovered_at,timeline_at,timeline_at,published_at
+      FROM articles WHERE source_id=${S} AND starts_with(id,${prefix})`;
+    for (const sort of ["newest","oldest"] as const) {
+      const first = await loadPool({...range, sort});
+      const last = await loadPool({...range, sort, page:51});
+      assert.equal(first.total,2000);
+      assert.equal(last.total,2000);
+      assert.equal(last.pageCount,50);
+      assert.equal(last.page,50);
+      assert.equal(last.items.length,40);
+      assert.equal(first.items[0]!.id, prefix + (sort === "newest" ? "2001" : "0001"));
+      assert.equal(last.items.at(-1)!.id, prefix + (sort === "newest" ? "0002" : "2000"));
+    }
+  } finally {
+    await sql`DELETE FROM articles WHERE source_id=${S} AND starts_with(id,${prefix})`;
+  }
+});

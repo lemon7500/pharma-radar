@@ -94,7 +94,7 @@ export function publicMatchCondition(terms: string[]) {
   );
 }
 
-/** Unfiltered-by-search totals only set the page count; they are reused for 30 seconds per filter. */
+/** Reuse counts for 30 seconds only when there is no search or date range. */
 const countCache = new Map<string, { at: number; n: number }>();
 const countPending = new Map<string, Promise<number>>();
 let countGeneration = 0;
@@ -155,6 +155,26 @@ export async function loadPool(query: PoolQuery): Promise<PoolResponse> {
   const like = (col: ReturnType<typeof sql>, t: string) => sql`${col} LIKE ${"%" + t + "%"}`;
   const run = async (db: Db) => {
     if (!q) {
+      if (from || to) {
+        // An editorial date correction can move an item between two warm ranges. Keep the
+        // page and capped total in one snapshot, including when the requested page is empty.
+        type DatedRow = Omit<ItemRow, "id"> & { id: string | null; total: number };
+        const result = await db<DatedRow[]>`
+          WITH matches AS MATERIALIZED (
+            SELECT p.article_id, (${at}) AS order_at
+            FROM publications p WHERE ${listedCondition(now)} AND p.eligible ${filters}
+            ORDER BY order_at ${direction} NULLS LAST, p.article_id ${direction} LIMIT ${cap}
+          ), page AS (
+            SELECT article_id, order_at FROM matches
+            ORDER BY order_at ${direction} NULLS LAST, article_id ${direction}
+            LIMIT ${POOL_PAGE_SIZE} OFFSET ${offset}
+          ), total AS (SELECT count(*)::int AS n FROM matches)
+          SELECT hydrated.*, total.n AS total FROM total LEFT JOIN LATERAL (
+            SELECT ${ITEM_COLUMNS}, page.order_at ${ITEM_FROM} JOIN page ON page.article_id = p.article_id
+          ) hydrated ON true ORDER BY hydrated.order_at ${direction} NULLS LAST, hydrated.id ${direction}`;
+        const rows = result.filter((r): r is ItemRow & { total: number } => r.id !== null);
+        return { rows, total: result[0]!.total };
+      }
       // Page ids from the timeline index first, then the joins for those rows only.
       const rows = await db<ItemRow[]>`
         WITH page AS (
