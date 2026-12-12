@@ -220,3 +220,62 @@ test("evidence: a review may cover published trials without acquiring a phase", 
   assert.deepEqual(result.profile.evidenceStages, ["clinical"]);
   assert.equal(result.profile.clinicalPhase, null);
 });
+
+for (const [name, source, text, excerpt] of [
+  ["mathematical minus", "The reported ratio was 2e−5%.", "结果为5%。"],
+  ["spaced fraction", "The reported ratio was 1 / 2%.", "结果为2%。"],
+  ["prefix comma", "这组受试者的观察结果为百分之2,5。", "结果为2%。"],
+  ["Chinese number and sign", "The exact rate was not measured.", "结果为二十%。"],
+  ["comma decimal", "The observed rate was 2,5% in adults.", "结果为5%。"],
+  ["clipped comma", "The observed rate was 2,5% in adults.", "结果为5%。", "5% in adults."],
+  ["thousands separator", "The reported ratio was 12,500%.", "结果为500%。"],
+  ["thin space", "The reported ratio was 12 500%.", "结果为500%。"],
+  ["exponent", "The reported ratio was 2e-5%.", "结果为5%。"],
+  ["fraction", "The reported ratio was 1/2%.", "结果为2%。"],
+  ["prefix range", "Of the 20 subjects, 12% improved.", "结果为百分之12至20。"],
+  ["points hyphen", "The change was 20%-points in adults.", "结果为20%。"],
+  ["clipped unit suffix", "The change was 20 percent points in adults.", "结果为20%。", "The change was 20 percent p"],
+  ["Chinese number without source", "The exact rate has not been measured.", "结果为百分之二十。"],
+  ["participant count", "We observed 20 participants in this group.", "改善比例为20%。"],
+  ["unrelated rate", "Among 20 cases, 15% reached the target.", "达标率为20％。"],
+  ["unrelated range start", "Among 12 cases, 20% reached the target.", "达标率为12至20%。"],
+  ["percentage points", "The change was 20 percentage points.", "变化为20%。"],
+  ["percentage as points", "The change was 20 percent.", "变化为20个百分点。"],
+  ["percentile", "The value was at the 20th percentile.", "结果为百分之20。"],
+  ["fractional digits", "The decrease was .20% on average.", "结果下降了20%。"],
+  ["clipped leading digit", "120% of the baseline was observed.", "结果为20%。", "20% of the baseline was observed."],
+  ["clipped unit", "The difference was 20 percent points.", "结果为20%。", "The difference was 20 percent"],
+  ["full-width digits", "We found 20 observations in total.", "结果为２０％。"],
+  ["another value in the material", "There were 20 subjects. The margin was 20%.", "结果为20%。", "There were 20 subjects."],
+] as const) test("evidence: percentage must be cited with its unit / " + name, () => {
+  const quote = excerpt ?? source;
+  const { material } = fixture(source);
+  const input = { claims: { results: { text, quote } } };
+  const stored = { ...baselineResearch(material), claims: { results: text } };
+  for (const result of [
+    validateResearchExtraction(input, material),
+    validateStoredResearch(stored, { "claims.results": quote }, material),
+  ]) {
+    assert.equal(result.profile.claims.results, null);
+    assert.equal(result.support["claims.results"], undefined);
+    assert.equal(result.rejections["claims.results"], "percentage-not-in-quote");
+  }
+  assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布：results。/);
+});
+
+for (const [quote, text] of [
+  ["The activity was reduced by 25 percent.", "活性降低25%。"],
+  ["The activity was reduced by 25 per cent.", "活性降低百分之25。"],
+  ["组间差异的范围为百分之12至20。", "估计范围为12–20%。"],
+  ["The estimated range was 12–20%.", "估计范围为12%至20%。"],
+  ["The estimated range was 12 to 20 percent.", "估计范围为12至20％。"],
+  ["The estimated range was 12%–20%.", "估计范围为12–20%。"],
+  ["The response was 12.5 % in the group.", "该组应答率为12.5%。"],
+  ["The change was 20 percentage points.", "变化为20个百分点。"],
+  ["受试组的比例为百分之20。", "该组占20％。"],
+  ["There were 20 participants in this group.", "该组共20人。"],
+] as const) test("evidence: preserve supported units / " + quote, () => {
+  const { material } = fixture(quote);
+  const result = validateAdminResearch({ claims: { results: { text, quote } } }, material);
+  assert.equal(result.profile.claims.results, text);
+});

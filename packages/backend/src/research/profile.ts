@@ -229,6 +229,53 @@ function comparisons(text: string): string[] {
   const canonical = text.replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/≤|<=/g,"≤").replace(/≥|>=/g,"≥");
   return [...canonical.matchAll(/(≤|≥|<|>)\s*(\d+(?:\.\d+)?)/g)].map(m=>m[1]+m[2]);
 }
+// Match the value and its unit together. Preserve offsets so that a clipped
+// quote cannot turn the tail of a decimal into a rate, or points into a rate.
+function percentageValues(text: string, bounds?: { from: number; to: number }): Set<string> {
+  const values = new Set<string>();
+  const { from, to } = bounds ?? { from: 0, to: text.length };
+  const source = text.replace(/[０-９．％]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const measured = /(?<![\d.])(?:(\d+(?:\.\d+)?|\.\d+)\s*(?:[-–—~～至到]|to\b)\s*)?(\d+(?:\.\d+)?|\.\d+)\s*((?:percentage|per\s*cent|%)[\s-]*points?\b|个?百分点|%|per\s*cent\b)/gi;
+  for (const match of source.matchAll(measured)) {
+    const [whole, start, end, unit] = match;
+    if (match.index < from || match.index + whole.length > to) continue;
+    const before = source.slice(Math.max(0, match.index - 16), match.index);
+    if (/\d(?:[,， ]|e[−+\-]?| *\/ *)$/i.test(before)) {
+      // Ambiguous numeric fragments cannot serve as evidence.
+      if (!bounds) values.add("ambiguous");
+      continue;
+    }
+    const kind = /point|百分点/i.test(unit!) ? "points" : "rate";
+    if (start) values.add(kind + start);
+    values.add(kind + end);
+  }
+  const prefixed = /百分之\s*(\d+(?:\.\d+)?|\.\d+)(?:\s*[-–—~～至到]\s*(\d+(?:\.\d+)?|\.\d+))?/g;
+  for (const match of source.matchAll(prefixed)) {
+    if (match.index < from || match.index + match[0].length > to) continue;
+    if (/^[,，]\d/.test(source.slice(match.index + match[0].length))) {
+      if (!bounds) values.add("ambiguous");
+      continue;
+    }
+    values.add("rate" + match[1]);
+    if (match[2]) values.add("rate" + match[2]);
+  }
+  return values;
+}
+function supportedPercentages(text: string, quote: string, corpus: string): boolean {
+  if (!/[%％]|per\s*cent|百分/i.test(text)) return true;
+  if (/百分之\s*[零〇一二三四五六七八九十百两]|[零〇一二三四五六七八九十百两]\s*[%％]/.test(text)) return false;
+  const claimed = percentageValues(text);
+  if (!claimed.size) return true;
+  if (claimed.has("ambiguous")) return false;
+  const excerpt = normalized(quote);
+  for (let at = corpus.indexOf(excerpt); at !== -1; at = corpus.indexOf(excerpt, at + 1)) {
+    // Parse with surrounding context but only count units wholly inside this excerpt.
+    const start = Math.max(0, at - 32), end = at + excerpt.length;
+    const cited = percentageValues(corpus.slice(start, end + 32), { from: at - start, to: end - start });
+    if ([...claimed].every(value => cited.has(value))) return true;
+  }
+  return false;
+}
 export function researchReady(profile: ResearchProfile): boolean {
   const c = profile.claims;
   return profile.documentType === "review" ? !!(c.object && c.results)
@@ -300,6 +347,11 @@ export function validateResearchExtraction(value: unknown, material: ResearchMat
     if (entry && typeof entry.text === "string" && entry.text.length > (c.key === "results" ? 800 : 600)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "claim-too-long"; continue; }
     const text = entry && string(entry.text, c.key === "results" ? 800 : 600);
     if (!text) continue;
+    if (!supportedPercentages(text, String(entry.quote), corpus)) {
+      delete support[`claims.${c.key}`];
+      rejections[`claims.${c.key}`] = "percentage-not-in-quote";
+      continue;
+    }
     const numbers = text.match(/\d+(?:\.\d+)?/g) || [];
     const citedNumbers = new Set(String(entry.quote).match(/\d+(?:\.\d+)?/g) || []);
     if (numbers.some(n => !citedNumbers.has(n))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "numbers-not-in-quote"; continue; }
