@@ -263,6 +263,122 @@ for (const [name, source, text, excerpt] of [
   assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布：results。/);
 });
 
+for (const [source, text, excerpt] of [
+  ["The reported probability was P < 0.05 for this survey.", "结果P=0.05。"],
+  ["The reported probability was P < 0.05 for this survey.", "结果P=0.05。", "0.05 for this survey."],
+  ["The sample weighed 12.5 mg in the archive.", "重量为12.5千克。"],
+  ["The sample weighed 12 mg in the archive.", "共纳入12人。"],
+  ["The document identifier was CODE-17α.", "资料编号为CODE-17β。"],
+  ["The duration was 12 ± 2 weeks in the survey.", "共纳入12人。"],
+  ["The archive was examined at 2, 4 and 8 weeks.", "共纳入4人。"],
+] as const) test("evidence: preserve statistical and measurement context / " + text + (excerpt ?? source), () => {
+  const { material } = fixture(source);
+  const result = validateResearchExtraction({ claims: { results: { text, quote: excerpt ?? source } } }, material);
+  assert.equal(result.profile.claims.results, null);
+  assert.equal(result.support["claims.results"], undefined);
+});
+
+for (const [source, text] of [
+  ["The threshold was ≥ −1.20 in this survey.", "阈值≤−1.20。"],
+  ["The threshold was > .5 in this survey.", "阈值<.5。"],
+  ["The threshold was < 1.2e−3 in this survey.", "阈值>1.2e-3。"],
+  ["The threshold was ＞ １．２ in this survey.", "阈值＜１．２。"],
+] as const) test("evidence: comparison direction / " + source, () => {
+  const { material } = fixture(source);
+  const result = validateResearchExtraction({ claims: { results: { text, quote: source } } }, material);
+  assert.equal(result.profile.claims.results, null);
+  assert.equal(result.rejections["claims.results"], "comparison-not-in-quote");
+});
+
+for (const [name, source, text, excerpt] of [
+  ["reverse percent range", "The reported range was 12 to 24 percent.", "比例为24%至12%。"],
+  ["exponent as interval", "The score in the survey was 1.2 × 10−3.", "分数为1.2×10至3。"],
+  ["date as count", "The survey began on 12 Mar 2024.", "研究共纳入12人。"],
+  ["clipped duration", "The survey lasted 17 days in total.", "持续17天。", "The survey lasted 17"],
+  ["clipped percent as count", "The archive reported 17% in total.", "共17人。", "The archive reported 17"],
+  ["percent as count", "The archive reported 17% in total.", "共17人。"],
+  ["time range as count", "The survey lasted 6–12 hours on average.", "共纳入6人。"],
+  ["second point as count", "Data were collected on days 7 and 14.", "共14人。"],
+  ["hyphenated time", "A 12-week assessment was scheduled.", "共12人。"],
+  ["embedded identifier", "The document code was R3B4 in this archive.", "共4人。"],
+  ["changed suffix", "The document code was CODE-17a in the report.", "编号为CODE-17b。"],
+  ["en dash", "The score was –17 in the survey.", "分数为17。"],
+  ["full-width digit substitution", "The survey included 17 participants.", "共纳入９９人。"],
+  ["mixed-width substitution", "The survey included 17 participants.", "共纳入1７９人。"],
+  ["clipped decimal", "The final score was 2.75 in the report.", "分数为75。", "75 in the report."],
+  ["clipped trailing precision", "The final score was 2.75 in the report.", "分数为2。", "The final score was 2"],
+  ["clipped leading digit", "There were 117 participants in the study.", "共17人。", "17 participants in the study."],
+  ["fractional number", "The final score was .75 in the report.", "分数为75。"],
+  ["exponent", "The final score was 2e−5 in the report.", "分数为5。"],
+  ["clipped exponent", "The final score was 2e−5 in the report.", "分数为5。", "5 in the report."],
+  ["thousands fragment", "There were 12,500 samples in the archive.", "共500份。", "500 samples in the archive."],
+  ["minus dropped", "The score was -17 in the final report.", "分数为17。"],
+  ["minus inserted", "The score was 17 in the final report.", "分数为−17。"],
+  ["minus clipped", "The score was −17 in the final report.", "分数为17。", "17 in the final report."],
+  ["isolated code", "The document code was CODE-17 in the archive.", "共17份。"],
+  ["clipped code", "The document code was CODE-17 in the archive.", "共17份。", "17 in the archive."],
+  ["changed identifier", "The document code was CODE-17 in the archive.", "编号为TEST-17。"],
+  ["time unit", "The monitoring period lasted 17 days.", "持续17周。"],
+  ["duration to timepoint", "The archive was monitored for 17 days.", "在第17天观察到变化。"],
+  ["timepoint to score", "The value at day 17 was 38 after adjustment.", "第38天的值为17。"],
+  ["spliced repeats", "The value was 17 at 238. The value was 17 at 2380.", "数值为17和23。", "The value was 17 at 23"],
+] as const) test("evidence: require a whole cited quantity / " + name, () => {
+  const { material } = fixture(source);
+  const quote = excerpt ?? source;
+  const input = { claims: { results: { text, quote } } };
+  const stored = { ...baselineResearch(material), claims: { results: text } };
+  for (const result of [
+    validateResearchExtraction(input, material),
+    validateStoredResearch(stored, { "claims.results": quote }, material),
+  ]) {
+    assert.equal(result.profile.claims.results, null);
+    assert.equal(result.support["claims.results"], undefined);
+    assert.equal(result.rejections["claims.results"], "numbers-not-in-quote");
+  }
+  assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布：results。/);
+});
+
+for (const [source, text, excerpt] of [
+  ["The survey used a 12-to-24-month follow-up.", "随访12至24个月。"],
+  ["The study lasted between 12 and 24 h.", "监测12至24小时。"],
+  ["Records were inspected at 2, 4 and 8 weeks.", "在2、4、8周时收集资料。"],
+  ["The document code was CODE‑17.", "档案编号为CODE-17。"],
+  ["The archive was monitored for 8 wk.", "监测8周。"],
+  ["The archive was monitored for 12 mo.", "监测12个月。"],
+  ["The archive was monitored for 3 yrs.", "监测3年。"],
+  ["The study began on 12 Mar 2024.", "研究开始于2024年3月12日。"],
+  ["The archive began on 2020-04-12.", "开始于2020年04月12日。"],
+  ["The age range was 17 to 34 years.", "年龄为17至34岁。"],
+  ["The score was measured at 24 h.", "第24小时测量分数。"],
+  ["The report shows P < .05 for this survey.", "结果P<0.05。"],
+  ["The mean was 1.5 (95% CI, 1.0–2.0).", "均值为1.5，95%置信区间为1.0至2.0。"],
+  ["The survey used a 12-week follow-up period.", "随访12周。"],
+  ["The survey covered a 5-year period.", "覆盖5年。"],
+  ["The survey used a 12-month follow-up period.", "随访12个月。"],
+  ["The survey lasted 24 h after entry.", "调查持续24小时。"],
+  ["The survey lasted 20 min after entry.", "调查持续20分钟。"],
+  ["The survey lasted 6–12 hours on average.", "调查历时6小时至12小时。"],
+  ["Data were collected on days 7 and 14.", "第7天和第14天收集数据。"],
+  ["Data were collected on days 3, 7 and 14.", "第3、7、14天收集数据。"],
+  ["The archive contained 12,345 entries.", "共12345条记录。"],
+  ["The threshold was ≥ −1.20 in the survey.", "阈值≥−1.20。"],
+  ["The survey included 17 participants.", "共纳入１７人。"],
+  ["The score was ２．７５ in the final report.", "分数为2.75。"],
+  ["The score was −17 in the final report.", "分数为-17。"],
+  ["The observed ratio was -2.5e-3 in the report.", "比值为−2.5e−3。"],
+  ["The score was 2.75 in the report. Later, 75 in the report.", "分数为75。", "75 in the report."],
+  ["The document code was CODE-17 in the archive.", "档案编号为CODE-17。"],
+  ["The marker IL-1β was measured in the samples.", "测量IL-1β。"],
+  ["The monitoring period lasted 17 days.", "持续17天。"],
+  ["The value at day 17 was 38 after adjustment.", "第17天的值为38。"],
+  ["The range was 12-20 percent in the survey.", "比例为12至20%。"],
+  ["The observed rate was 17 percent.", "比例为１７％。"],
+] as const) test("evidence: keep intact quantities / " + source, () => {
+  const { material } = fixture(source);
+  const result = validateAdminResearch({ claims: { results: { text, quote: excerpt ?? source } } }, material);
+  assert.equal(result.profile.claims.results, text);
+});
+
 for (const [quote, text] of [
   ["The activity was reduced by 25 percent.", "活性降低25%。"],
   ["The activity was reduced by 25 per cent.", "活性降低百分之25。"],

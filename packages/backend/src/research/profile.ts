@@ -225,9 +225,159 @@ function clinicalSupport(quote: string, body: string, type: ResearchProfile["doc
 
 export type ResearchSupport = Record<string, string>;
 export type ResearchRejections = Record<string, string>;
+// Keep offsets stable while folding full-width digits and mathematical signs.
+// Avoid NFKC here: x² and x2, for example, are not the same observation.
+function numericForm(text: string): string {
+  return text.toLowerCase().replace(/[０-９．％＋－＜＞＝]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/[−‐‑]/g, "-");
+}
+
+const measureUnits = [
+  ["day", /^(?:days?\b|天|日)/],
+  ["week", /^(?:(?:weeks?|wks?)\b|周|星期)/],
+  ["month", /^(?:(?:months?|mos?)\b|个月|月)/],
+  ["year", /^(?:(?:years?|yrs?)\b|年|岁)/],
+  ["hour", /^(?:(?:hours?|hrs?|h)\b|小时)/],
+  ["minute", /^(?:(?:minutes?|mins?)\b|分钟)/],
+  ["second", /^(?:(?:seconds?|secs?)\b|秒)/],
+  ["mg", /^(?:mg\b|毫克)/], ["kg", /^(?:kg\b|千克|公斤)/], ["g", /^(?:g\b|克)/],
+  ["km", /^(?:km\b|千米|公里)/], ["cm", /^(?:cm\b|厘米)/], ["mm", /^(?:mm\b|毫米)/],
+  ["percent", /^(?:%|per *cent\b|percentage points?\b|个?百分点)/],
+] as const;
+
+type Quantity = { start: number; end: number; value: string; unit: string };
+const decimal = (value: string) => value.replace(/^([+-]?)\./, (_, sign) => sign + "0.");
+
+// Date formats may differ between the source and the Chinese note. Match
+// the entire date, never its individual year, month and day as measurements.
+function calendarDate(value: string): string | null {
+  const parts = /^(\d{4})[-年](\d{1,2})[-月](\d{1,2})日?$/.exec(value);
+  if (parts) return [parts[1], parts[2]!.padStart(2, "0"), parts[3]!.padStart(2, "0")].join("-");
+  const named = /^(\d{1,2}) ([a-z]+) (\d{4})$/.exec(value);
+  if (!named) return null;
+  const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+  const month = months.indexOf(named[2]!.slice(0, 3)) + 1;
+  return month ? [named[3], String(month).padStart(2, "0"), named[1]!.padStart(2, "0")].join("-") : null;
+}
+
+// Parse a small region around the citation. Retain both ends of each value
+// so that a clipped digit, sign, identifier or unit cannot support a new fact.
+function quantities(text: string, from = 0, to = text.length): Set<string> {
+  const tokens: Quantity[] = [];
+  for (const match of text.matchAll(/\d{4}(?:-\d{2}-\d{2}|年\d{1,2}月\d{1,2}日)|\d{1,2} (?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?) \d{4}\b|(?:\d+(?:[ ,]\d{3}(?!\d))*(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?/g)) {
+    const pos = match.index, end = pos + match[0].length;
+    const left = text.slice(Math.max(0, pos - 32), pos);
+    const right = text.slice(end, end + 24);
+    const point = /\b(days?|weeks?|months?|years?|hours?|minutes?)[ -]$/.exec(left);
+    const code = /[a-zα-ω][a-zα-ω0-9]*-?$/.exec(left);
+    const sign = /[+–-] ?$/.exec(left);
+    const prefix = /(百分之|第) ?$/.exec(left);
+    const token = { start: pos, end, value: decimal(match[0].replace(/[ ,]/g, "")), unit: "" };
+    const date = calendarDate(match[0]);
+    if (date) {
+      token.value = date;
+      token.unit = "date";
+      tokens.push(token);
+      continue;
+    }
+    if (/[×x] *10[-+]$/.test(left)) {
+      token.start -= 1;
+      token.value = text[token.start] + token.value;
+      token.unit = "exponent";
+    } else if (point) {
+      token.unit = "at:" + point[1]!.replace(/s$/, "");
+      token.start -= point[0].length;
+    } else if (code && !/\d-to-$/.test(left)) {
+      const suffix = /^[a-zα-ω][a-zα-ω0-9]*/.exec(right)?.[0] ?? "";
+      token.start -= code[0].length;
+      token.end += suffix.length;
+      token.value = text.slice(token.start, token.end);
+    } else if (prefix) {
+      token.unit = prefix[1] === "第" ? "ordinal" : "percent";
+      token.start -= prefix[0].length;
+    } else if (sign && !/[\d%] *[-–] ?$|\d-to-$/.test(left)) {
+      token.value = (sign[0].startsWith("+") ? "+" : "-") + token.value;
+      token.start -= sign[0].length;
+    }
+    const rel = /(?:[<>]=?|[≤≥]) *$/.exec(text.slice(Math.max(0, token.start - 4), token.start));
+    if (rel) token.start -= rel[0].length;
+    const gap = /^ *-? */.exec(right)![0];
+    for (const [kind, pattern] of measureUnits) {
+      const unit = pattern.exec(right.slice(gap.length));
+      if (!unit) continue;
+      if (kind === "year" && /^(?:19|20)\d{2}$/.test(token.value) && unit[0] === "年") break;
+      token.end = end + gap.length + unit[0].length;
+      token.unit = (token.unit === "ordinal" ? "at:" : "") + kind;
+      break;
+    }
+    if (!code && !token.unit && /^[a-zα-ω](?![a-zα-ω])/.test(right)) {
+      token.value += right[0];
+      token.end++;
+    }
+    tokens.push(token);
+  }
+  // English leads with the shared unit ("days 3, 7 and 14"). Chinese
+  // ordinals and ranges carry it at the end ("第3、7、14天", "6–12 h").
+  for (let i = 1; i < tokens.length; i++) {
+    const prev = tokens[i - 1]!, curr = tokens[i]!;
+    const gap = text.slice(prev.end, curr.start).trim();
+    if (!curr.unit && ((prev.unit.startsWith("at:") && /^(?:,|and|, and|to|[-–])$/.test(gap))
+      || (prev.unit === "percent" && /^(?:至|到|[-–~～])$/.test(gap)))) {
+      curr.unit = prev.unit;
+      curr.start = prev.start;
+    }
+  }
+  for (let i = tokens.length - 2; i >= 0; i--) {
+    const curr = tokens[i]!, next = tokens[i + 1]!;
+    const gap = text.slice(curr.end, next.start).trim();
+    const range = /^(?:to|-to-|至|到|[-–—~～、±])$/.test(gap);
+    const list = /^(?:,|and|, and|和)$/.test(gap) && /^(?:at:)?(?:day|week|month|year|hour|minute|second)$/.test(next.unit);
+    if ((!range && !list) || !next.unit || (curr.unit && curr.unit !== "ordinal")) continue;
+    curr.unit = next.unit;
+    curr.end = next.end;
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const curr = tokens[i]!;
+    const at = /(?:\bat |在)$/.exec(text.slice(Math.max(0, curr.start - 4), curr.start));
+    if ((!at && text[curr.start] !== "第") || !/^(?:day|week|month|year|hour|minute|second)$/.test(curr.unit)) continue;
+    const mark = curr.start - (at?.[0].length ?? 0);
+    for (let j = i; j < tokens.length && tokens[j]!.end === curr.end; j++) {
+      const member = tokens[j]!;
+      member.unit = "at:" + member.unit;
+      member.start = mark;
+    }
+  }
+  const whole = tokens.filter(q => q.start >= from && q.end <= to);
+  const values = new Set(whole.map(q => q.unit + ":" + q.value));
+  // A pair of individually supported percentages need not be a range.
+  for (let i = 1; i < whole.length; i++) {
+    const a = whole[i - 1]!, b = whole[i]!;
+    if (a.unit !== "percent" || b.unit !== "percent") continue;
+    if (a.end === b.end || a.start === b.start || /^(?:[-–—~～至到]|to)$/.test(text.slice(a.end, b.start).trim())) {
+      values.add("range:" + a.value + ":" + b.value);
+    }
+  }
+  return values;
+}
+
+function supportedNumbers(text: string, quote: string, corpus: string): boolean {
+  const claimed = quantities(numericForm(text));
+  if (!claimed.size) return true;
+  const excerpt = normalized(quote);
+  // Match in a single occurrence: the same words may start inside a decimal
+  // in one sentence and at a real numeric boundary in another.
+  for (let at = corpus.indexOf(excerpt); at !== -1; at = corpus.indexOf(excerpt, at + 1)) {
+    const start = Math.max(0, at - 40), end = at + excerpt.length;
+    const cited = quantities(numericForm(corpus.slice(start, end + 40)), at - start, end - start);
+    if ([...claimed].every(n => cited.has(n))) return true;
+  }
+  return false;
+}
+
 function comparisons(text: string): string[] {
-  const canonical = text.replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/≤|<=/g,"≤").replace(/≥|>=/g,"≥");
-  return [...canonical.matchAll(/(≤|≥|<|>)\s*(\d+(?:\.\d+)?)/g)].map(m=>m[1]+m[2]);
+  const canonical = numericForm(text).replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/≤|<=/g,"≤").replace(/≥|>=/g,"≥");
+  return [...canonical.matchAll(/(≤|≥|<|>|(?<=p\s?)=)\s*([+–-]?\s*(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)/g)]
+    .map(m => m[1]! + decimal(m[2]!.replace(/\s/g, "").replace(/–/g, "-")));
 }
 // Match the value and its unit together. Preserve offsets so that a clipped
 // quote cannot turn the tail of a decimal into a rate, or points into a rate.
@@ -240,7 +390,7 @@ function percentageValues(text: string, bounds?: { from: number; to: number }): 
     const [whole, start, end, unit] = match;
     if (match.index < from || match.index + whole.length > to) continue;
     const before = source.slice(Math.max(0, match.index - 16), match.index);
-    if (/\d(?:[,， ]|e[−+\-]?| *\/ *)$/i.test(before)) {
+    if (/\d(?:[,， ]|e[−+\-]?| *\/ *)$/i.test(before) && !/\d+\.\d+，$/.test(before)) {
       // Ambiguous numeric fragments cannot serve as evidence.
       if (!bounds) values.add("ambiguous");
       continue;
@@ -352,9 +502,7 @@ export function validateResearchExtraction(value: unknown, material: ResearchMat
       rejections[`claims.${c.key}`] = "percentage-not-in-quote";
       continue;
     }
-    const numbers = text.match(/\d+(?:\.\d+)?/g) || [];
-    const citedNumbers = new Set(String(entry.quote).match(/\d+(?:\.\d+)?/g) || []);
-    if (numbers.some(n => !citedNumbers.has(n))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "numbers-not-in-quote"; continue; }
+    if (!supportedNumbers(text, String(entry.quote), corpus)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "numbers-not-in-quote"; continue; }
     if (comparisons(text).some(comparison => !comparisons(String(entry.quote)).includes(comparison))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "comparison-not-in-quote"; continue; }
     if ((!profile.evidenceStages.includes("clinical") || profile.documentType === "review") && /临床疗效|临床有效|患者获益|已获批|治愈/.test(text)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "unsupported-clinical-conclusion"; continue; }
     if (c.key === "limitations" && /未(?:报告|说明|提供|提及)|没有(?:报告|说明|提供)|not (?:reported|provided|described)/i.test(text) && !/not (?:reported|provided|described)|未(?:报告|说明|提供|提及)/i.test(String(entry.quote))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "material-scope-is-not-study-limitation"; continue; }
