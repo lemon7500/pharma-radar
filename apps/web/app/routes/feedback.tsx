@@ -7,7 +7,7 @@ import { KEYS } from "../lib/local-state";
 import { IconCheck, IconClose, IconImage } from "../components/icons";
 import { RingMark } from "../components/Logo";
 import { AsideCard, ReadingLayout } from "../components/ui/Page";
-import { FeedbackDraftStore, FeedbackSubmission, feedbackOriginPath, type DraftStatus, type FeedbackDraft as Draft } from "../lib/feedback-submit";
+import { FeedbackDraftStore, FeedbackSubmission, ScreenshotPreparationError, feedbackOriginPath, tryFeedbackSend, type DraftStatus, type FeedbackDraft as Draft } from "../lib/feedback-submit";
 
 /** Shared caches may keep this page for five minutes. */
 export function headers() {
@@ -54,7 +54,7 @@ export default function FeedbackPage() {
 
 function FeedbackForm({ initialUrl }: { initialUrl: string }) {
   const [draft, setDraft] = useState<Draft>({ content: "", email: "", pageUrl: initialUrl });
-  const [shot, setShot] = useState<{ file: File; url: string } | null>(null);
+  const [shot, setShot] = useState<{ file: File; url: string; loaded: boolean } | null>(null);
   const [state, setState] = useState<{ kind: "idle" | "sending" | "done" | "error"; message?: string; id?: number }>({ kind: "idle" });
   const [dragging, setDragging] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -64,6 +64,8 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
   const store = useRef(new FeedbackDraftStore(KEYS.feedbackDraft));
   const [storage, setStorage] = useState<DraftStatus>("ok");
   const [missingScreenshot, setMissingScreenshot] = useState(false);
+  const [confirmSeparate, setConfirmSeparate] = useState(false);
+  const [legacyAttachment, setLegacyAttachment] = useState(false);
 
   useEffect(() => {
     const saved = store.current.open(() => localStorage, initialUrl);
@@ -71,11 +73,24 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
     if (saved) {
       setDraft(saved.draft);
       setMissingScreenshot(saved.missingScreenshot);
-      submission.current.restore(saved.draft, saved.submissionId);
+      setLegacyAttachment(saved.missingScreenshot && !saved.attachmentSeed);
+      submission.current.restore(saved.draft, saved.submissionId, saved.attachmentSeed);
     } else if (!initialUrl && document.referrer) {
       const from = feedbackOriginPath(document.referrer, location.origin);
       if (from) setDraft((d) => ({ ...d, pageUrl: from }));
     }
+    // Even two writes that raced between getItem and setItem generate storage events.
+    // Re-read the winning value so the losing tab can warn without erasing its text.
+    const recheck = () => setStorage(store.current.check());
+    const changed = (e: StorageEvent) => {
+      if (e.key === KEYS.feedbackDraft || e.key === null) recheck();
+    };
+    window.addEventListener("storage", changed);
+    window.addEventListener("pageshow", recheck);
+    return () => {
+      window.removeEventListener("storage", changed);
+      window.removeEventListener("pageshow", recheck);
+    };
   }, [initialUrl]);
 
   // Persist edits directly. A pending debounce loses the final keystroke on navigation.
@@ -83,61 +98,87 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
     if (sending.current) return;
     if (state.kind === "error") setState({ kind: "idle" });
     setDraft(next);
-    setStorage(store.current.save(next, attached));
+    setConfirmSeparate(false);
+    const seed = attached && !legacyAttachment && typeof crypto.randomUUID === "function" ? submission.current.attachmentSeed() : undefined;
+    setStorage(store.current.save(next, attached, seed));
   }
 
+  const previewUrl = shot?.url;
   useEffect(() => {
-    if (!shot) return;
-    return () => URL.revokeObjectURL(shot.url);
-  }, [shot]);
+    if (!previewUrl) return;
+    return () => URL.revokeObjectURL(previewUrl);
+  }, [previewUrl]);
+
+  function rejectShot(message: string) {
+    setShot(null);
+    setMissingScreenshot(true);
+    change(draft, true);
+    setState({ kind: "error", message });
+  }
 
   const pick = (file: File | null | undefined) => {
     if (sending.current || state.kind === "done" || !file) return;
-    if (!/^image\/(png|jpeg|webp)$/.test(file.type)) return setState({ kind: "error", message: "截图需要是 PNG、JPEG 或 WebP。" });
-    if (file.size > MAX_IMAGE) return setState({ kind: "error", message: "截图原图不超过 5 MB。" });
+    if (!/^image\/(png|jpeg|webp)$/.test(file.type)) return rejectShot("截图需要是 PNG、JPEG 或 WebP。");
+    if (!file.size || file.size > MAX_IMAGE) return rejectShot("截图不能为空，原图不超过 5 MB。");
+    let url: string;
+    try { url = URL.createObjectURL(file); }
+    catch { return rejectShot("无法预览截图，请重新选图。"); }
     setMissingScreenshot(false);
     change(draft, true);
-    setShot({ file, url: URL.createObjectURL(file) });
+    setShot({ file, url, loaded: false });
     setState({ kind: "idle" });
   };
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
-      const file = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith("image/"));
+      const file = e.clipboardData?.files[0];
       if (file) pick(file);
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
   });
 
+  const send = async () => {
+    const file = shot?.file ?? null;
+    const retryKey = file ? submission.current.attachmentSeed() : submission.current.prepareText(draft);
+    const saved = store.current.save(draft, Boolean(file), retryKey);
+    if (saved === "ok") setLegacyAttachment(false);
+    setStorage(saved);
+    if (saved === "changed" && !confirmSeparate) {
+      setConfirmSeparate(true);
+      return setState({ kind: "error", message: "本机草稿已变动，另一窗口可能已提交。请先核对反馈编号，确认需要另发时再继续。" });
+    }
+    setMissingScreenshot(false);
+    const res = await submission.current.send(draft, file);
+    const body = await res.json().catch((error: unknown) => { if (res.ok) throw error; return {}; });
+    if (!res.ok) {
+      const detail = typeof body?.detail === "string" ? body.detail.trim() : "";
+      return setState({ kind: "error", message: detail && detail.length <= 240 ? detail : "提交失败，请稍后再试。" });
+    }
+    if (!Number.isSafeInteger(body?.id) || body.id < 1) throw new Error("Invalid feedback receipt");
+    setStorage(store.current.save(null));
+    submission.current.complete();
+    setState({ kind: "done", id: body.id });
+    setDraft({ content: "", email: "", pageUrl: "" });
+    setShot(null);
+  };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (sending.current) return;
+    if (missingScreenshot || (shot && !shot.loaded)) {
+      return setState({ kind: "error", message: "请先核对截图预览，或选择仅发送文字。" });
+    }
     if (draft.content.trim().length < 2) return setState({ kind: "error", message: "请写下反馈内容。" });
     sending.current = true;
     setState({ kind: "sending" });
     try {
-      const file = shot?.file ?? null;
-      const id = submission.current.prepare(draft, file);
-      const saved = store.current.save(draft, Boolean(file), id);
-      setStorage(saved);
-      if (saved === "changed" && storage !== "changed") {
-        return setState({ kind: "error", message: "本机草稿已变动，另一窗口可能已提交。请核对后再点发送。" });
+      const acquired = await tryFeedbackSend(send, navigator);
+      if (!acquired) {
+        setState({ kind: "error", message: "另一窗口正在发送反馈，请先核对该窗口的提交结果。本页内容已保留。" });
       }
-      setMissingScreenshot(false);
-      const res = await submission.current.send(draft, file);
-      const body = await res.json().catch((error: unknown) => { if (res.ok) throw error; return {}; });
-      if (!res.ok) {
-        const detail = typeof body?.detail === "string" ? body.detail.trim() : "";
-        return setState({ kind: "error", message: detail && detail.length <= 240 ? detail : "提交失败，请稍后再试。" });
-      }
-      if (!Number.isSafeInteger(body?.id) || body.id < 1) throw new Error("Invalid feedback receipt");
-      setStorage(store.current.save(null));
-      submission.current.complete();
-      setState({ kind: "done", id: body.id });
-      setDraft({ content: "", email: "", pageUrl: "" });
-      setShot(null);
     } catch (error) {
+      if (error instanceof ScreenshotPreparationError) return setState({ kind: "error", message: error.message });
       setState({ kind: "error", message: error instanceof Error && error.name === "TimeoutError"
         ? "等待响应超时，尚未确认是否收到。可在本页重试同一份反馈。"
         : "尚未收到有效回执。请保留本页，稍后重试。" });
@@ -173,7 +214,7 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
 
   const field = "w-full rounded-card bg-bg-sunk text-ink outline-none ring-1 ring-inset ring-line-soft transition-[background-color,box-shadow] placeholder:text-ink-4 hover:ring-line-strong focus:bg-surface focus:shadow-[0_0_0_3px_var(--accent-soft)] focus:ring-accent dark:bg-bg-muted/60 dark:focus:bg-surface";
   const label = "mb-2 block text-[13px] font-semibold text-ink";
-  const canSend = draft.content.trim().length >= 2 && state.kind !== "sending";
+  const canSend = draft.content.trim().length >= 2 && state.kind !== "sending" && !missingScreenshot && (!shot || shot.loaded);
   return (
     <ReadingLayout aside={<FeedbackAside />}>
       <header>
@@ -251,16 +292,28 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
               截图 <span className="font-normal text-ink-4">（选填）</span>
             </span>
             {missingScreenshot && (
-              <p role="status" className="mb-2 text-[13px] text-ink-2">草稿不保存截图。如需附图请重新选择。若上次未收到回执，请先确认是否已提交，重新选图会生成新的提交编号。</p>
+              <div role="status" className="mb-2 text-[13px] text-ink-2">
+                <p>草稿不保存截图。重试时请重选原图，保持文字、邮箱和链接不变。改发纯文字会另行提交。若已收到反馈编号，请勿重发。</p>
+                <button type="button" className="min-h-11 text-accent underline" onClick={() => {
+                  setMissingScreenshot(false);
+                  setLegacyAttachment(false);
+                  change(draft, false);
+                }}>改为仅发送文字</button>
+              </div>
+            )}
+            {legacyAttachment && (
+              <p role="status" className="mb-2 text-[13px] text-ink-2">旧草稿无法识别上一次附图提交，请先核对是否已收到反馈编号。</p>
             )}
             {shot ? (
               <div className="flex items-center gap-4 well rounded-card p-3">
-                <img src={shot.url} alt="截图预览" className="h-16 w-24 shrink-0 rounded-control border border-line bg-surface object-cover" />
+                <img key={shot.url} src={shot.url} alt="截图预览" className="h-16 w-24 shrink-0 rounded-control border border-line bg-surface object-cover"
+                  onLoad={() => setShot(current => current === shot ? { ...shot, loaded: true } : current)}
+                  onError={() => rejectShot("无法预览截图，请重新选图。")} />
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[13px] font-medium text-ink-2">{shot.file.name}</div>
                   <div className="mono mt-0.5 text-[11.5px] text-ink-4">{(shot.file.size / 1024 / 1024).toFixed(2)} MB</div>
                 </div>
-                <button type="button" aria-label="移除截图" onClick={() => { setShot(null); change(draft, false); }} className="grid size-11 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-surface hover:text-ink">
+                <button type="button" aria-label="移除截图" onClick={() => { setShot(null); setLegacyAttachment(false); change(draft, false); }} className="grid size-11 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-surface hover:text-ink">
                   <IconClose size={15} />
                 </button>
               </div>
@@ -303,7 +356,7 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
             className="inline-flex h-11 shrink-0 items-center justify-center gap-2 self-start rounded-full bg-accent px-6 text-[14px] font-medium text-accent-contrast transition-[background-color,opacity] hover:bg-accent-ink disabled:bg-line-strong disabled:text-ink-4 sm:self-auto"
           >
             {state.kind === "sending" && <RingMark className="size-4" spinning />}
-            发送反馈
+            {confirmSeparate ? "确认仍要发送" : "发送反馈"}
           </button>
         </div>
       </form>
