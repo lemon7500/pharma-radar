@@ -157,3 +157,66 @@ test("evidence: explicit human allocation is sufficient for stage only", () => {
     assert.equal(result.profile.clinicalPhase, null);
   }
 });
+
+// The phase of a laboratory protocol or a cited dataset is not the phase of
+// the study being summarized. Clipping the quote must not change that.
+for (const [name, sentence, excerpt] of [
+  ["laboratory phase", "We conducted a phase II study of drug stability in cultured cells in vitro.", "a phase II study"],
+  ["phase with no human or clinical context", "We conducted a phase II study of compound stability.", "phase II study"],
+  ["clinical label in cell assay", "We evaluated cell cultures in vitro using the phase II clinical trial protocol.", "phase II clinical trial"],
+  ["archived trial", "We evaluated an algorithm using archived data from a published phase II clinical trial.", "phase II clinical trial"],
+  ["published trial outcomes", "We compared results from published phase II clinical trials.", "phase II clinical trials"],
+  ["secondary analysis", "We performed a secondary analysis of data from a phase II clinical trial.", "phase II clinical trial"],
+  ["trial record as input", "We evaluated a prediction model using phase II clinical trial data.", "phase II clinical trial"],
+  ["Chinese model inputs", "我们基于第2期临床试验数据开展了模型预测。", "第2期临床试验数据开展了模型预测"],
+  ["trial dataset", "We evaluated a prediction model using data from a phase II clinical trial.", "phase II clinical trial"],
+  ["reused Chinese data", "我们比较了来自已发表的第2期临床试验的数据。", "已发表的第2期临床试验的数据"],
+  ["Chinese laboratory", "本研究开展了体外细胞实验并比较了第2期临床试验的结果。", "比较了第2期临床试验的结果"],
+] as const) test("evidence: reject an unrelated phase in " + name, () => {
+  for (const quote of [sentence, excerpt]) {
+    const { material, input } = fixture(quote, "II", quote, sentence);
+    const result = validateResearchExtraction({ ...input,
+      claims: { results: { text: "已证实临床疗效。", quote } } }, material);
+    assert.deepEqual(result.profile.evidenceStages, []);
+    assert.equal(result.profile.clinicalPhase, null);
+    assert.equal(result.profile.claims.results, null);
+    assert.equal(result.rejections["claims.results"], "unsupported-clinical-conclusion");
+    assert.equal(result.support.clinicalPhase, undefined);
+    assert.throws(() => validateAdminResearch(input, material), /来源依据不足/);
+    const stored = { ...baselineResearch(material), evidenceStages: ["clinical"], clinicalPhase: "II" };
+    const checked = validateStoredResearch(stored, { "evidenceStages.clinical": quote, clinicalPhase: quote }, material);
+    assert.deepEqual(checked.profile.evidenceStages, []);
+    assert.equal(checked.profile.clinicalPhase, null);
+  }
+});
+
+test("evidence: the sentence can establish human participation in a phase study", () => {
+  for (const sentence of [
+    "In this phase II study we enrolled patients and measured tolerability.",
+    "We conducted a phase II study in adults with confirmed disease.",
+    "This phase II study enrolled 25 participants.",
+    "We conducted a phase II clinical study and found no benefit.",
+  ]) {
+    const result = fixture(sentence, "II");
+    assert.deepEqual(result.profile.evidenceStages, ["clinical"], sentence);
+    assert.equal(result.profile.clinicalPhase, "II", sentence);
+  }
+});
+
+test("evidence: reported enrollment can accompany a laboratory endpoint", () => {
+  const source = "In this phase II clinical trial, we enrolled 40 patients and measured ex vivo drug sensitivity.";
+  for (const quote of [source, "phase II clinical trial"]) {
+    const result = fixture(quote, "II", quote, source);
+    assert.deepEqual(result.profile.evidenceStages, ["clinical"]);
+    assert.equal(result.profile.clinicalPhase, "II");
+  }
+});
+
+test("evidence: a review may cover published trials without acquiring a phase", () => {
+  const quote = "This review assessed data from published phase II clinical trials.";
+  const { input, material } = fixture(quote, "II");
+  const result = validateResearchExtraction(input, { ...material,
+    bibliography: { ...bibliography, publicationTypes: ["Review"] } });
+  assert.deepEqual(result.profile.evidenceStages, ["clinical"]);
+  assert.equal(result.profile.clinicalPhase, null);
+});

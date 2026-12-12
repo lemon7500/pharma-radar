@@ -159,6 +159,19 @@ const nonTrialContext = [
 ];
 const priorStudies = /\b(?:prior|previous|earlier|historical|background)\b.{0,40}\b(?:trials?|studies|study)\b|\b(?:this|our) (?:systematic )?review\b|既往.{0,16}(?:临床|试验)|本综述/i;
 
+// Check the surrounding sentence, even when only "phase II study" was
+// quoted. A cited trial may be part of a review, but not the present trial.
+const labOnly = /\b(?:in[- ]vitro|ex[- ]vivo|cell(?:ular)? (?:cultures?|lines?|assays?)|cultured cells?)\b|体外(?:细胞|研究|实验|试验)|细胞(?:培养|实验|株|系)/i;
+const reusedTrial = [
+  /\b(?:using|used|trained on|applied to|analy[sz]ed|analy[sz]ing)\b.{0,55}\b(?:trials?|study)\s+(?:data|records?|samples?|datasets?)\b/i,
+  /(?:利用|基于|使用|分析).{0,35}临床(?:研究|试验)的?(?:数据|病历|记录|样本)/,
+  /\b(?:published|archived|pre[- ]?existing|external)\b.{0,80}\b(?:trials?|study|studies|data|records?)\b/i,
+  /\b(?:(?:secondary|post[- ]hoc|pooled) analys(?:is|es)|re[- ]?analy[sz](?:ed|ing|is)|(?:data|records?|datasets?|results|samples?) (?:from|of|derived from))\b.{0,85}\b(?:trials?|study|studies)\b/i,
+  /\b(?:trials?|study|studies)\b.{0,45}\b(?:dataset|database|data set|previously published|secondary analysis)\b/i,
+  /(?:已发表|既有|历史|存档|二次分析|再分析|引用|汇总分析).{0,45}(?:临床|试验|患者|数据)|(?:试验|临床研究).{0,30}(?:二次分析|再分析|数据库)/,
+];
+const humanParticipants = /\b(?:patients?|participants?|adults?|volunteers?|human subjects?)\b(?!['’]? (?:data|records?|samples?|images?|charts?))|患者|受试者/i;
+
 // A phase must qualify the actual trial, not a group number or metabolic phase.
 const englishPhase = /\bphase[\s-]+(IV|III|II|I|[1-4])(?:\s*\/\s*(IV|III|II|I|[1-4]))?[\s-]+(?:(?:randomi[sz]ed|controlled|clinical|multicent(?:re|er)|open-label|double-blind|placebo-controlled)[,\s-]+){0,6}(?:trials?|study)\b/i;
 const chinesePhase = /(?:第\s*|(?<![\da-z/]))(IV|III|II|I|[1-4])(?:\s*\/\s*(IV|III|II|I|[1-4]))?\s*期(?:随机|对照|双盲|多中心)*临床(?:研究|试验)/i;
@@ -199,6 +212,10 @@ function clinicalSupport(quote: string, body: string, type: ResearchProfile["doc
     const sentence = body.slice(left, right);
     if (nonTrialContext.some(pattern => pattern.test(sentence))) continue;
     if (phase && explicitPhase(sentence) !== citedPhase) continue;
+    if (citedPhase && !clinicalStudy.test(sentence) && !humanParticipants.test(sentence)
+      && !/\brandomi[sz]ed (?:controlled )?trials?\b/i.test(sentence)) continue;
+    if (type !== "review" && reusedTrial.some(pattern => pattern.test(sentence))) continue;
+    if (type !== "review" && labOnly.test(sentence) && !humanAllocation.test(sentence)) continue;
     if (type !== "review" && !humanAllocation.test(sentence) && !studyActivity.test(sentence)) continue;
     if (type !== "review" && priorStudies.test(sentence)) continue;
     return true;
