@@ -586,7 +586,7 @@
 .reading-significance p { font-size:14px; }
 .research-claim-sections section { border-bottom:1px solid var(--line); padding-bottom:24px; }
 .reading-content .claim-missing { font-size:14px; color:var(--ink-3); }
-.research-citation { border-top:2px solid var(--ink); padding-top:24px; }
+.research-citation { scroll-margin-top:8px; border-top:2px solid var(--ink); padding-top:24px; }
 .research-citation p { font-family:"IBM Plex Sans",var(--font-sans); font-size:14px; }
 .research-citation a { display:inline-flex; align-items:center; min-height:44px; margin:16px 24px 0 0; font-size:13px; color:var(--accent-ink); }
 .reading-rail { border-left:1px solid var(--line); padding-left:24px; min-width:0; }
