@@ -30,9 +30,9 @@ export function ResearchTimeline({ items, editorial = false }: { items: FeedItem
 export function PublicationRange({ base = "/all" }: { base?: string }) {
   const [params] = useSearchParams();
   return <Form method="get" action={base} className="publication-range">
-    {[...params].filter(([k]) => !["from", "to", "page", "cursor", "search"].includes(k)).map(([k,v]) => <input type="hidden" name={k} value={v} key={k} />)}
+    {[...params].filter(([k]) => !["from", "to", "page", "cursor", "search"].includes(k)).map(([k,v],i) => <input type="hidden" name={k} value={v} key={`${k}-${i}`} />)}
     <label>起始发表日期<input type="date" name="from" defaultValue={params.get("from") || ""} key={`from-${params.get("from")}`} /></label><label>截止发表日期<input type="date" name="to" defaultValue={params.get("to") || ""} key={`to-${params.get("to")}`} /></label><button type="submit">按日期检索</button>
-    {(params.has("from") || params.has("to")) && <Link to={(() => { const sp = new URLSearchParams(params); sp.delete("from"); sp.delete("to"); sp.delete("page"); return base + (sp.size ? "?"+sp : ""); })()}>清除日期</Link>}
+    {(params.has("from") || params.has("to")) && <Link to={(() => { const sp = new URLSearchParams(params); sp.delete("from"); sp.delete("to"); sp.delete("page"); sp.delete("cursor"); sp.delete("search"); return base + (sp.size ? "?"+sp : ""); })()}>清除日期</Link>}
   </Form>;
 }
 
