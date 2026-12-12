@@ -71,12 +71,14 @@ test("source-aware public time preserves proved clocks, rejects false precision 
 test("site, v1, Markdown, RSS and MCP share source precision without leaking private date evidence", async () => {
   const ids = {
     exact:await record("exact",instant,day,exact,true),
+    withoutDay:await record("without-day",instant,null,exact,true),
     date:await record("date",new Date(day),day,sourcePublicationTime(day,new Date(day)),true),
     old:await record("old",null,"2010-03-04",undefined,true),
     unknown:await record("unknown",null,null,undefined,true),
   };
   const expected = {
-    exact:{date:day,time:beijingTime(instant),precision:"time"}, date:{date:day,time:null,precision:"day"},
+    exact:{date:day,time:beijingTime(instant),precision:"time"},
+    withoutDay:{date:day,time:beijingTime(instant),precision:"time"}, date:{date:day,time:null,precision:"day"},
     old:{date:"2010-03-04",time:null,precision:"day"},unknown:{date:null,time:null,precision:"unknown"},
   };
   const api = JSON.parse(await get(`/api/v1/items?mode=all&window=7d&limit=100&q=${T}`));
@@ -92,15 +94,17 @@ test("site, v1, Markdown, RSS and MCP share source precision without leaking pri
     assert.equal(v1.publishedAt,site.publishedAt,"historical publishedAt stays compatible");
     assert.equal(v1.discoveredAt,site.discoveredAt,"historical discoveredAt stays compatible");
     const md=await get(`/items/${id}/markdown`);
-    const stamp=kind==="unknown" ? "发表时间待确认" : kind==="old" ? "2010-03-04" : kind==="exact" ? `${day} ${beijingTime(instant)} (UTC+08:00)` : day;
+    const exactClock=kind==="exact" || kind==="withoutDay";
+    const stamp=kind==="unknown" ? "发表时间待确认" : kind==="old" ? "2010-03-04" : exactClock ? `${day} ${beijingTime(instant)} (UTC+08:00)` : day;
     assert.ok(md.includes(`- 发表时间：${stamp}\n`));
+    assert.ok(md.includes(`- 发表日期：${site.publicationTime.date ?? "待确认"}\n`));
     assert.ok(md.includes(`- 本站收录时间：${now.toISOString()}`));
     assert.doesNotMatch(md,/PRIVATE-SOURCE-TOKEN|source_publication_time/);
     const entry=$("item").filter((_i,e)=>$(e).find("guid").text()===id);
     assert.equal(entry.length,1,`${kind} retained by compatible legacy RSS window`);
-    if(kind==="exact") assert.equal(entry.find("pubDate").text(),instant.toUTCString());
+    if(exactClock) assert.equal(entry.find("pubDate").text(),instant.toUTCString());
     else assert.equal(entry.find("pubDate").length,0,"unsupported clocks never enter RFC822 pubDate");
-    assert.equal(entry.find("dc\\:date").text(),kind==="unknown" ? "" : kind==="old" ? "2010-03-04" : kind==="exact" ? instant.toISOString() : day);
+    assert.equal(entry.find("dc\\:date").text(),kind==="unknown" ? "" : kind==="old" ? "2010-03-04" : exactClock ? instant.toISOString() : day);
     assert.ok(entry.find("description").text().includes(stamp));
   }
   const client=new Client({name:"public-time-test",version:"1.0.0"});

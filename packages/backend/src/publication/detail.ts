@@ -169,20 +169,23 @@ export async function exportMarkdown(id: string): Promise<{ filename: string; bo
   lines.push(`# ${row.title}`, "");
   if (row.original_title) lines.push(`> 原标题：${row.original_title}`, "");
   lines.push(`- 来源：${row.source_name}`);
-  lines.push(`- 发表时间：${publicationLabel(publicPublicationTime(row))}`);
+  const time = publicPublicationTime(row);
+  lines.push(`- 发表时间：${publicationLabel(time)}`);
   lines.push(`- 本站收录时间：${row.discovered_at.toISOString()}`);
   lines.push(`- ${SITE.name}：${itemUrl(row.id)}`);
   lines.push(`- 原文：${row.url}`, "");
   if (row.research && row.channel !== "x") {
     const r = row.research, b = r.bibliography;
     lines.push("## 文献信息", "", `- 作者：${b.authors.join("；") || "待确认"}`, `- 期刊：${b.journal || row.source_name}`,
-      `- DOI：${b.doi || "待确认"}`, `- 发表日期：${b.publishedDate || "待确认"}`,
+      `- DOI：${b.doi || "待确认"}`, `- 发表日期：${time.date || "待确认"}`,
       `- 同行评议：${b.isPreprint ? "预印本，尚未确认同行评议" : "以来源记录为准"}`,
       `- 文献类型：${DOCUMENT_TYPES.find(v => v.key === r.documentType)?.label || "待确认"}`,
       `- 来源属性：${SOURCE_ORIGINS.find(v => v.key === r.origin)?.label || "待确认"}`,
       `- 研究环节：${RESEARCH_AREAS.filter(v => r.areas.includes(v.key)).map(v => v.label).join("／") || "待确认"}`,
       `- 重点专题：${RESEARCH_FOCI.filter(v => r.foci.includes(v.key)).map(v => v.label).join("／") || "待确认"}`,
-      `- ${r.documentType === "review" ? "涵盖的证据" : "证据阶段"}：${EVIDENCE_STAGES.filter(v => r.evidenceStages.includes(v.key)).map(v => v.label).join("／") || "待确认"}`, "",
+      `- ${r.documentType === "review" ? "涵盖的证据" : "证据阶段"}：${EVIDENCE_STAGES.filter(v => r.evidenceStages.includes(v.key)).map(v => v.label).join("／") || "待确认"}`,
+      ...(!row.index_only && r.clinicalPhase && r.documentType === "original-research" && r.origin === "primary" && r.evidenceStages.includes("clinical")
+        ? [`- 临床分期：${r.clinicalPhase} 期`] : []), "",
       "## 材料范围", "", researchBasisLabel(r), "",
       r.status === "ready" ? "根据已获取材料整理，请核对来源原文。" : "材料不足或研究结构待整理，暂不生成深入导读。", "");
     if (r.materialKind === "abstract-supplement") lines.push("已核对公开摘要与补充材料，尚未核对论文正文。补充材料中的实验信息不能替代完整的方法与结果。", "");

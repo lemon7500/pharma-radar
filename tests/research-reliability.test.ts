@@ -106,7 +106,11 @@ test('review clinical evidence and publisher news preserve their own roles and c
  const news=baselineResearch({...material,bibliography:{...bibliography,publicationTypes:['News']}});assert.equal(news.origin,'secondary');assert.equal(news.materialKind,'publisher-summary');assert.equal(news.bibliography.doi,'10.1234/own');assert.equal(news.documentType,'news-policy');
  const brief=validateResearchExtraction({clinicalPhase:{value:'II',quote:'randomized phase II clinical trials'}},{title:'Publisher brief',bodyText:text,bibliography:{...bibliography,doi:'10.1234/brief-own',publicationTypes:['News In Brief']}});
  assert.equal(brief.profile.origin,'secondary');assert.equal(brief.profile.documentType,'news-policy');assert.equal(brief.profile.materialKind,'publisher-summary');assert.equal(brief.profile.bibliography.doi,'10.1234/brief-own');assert.equal(brief.profile.clinicalPhase,null);
- const clinical=validateResearchExtraction({evidenceStages:[{value:'clinical',quote:'randomized phase II clinical trials'}],clinicalPhase:{value:'II',quote:'randomized phase II clinical trials'}},{title:'Clinical trial',bodyText:text,bibliography});assert.equal(clinical.profile.clinicalPhase,'II');
+ const trialInput={evidenceStages:[{value:'clinical',quote:'randomized phase II clinical trials'}],clinicalPhase:{value:'II',quote:'randomized phase II clinical trials'}};
+ const background=validateResearchExtraction(trialInput,{title:'Clinical trial',bodyText:text,bibliography});
+ assert.deepEqual(background.profile.evidenceStages,[]);assert.equal(background.profile.clinicalPhase,null);
+ const clinical=validateResearchExtraction(trialInput,{title:'Clinical trial',bodyText:'We conducted randomized phase II clinical trials and assessed participant outcomes. We report efficacy and safety across all treatment groups.',bibliography});
+ assert.equal(clinical.profile.clinicalPhase,'II');
 });
 test('reviewed completed trials support covered clinical evidence but neither future trials nor an original-study background do',()=>{
  const quote='However, confidence in the clinical evidence remains low because most studies were small, single-center trials with heterogeneous interventions and comparators.';
