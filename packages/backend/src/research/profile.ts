@@ -375,9 +375,15 @@ function supportedNumbers(text: string, quote: string, corpus: string): boolean 
 }
 
 function comparisons(text: string): string[] {
-  const canonical = numericForm(text).replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/≤|<=/g,"≤").replace(/≥|>=/g,"≥");
-  return [...canonical.matchAll(/(≤|≥|<|>|(?<=p\s?)=)\s*([+–-]?\s*(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)/g)]
+  const canonical = numericForm(text).replace(/ｐ/g, "p").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/≤|<=/g,"≤").replace(/≥|>=/g,"≥");
+  const values = [...canonical.matchAll(/(≤|≥|<|>|(?<=p\s?)=)\s*([+–-]?\s*(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)/g)]
     .map(m => m[1]! + decimal(m[2]!.replace(/\s/g, "").replace(/–/g, "-")));
+  // The ordinary comparison tokens above only see the right bound of
+  // "0.01 < P < 0.05". Keep both limits from the same interval together.
+  for (const m of canonical.matchAll(/(?<![a-z0-9_.])((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)\s*([≤≥<>])\s*p\s*([≤≥<>])\s*((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)/g)) {
+    values.push(decimal(m[1]!) + m[2]! + "p" + m[3]! + decimal(m[4]!));
+  }
+  return values;
 }
 // Match the value and its unit together. Preserve offsets so that a clipped
 // quote cannot turn the tail of a decimal into a rate, or points into a rate.
@@ -426,6 +432,62 @@ function supportedPercentages(text: string, quote: string, corpus: string): bool
   }
   return false;
 }
+// Quotes and claims have already had one scientificText pass. Resolve at
+// most one extra layer of markup and require the stored form to be stable
+// when publication validates it again. Keep the original raw length limits.
+function stableClaimPart(value: string): string | null {
+  if (!/[<&]/.test(value)) return value;
+  const clean = collapseWhitespace(scientificText(value));
+  if (!clean || (/[<&]/.test(clean) && collapseWhitespace(scientificText(clean)) !== clean)) return null;
+  return clean;
+}
+
+// Abstain unless one complete sentence and one unqualified Chinese claim
+// have the same explicit subject or named groups. These are conflicts with
+// the cited excerpt, not inferences about uncited parts of the paper.
+function narrowClaimIssue(text: string, quote: string, body: string): string | null {
+  // Ignore layout spaces only at token boundaries, never inside numerals.
+  const claim = numericForm(text).replace(/ ?[。.]$/, "");
+  const perGroup = /^每组 ?(?:纳入|入组) ?(\d+) ?人$/.exec(claim);
+  const direction = /^(完成率|应答率|缓解率) ?(上升|升高|增加|下降|降低|减少) ?(\d+(?:\.\d+)?) ?%$/.exec(claim);
+  const improvement = /^(监测|研究|分析|调查) ?(?:证实|确认) ?(?:出现|存在) ?改善$/.exec(claim);
+  const groups = /^([ab]) ?组 ?(\d+(?:\.\d+)?) ?% ?[，,] ?([ab]) ?组 ?(\d+(?:\.\d+)?) ?%$/.exec(claim);
+  if (!perGroup && !direction && !improvement && !groups) return null;
+
+  const sentence = normalized(quote);
+  const at = body.indexOf(sentence);
+  if (at < 0 || !sentence.endsWith(".") || (at > 0 && !/[.?!。！？] $/.test(body.slice(at - 2, at)))
+    || (at + sentence.length < body.length && body[at + sentence.length] !== " ")
+    || body.indexOf(sentence, at + 1) !== -1) return null;
+
+  if (perGroup) {
+    const total = /^the (?:survey|study|trial) (?:included|enrolled) (?:a total of )?(\d+) participants\.$/.exec(sentence)
+      ?? /^a total of (\d+) participants were (?:enrolled|included)\.$/.exec(sentence);
+    if (total && total[1] === perGroup[1]) return "per-group-count-not-in-quote";
+  }
+  if (improvement) {
+    const noEvidence = /^the (monitoring|study|analysis|survey) (?:failed to|did not) (?:show|demonstrate) improvement(?: in this (?:survey|study))?\.$/.exec(sentence);
+    const subjects: Record<string, string> = { monitoring: "监测", study: "研究", analysis: "分析", survey: "调查" };
+    if (noEvidence && subjects[noEvidence[1]!] === improvement[1]) return "negation-conflict";
+  }
+  if (direction) {
+    const change = /^the (?:observed )?(completion|response|remission) rate (rose|increased|fell|decreased) by (\d+(?:\.\d+)?) ?(?:percent|%)\.$/.exec(sentence);
+    if (change && change[3] === direction[3]) {
+      const label = change[1] === "completion" ? "完成率" : change[1] === "response" ? "应答率" : "缓解率";
+      const rose = change[2] === "rose" || change[2] === "increased";
+      if (label === direction[1] && rose !== /^(?:上升|升高|增加)$/.test(direction[2]!)) return "rate-direction-conflict";
+    }
+  }
+  if (groups && groups[1] !== groups[3]) {
+    const rates = /^the rate was (\d+(?:\.\d+)?) ?(?:percent|%) in group ([ab]) and (\d+(?:\.\d+)?) ?(?:percent|%) in group ([ab])\.$/.exec(sentence);
+    if (rates && rates[2] !== rates[4] && Number(rates[1]) !== Number(rates[3])) {
+      const reversed = groups[1] === rates[2] ? [rates[3], rates[1]] : [rates[1], rates[3]];
+      if (groups[2] === reversed[0] && groups[4] === reversed[1]) return "group-rate-conflict";
+    }
+  }
+  return null;
+}
+
 export function researchReady(profile: ResearchProfile): boolean {
   const c = profile.claims;
   return profile.documentType === "review" ? !!(c.object && c.results)
@@ -495,18 +557,25 @@ export function validateResearchExtraction(value: unknown, material: ResearchMat
   for (const c of RESEARCH_CLAIMS) {
     const entry = supported(record(v.claims)[c.key], `claims.${c.key}`);
     if (entry && typeof entry.text === "string" && entry.text.length > (c.key === "results" ? 800 : 600)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "claim-too-long"; continue; }
-    const text = entry && string(entry.text, c.key === "results" ? 800 : 600);
-    if (!text) continue;
-    if (!supportedPercentages(text, String(entry.quote), corpus)) {
+    const initial = entry && string(entry.text, c.key === "results" ? 800 : 600);
+    if (!initial) continue;
+    const key = `claims.${c.key}`;
+    const text = stableClaimPart(initial);
+    const quote = stableClaimPart(support[key]!);
+    if (!quote || !text) { delete support[key]; rejections[key] = "unstable-claim-markup"; continue; }
+    support[key] = quote;
+    if (!supportedPercentages(text, quote, corpus)) {
       delete support[`claims.${c.key}`];
       rejections[`claims.${c.key}`] = "percentage-not-in-quote";
       continue;
     }
-    if (!supportedNumbers(text, String(entry.quote), corpus)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "numbers-not-in-quote"; continue; }
-    if (comparisons(text).some(comparison => !comparisons(String(entry.quote)).includes(comparison))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "comparison-not-in-quote"; continue; }
+    if (!supportedNumbers(text, quote, corpus)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "numbers-not-in-quote"; continue; }
+    if (comparisons(text).some(comparison => !comparisons(quote).includes(comparison))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "comparison-not-in-quote"; continue; }
+    const issue = narrowClaimIssue(text, quote, clinicalBody);
+    if (issue) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = issue; continue; }
     if ((!profile.evidenceStages.includes("clinical") || profile.documentType === "review") && /临床疗效|临床有效|患者获益|已获批|治愈/.test(text)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "unsupported-clinical-conclusion"; continue; }
-    if (c.key === "limitations" && /未(?:报告|说明|提供|提及)|没有(?:报告|说明|提供)|not (?:reported|provided|described)/i.test(text) && !/not (?:reported|provided|described)|未(?:报告|说明|提供|提及)/i.test(String(entry.quote))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "material-scope-is-not-study-limitation"; continue; }
-    if (c.key === "results" && /bibliometric|scientometric|文献计量/i.test(corpus) && /证实.*(?:药效|疗效|治疗效果)|验证.*(?:药效|疗效)|改善.*(?:疾病|症状)/.test(text) && /bibliometric|publication|citation|trend|hotspot|文献|趋势|热点/i.test(String(entry.quote))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "bibliometric-is-not-efficacy"; continue; }
+    if (c.key === "limitations" && /未(?:报告|说明|提供|提及)|没有(?:报告|说明|提供)|not (?:reported|provided|described)/i.test(text) && !/not (?:reported|provided|described)|未(?:报告|说明|提供|提及)/i.test(quote)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "material-scope-is-not-study-limitation"; continue; }
+    if (c.key === "results" && /bibliometric|scientometric|文献计量/i.test(corpus) && /证实.*(?:药效|疗效|治疗效果)|验证.*(?:药效|疗效)|改善.*(?:疾病|症状)/.test(text) && /bibliometric|publication|citation|trend|hotspot|文献|趋势|热点/i.test(quote)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "bibliometric-is-not-efficacy"; continue; }
     profile.claims[c.key] = text;
   }
   profile.status = researchReady(profile) ? "ready" : "pending";

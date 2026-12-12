@@ -1,6 +1,7 @@
 import "./setup.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { scientificText } from "@aihot/backend/research/material";
 import {
   baselineResearch, normalizeBibliography, publicResearch, validateAdminResearch,
   validateResearchExtraction, validateStoredResearch,
@@ -394,4 +395,203 @@ for (const [quote, text] of [
   const { material } = fixture(quote);
   const result = validateAdminResearch({ claims: { results: { text, quote } } }, material);
   assert.equal(result.profile.claims.results, text);
+});
+
+for (const [source, claim, accept] of [
+  ["0.01 < P < 0.05", "0.01 > P < 0.05", false],
+  ["0.02 < Ｐ < 0.07", "0.02 < P < 0.07", true],
+  ["0.02 < P < 0.07", "0.02 ＞ Ｐ ＜ 0.07", false],
+  ["0.02 < p < 0.07", "0.02 ＜ ｐ ＜ 0.07", true],
+  ["0.02 < ｐ < 0.07", "0.02 ＞ p ＜ 0.07", false],
+  ["0.01 ≤ P < 0.05", "0.01 < P < 0.05", false],
+  ["0.01 < P < 0.05", "0.01 ≤ P < 0.05", false],
+  ["0.01 < P < 0.05", "0.01 < P ≤ 0.05", false],
+  ["0.05 > P > 0.01", "0.05 ≥ P > 0.01", false],
+  ["0.01 < P < 0.02 and 0.03 < P < 0.05", "0.01 < P < 0.05", false],
+  ["1e-3 < P < 0.05", "1e-3 ≤ P < 0.05", false],
+  ["0.01 < P < 0.05", "0.01 < P < 0.05", true],
+  [".01 ≤ p < .05", "0.01 ≤ P < 0.05", true],
+  ["0.01 <= P < 0.05", "0.01 ≤ P < 0.05", true],
+  ["0.05 > P > 0.01", "0.05 > P > 0.01", true],
+  ["1e-3 < P < 0.05", "1e-3 < p < 0.05", true],
+] as const) test("evidence: paired probability bounds / " + source + " vs " + claim, () => {
+  const quote = "The reported interval was " + source + " in this study.";
+  const { material } = fixture(quote);
+  const text = "报告区间为 " + claim + "，需复核。";
+  const input = { claims: { results: { text, quote } } };
+  const checked = validateResearchExtraction(input, material);
+  assert.equal(checked.profile.claims.results, accept ? text : null);
+  assert.equal(checked.support["claims.results"], accept ? quote : undefined);
+  if (accept) {
+    const edited = validateAdminResearch(input, material);
+    const read = validateStoredResearch(edited.profile, edited.support, material);
+    assert.equal(read.profile.claims.results, text);
+    assert.equal(read.support["claims.results"], quote);
+  } else {
+    assert.equal(checked.rejections["claims.results"], "comparison-not-in-quote");
+    assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布/);
+  }
+});
+
+for (const [label, quote, text, reason] of [
+  ["total to each", "The study enrolled a total of 17 participants.", "每组纳入17人。", "per-group-count-not-in-quote"],
+  ["survey to each", "The survey included 17 participants.", "每组纳入17人。", "per-group-count-not-in-quote"],
+  ["negation dropped", "The monitoring failed to show improvement in this survey.", "监测证实出现改善。", "negation-conflict"],
+  ["no evidence", "The analysis did not demonstrate improvement.", "分析确认存在改善。", "negation-conflict"],
+  ["fall inverted", "The observed completion rate fell by 17 percent.", "完成率上升17%。", "rate-direction-conflict"],
+  ["rise inverted", "The response rate increased by 2.5%.", "应答率下降2.5%。", "rate-direction-conflict"],
+  ["two groups", "The rate was 17 percent in group A and 38 percent in group B.", "A组38%，B组17%。", "group-rate-conflict"],
+  ["reverse order", "The rate was 38% in group B and 17% in group A.", "A组38%，B组17%。", "group-rate-conflict"],
+] as const) test("evidence: reject explicit conflicts / " + label, () => {
+  const { material } = fixture(quote);
+  const input = { claims: { results: { text, quote } } };
+  const stored = { ...baselineResearch(material), claims: { results: text } };
+  for (const result of [
+    validateResearchExtraction(input, material),
+    validateStoredResearch(stored, { "claims.results": quote }, material),
+  ]) {
+    assert.equal(result.profile.claims.results, null);
+    assert.equal(result.support["claims.results"], undefined);
+    assert.equal(result.rejections["claims.results"], reason);
+  }
+  assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布：results。/);
+});
+
+for (const [label, quote, text, fullSentence] of [
+  ["total", "The survey included 17 participants.", "共纳入17人。"],
+  ["per arm", "The study enrolled 17 participants per group.", "每组纳入17人。"],
+  ["allocation", "The study enrolled 34 participants, 17 in each group.", "每组纳入17人。"],
+  ["tentative", "The monitoring failed to show improvement in this survey.", "监测未能证实出现改善。"],
+  ["no change implied", "The analysis did not demonstrate improvement.", "尚无足够证据说明存在改善。"],
+  ["affirmed", "The study did demonstrate improvement.", "研究确认存在改善。"],
+  ["rise", "The response rate rose by 2.5%.", "应答率增加2.5%。"],
+  ["fall", "The completion rate fell by 17 percent.", "完成率降低17%。"],
+  ["both directions", "The completion rate fell by 17 percent, then rose by 17 percent.", "完成率先下降17%，再上升17%。"],
+  ["two outcomes", "The response rate fell by 17 percent but the completion rate rose by 17 percent.", "完成率上升17%。"],
+  ["clipped subject", "The completion rate fell by 17 percent.", "完成率上升17%。", "It is untrue that the completion rate fell by 17 percent. The completion rate rose by 17 percent."],
+  ["reverse mention", "The rate was 17 percent in group A and 38 percent in group B.", "B组38%，A组17%。"],
+  ["equal", "The rate was 17 percent in group A and 17 percent in group B.", "A组17%，B组17%。"],
+] as const) test("evidence: preserve supported or qualified claims / " + label, () => {
+  const { material } = fixture(quote, undefined, quote, fullSentence ?? quote);
+  const result = validateAdminResearch({ claims: { results: { text, quote } } }, material);
+  assert.equal(result.profile.claims.results, text);
+});
+
+for (const [label, source, quote, text, reason] of [
+  ["bold rate", "The response rate fell by 23%.", "The <b>response</b> rate fell by 23%.", "应答率上升23%。", "rate-direction-conflict"],
+  ["entity rate", "The response rate fell by 23%.", "The response&nbsp;rate fell by 23%.", "应答率上升 23 % 。", "rate-direction-conflict"],
+  ["formatted decimal", "The response rate fell by 2.3%.", "The response rate fell by <em>2.3</em>%.", "应答率 升高 2.3 %。", "rate-direction-conflict"],
+  ["escaped negative", "The analysis did not demonstrate improvement.", "The analysis &lt;i&gt;did not&lt;/i&gt; demonstrate improvement.", "分析确认存在改善。", "negation-conflict"],
+  ["formatted scope", "The study enrolled 17 participants.", "The study enrolled <b>17</b> participants.", "每组纳入 17 人。", "per-group-count-not-in-quote"],
+  ["formatted groups", "The rate was 12% in group A and 17% in group B.", "The rate was 12% in group <b>A</b> and 17% in group B.", "A 组 17 % ， B 组 12 %。", "group-rate-conflict"],
+  ["split digits", "The study enrolled 17 participants.", "The study enrolled 17 participants.", "每组纳入 1 7 人。", "numbers-not-in-quote"],
+  ["lost decimal", "The response rate fell by 2.3%.", "The response rate fell by 2.3%.", "应答率上升 23 %。", "percentage-not-in-quote"],
+  ["formatted comparator", "The probability was P < 0.05 in this report.", "The probability was P &lt; <b>0.05</b> in this report.", "观察到P<0.05。", null],
+  ["supported direction", "The response rate fell by 23%.", "The <b>response</b> rate fell by 23%.", "应答率下降 23 %。", null],
+  ["supported decimal", "The response rate fell by 2.3%.", "The response&nbsp;rate fell by 2.3%.", "应答率下降 2.3 %。", null],
+  ["qualified negative", "The analysis did not demonstrate improvement.", "The analysis &lt;i&gt;did not&lt;/i&gt; demonstrate improvement.", "分析未能确认存在改善。", null],
+  ["actual per group", "The study enrolled 17 participants per group.", "The study enrolled <b>17</b> participants per group.", "每组纳入 17 人。", null],
+  ["reordered groups", "The rate was 12% in group A and 17% in group B.", "The rate was 12% in group A and 17% in group B.", "B 组 17 %， A 组 12 %。", null],
+] as const) test("evidence: editor and stored citations agree / " + label, () => {
+  const { material } = fixture(source);
+  const input = { claims: { results: { text, quote } } };
+  const stored = { ...baselineResearch(material), claims: { results: text } };
+  const extracted = validateResearchExtraction(input, material);
+  const restored = validateStoredResearch(stored, { "claims.results": source }, material);
+  for (const result of [extracted, restored]) {
+    assert.equal(result.rejections["claims.results"], reason ?? undefined);
+    assert.equal(result.profile.claims.results, reason ? null : text);
+    assert.equal(result.support["claims.results"], reason ? undefined : source);
+  }
+  if (reason) {
+    assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布：results。/);
+  } else {
+    const edited = validateAdminResearch(input, material);
+    const read = validateStoredResearch(edited.profile, edited.support, material);
+    assert.equal(read.profile.claims.results, text);
+    assert.equal(read.support["claims.results"], source);
+    assert.equal(read.rejections["claims.results"], edited.rejections["claims.results"]);
+    assert.equal(read.profile.status, edited.profile.status);
+  }
+});
+
+for (const [label, field, source, quote, text, expected, reason] of [
+  ["decimal and italics", "results", "The probability in this test was P < 0.04.", "The probability in this test was P &amp;#60; &amp;lt;i&amp;gt;0.04&amp;lt;/i&amp;gt;.", "结果为P>0.04。", null, "comparison-not-in-quote"],
+  ["literal comparison", "results", "The probability in this test was P < 0.04.", "The probability in this test was P < 0.04.", "结果为P<0.04。", "结果为P<0.04。", null],
+  ["comparison preserved", "results", "The probability in this test was P < 0.04.", "The probability in this test was P &amp;#60; &amp;lt;i&amp;gt;0.04&amp;lt;/i&amp;gt;.", "结果为P&amp;#60;0.04。", "结果为P<0.04。", null],
+  ["comparison claim", "results", "The probability in this test was P < 0.04.", "The probability in this test was P < 0.04.", "结果为P&amp;#62;0.04。", null, "comparison-not-in-quote"],
+  ["claim digits", "results", "The response rate fell by 23%.", "The response rate fell by 23%.", "应答率上升&amp;#50;3%。", null, "rate-direction-conflict"],
+  ["claim direction", "results", "The response rate fell by 23%.", "The response rate fell by 23%.", "应答&amp;lt;i&amp;gt;率&amp;lt;/i&amp;gt;上升23%。", null, "rate-direction-conflict"],
+  ["quote direction", "results", "The response rate fell by 23%.", "The response &amp;lt;b&amp;gt;rate&amp;lt;/b&amp;gt; fell by 23%.", "应答率上升23%。", null, "rate-direction-conflict"],
+  ["both formatted", "results", "The response rate fell by 23%.", "The response &amp;lt;b&amp;gt;rate&amp;lt;/b&amp;gt; fell by 23%.", "应答&amp;lt;i&amp;gt;率&amp;lt;/i&amp;gt;下降23%。", "应答率下降23%。", null],
+  ["bibliometric tags", "results", "A bibliometric study reported more scientific articles.", "A bibliomet&amp;lt;i&amp;gt;ric&amp;lt;/i&amp;gt; study reported more scientific articles.", "论文证实了药物疗效。", null, "bibliometric-is-not-efficacy"],
+  ["bibliometric entity", "results", "A bibliometric study reported more scientific articles.", "A bibliomet&amp;#114;ic study reported more scientific articles.", "论文证实了药物疗效。", null, "bibliometric-is-not-efficacy"],
+  ["scope preserved", "limitations", "The limitations were not reported in the review.", "The limitations were not &amp;lt;i&amp;gt;reported&amp;lt;/i&amp;gt; in the review.", "综述未报告局限。", "综述未报告局限。", null],
+  ["ampersand intact", "results", "The survey covered A & B.", "The survey covered A & B.", "调查覆盖 A & B。", "调查覆盖 A & B。", null],
+  ["ampersand encoded", "results", "The survey covered A & B.", "The survey covered A &amp;amp; B.", "调查覆盖 A &amp;amp; B。", "调查覆盖 A & B。", null],
+  ["unstable claim", "results", "The response rate fell by 23%.", "The response rate fell by 23%.", "应答&amp;amp;lt;i&amp;amp;gt;率&amp;amp;lt;/i&amp;amp;gt;下降23%。", null, "unstable-claim-markup"],
+] as const) test("evidence: nested claim markup is stable / " + label, () => {
+  const { material } = fixture(source);
+  const input = { claims: { [field]: { text, quote } } };
+  const key = "claims." + field;
+  const extracted = validateResearchExtraction(input, material);
+  assert.equal(extracted.profile.claims[field], expected);
+  assert.equal(extracted.rejections[key], reason ?? undefined);
+  assert.equal(extracted.support[key], expected ? source : undefined);
+  const old = { ...baselineResearch(material), claims: { [field]: text } };
+  const restored = validateStoredResearch(old, { [key]: quote }, material);
+  assert.equal(restored.profile.claims[field], expected);
+  assert.equal(restored.rejections[key], reason ?? undefined);
+  if (reason) {
+    assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布/);
+  } else {
+    const edited = validateAdminResearch(input, material);
+    const read = validateStoredResearch(edited.profile, edited.support, material);
+    assert.equal(read.profile.claims[field], expected);
+    assert.equal(read.support[key], source);
+    assert.equal(read.rejections[key], undefined);
+  }
+});
+
+for (const expr of [
+  "0.01<P<0.05", "0.01<p<0.05", "0.01<P≤0.05", "0.01<P < 0.05", "0.01 < P < 0.05",
+  "0.01 <P<0.05", "0.01 <P < 0.05", "0.01 <p≤0.05", "０.０１ <P<０.０５", "A <B<C",
+  "0.01<P-value<0.05", "0.01<P", "A<B<C", "A < B < C", "A<B", "A<B且保留", "A<BC<D",
+  "0<t<2", "0.05>P>0.01", "P < 0.05", "P<0.05", "0.01≤P<0.05", "0.01<P<0.05 and p>0.9",
+]) test("scientific text keeps compact inequalities and their following context / " + expr, () => {
+  const source = "The observed comparison was " + expr + " in both groups.";
+  const text = "研究报告 " + expr + "，但不能据此推断有临床获益。";
+  const encode = (value: string) => value.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const twice = (value: string) => encode(value).replaceAll("&", "&amp;");
+  for (const value of [source, encode(source), encode(source).replaceAll("&lt;", "&#60;")]) {
+    const parsed = scientificText('<p class="result">' + value + "</p><p>Keep the next paragraph.</p>");
+    assert.equal(parsed, source + "\n\nKeep the next paragraph.");
+    assert.equal(scientificText(parsed), parsed);
+  }
+  const { material } = fixture(source);
+  for (const format of [(s: string) => s, encode, twice]) {
+    const edited = validateAdminResearch({ claims: { results: { quote: format(source), text: format(text) } } }, material);
+    const read = validateStoredResearch(edited.profile, edited.support, material);
+    for (const result of [edited, read]) {
+      assert.equal(result.profile.claims.results, text);
+      assert.equal(result.support["claims.results"], source);
+      assert.equal(publicResearch(result.profile, baselineResearch(material)).claims.results, text);
+    }
+  }
+});
+
+for (const [html, expected] of [
+  ["A <b>bold</b> and 0.01 <p>Details.</p>", "A bold and 0.01\nDetails."],
+  ["A<B>bold</B> and 0.01<p>Details.</p>", "Abold and 0.01\nDetails."],
+  ['A<b title="hidden 0.01<P<0.05">bold</b>C', "AboldC"],
+  ['0.01<p class="result">Normal.</p>', "0.01\nNormal."],
+  ["A&lt;b&gt;bold&lt;/b&gt; and x&lt;sup&gt;2&lt;/sup&gt;", "Abold and x²"],
+  ["0.01<<i>P</i><0.05. <b>Keep the caveat.</b>", "0.01<P<0.05. Keep the caveat."],
+  ["A<B<C. <script>hidden</script><style>hidden</style><noscript>hidden</noscript>Keep the caveat.", "A<B<C. Keep the caveat."],
+  ['A<b hidden title="secret 0.01<P<0.05">visible</b>C', "AvisibleC"],
+  ['A<b hidden title="secret 0.01>P>0.05">visible</b>C', "AvisibleC"],
+  ["A<b hidden>bold</b>C", "AboldC"],
+] as const) test("scientific text retains markup boundaries / " + html, () => {
+  assert.equal(scientificText(html), expected);
+  assert.equal(scientificText(expected), expected);
 });
