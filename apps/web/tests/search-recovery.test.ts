@@ -402,6 +402,50 @@ test("an unrelated destination never supplies filters to a page still on screen"
   assert.doesNotMatch(html, /上一次的结果|aria-busy="true"/);
 });
 
+test("about only caches complete statistics and keeps a measured zero", async () => {
+  const about = await import("../app/routes/about.tsx");
+  const original = globalThis.fetch;
+  const stats = { sources: 0, sourceKinds: {}, heatOnlySources: 0, items: 10, selected: 3,
+    dailies: 0, day: { collected: 0, selected: 1 }, sampleSources: [], latest: [] };
+  try {
+    for (const sample of [null, {}, { ...stats, day: null }, { ...stats, sources: -1 },
+      { ...stats, latest: [null] }, { ...stats, sourceKinds: { rss: "unknown" } }, stats]) {
+      globalThis.fetch = async input => String(input).endsWith("/stats")
+        ? Response.json(sample, { status: sample ? 200 : 503 }) : Response.json({});
+      const result = await about.loader({ request: new Request("http://local/about") });
+      const cache = new Headers(result.init?.headers).get("Cache-Control") ?? "";
+      if (sample === stats) {
+        assert.deepEqual(result.data.stats, stats);
+        assert.match(cache, /s-maxage=300/);
+      } else {
+        assert.equal(result.data.stats, null);
+        assert.match(cache, /no-store/);
+      }
+    }
+  } finally { globalThis.fetch = original; }
+});
+
+test("about remains usable without inventing a source count when statistics are unavailable", async () => {
+  const about = await import("../app/routes/about.tsx");
+  const html = await renderReaderPage("/about", about.default, { contact: {}, stats: null });
+  assert.doesNotMatch(html, /上百|\d+ 个信源|\d+个信源|\{sources\}/);
+  assert.match(html, /统计数据暂时无法加载/);
+  assert.match(html, /href="\/\?view=selected"/);
+  assert.match(html, /href="\/feedback"/);
+  assert.doesNotMatch(html, /看今天的精选|初始按小时检查|抓到的都存下来/);
+});
+
+test("about distinguishes measured zero from unavailable stats and labels enabled sources", async () => {
+  const about = await import("../app/routes/about.tsx");
+  for (const sources of [0, 5]) {
+    const stats = { sources, sourceKinds: {}, heatOnlySources: 0, items: 10, selected: 3,
+      dailies: 0, day: { collected: 0, selected: 1 }, sampleSources: [], latest: [] };
+    const html = await renderReaderPage("/about", about.default, { contact: {}, stats });
+    assert.match(html.replace(/<[^>]+>/g, ""), new RegExp(sources + "个已启用信源"));
+    assert.doesNotMatch(html, /统计数据暂时无法加载|进了精选|上百|\{sources\}/);
+  }
+});
+
 test("outdated pages link to page one without dropping a reader's valid criteria", async () => {
   const sp = { q: "old", focus: "ai-pharma", area: "mechanisms", sort: "oldest", ...readerDates };
   const data = { ...pool("old"), page: 9, pageCount: 1, total: 7 };
