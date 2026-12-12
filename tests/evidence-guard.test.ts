@@ -554,6 +554,7 @@ for (const [label, field, source, quote, text, expected, reason] of [
 });
 
 for (const expr of [
+  "A<B<C with P=.05", "A<B<C (N = 230)",
   "A<B<C with n=10", "A<B<C in patients' responses", "A <B<C (n=20)", "A<B<C at t = 2",
   "0.01<P<0.05", "0.01<p<0.05", "0.01<P≤0.05", "0.01<P < 0.05", "0.01 < P < 0.05",
   "0.01 <P<0.05", "0.01 <P < 0.05", "0.01 <p≤0.05", "０.０１ <P<０.０５", "A <B<C",
@@ -595,6 +596,11 @@ for (const [html, expected] of [
   ["A<b class='main'>bold</b>C", "AboldC"],
   ["A<b lang=en>bold</b>C", "AboldC"],
   ["A<b title=ignored", "A"],
+  ["A<b n=3hidden", "A"],
+  ["A<a n=3.14hidden", "A"],
+  ["A<i N=230_other", "A"],
+  ["A<p x=3.hidden", "A"],
+  ["A<q P=.05hidden", "A"],
   ["A<i class=ignored", "A"],
   ["A<p data-n=10", "A"],
   ["A<a href=ignored", "A"],

@@ -19,7 +19,10 @@ export function scientificText(value: string): string {
     (match: string, left: string, tail?: string) => {
       // A truncated tag may still carry attributes. Only excuse numeric
       // assignments in the following text, e.g. "with n=10" or "(t = 3)".
-      if (tail && tail.replace(/(?:^|[\s(])[ntxp]\s*=(?=\s*\d)/gi, "").includes("=")) return match;
+      if (tail?.includes("=")) {
+        const remaining = tail.replace(/(?:^|[\s(])[ntxp]\s*=\s*(?:\d+(?:\.\d+)?|\.\d+)(?=$|[\s)\],;:。；，、）]|\.(?:\s|$))/gi, "");
+        if (remaining.includes("=")) return match;
+      }
       return left + "&lt;";
     },
   );
