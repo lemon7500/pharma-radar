@@ -70,7 +70,6 @@ function useSlashFocus(ref: React.RefObject<HTMLInputElement | null>) {
  * at the height of md tabs, with a "/" hint. Phones ("bar"): full width with a separate 搜索 button.
  */
 export function SearchField({ action = "/all", defaultValue = "", keep = {}, variant = "track", autoFocus = false }: { action?: string; defaultValue?: string; keep?: Record<string, string | null>; variant?: "track" | "bar"; autoFocus?: boolean }) {
-  const [value, setValue] = useState(defaultValue);
   const navigation = useNavigation();
   const inputRef = useRef<HTMLInputElement>(null);
   // A response for a query already submitted must not overwrite newer typing.
@@ -78,7 +77,12 @@ export function SearchField({ action = "/all", defaultValue = "", keep = {}, var
   const requested = pathname === action && navigation.state === "loading" && navigation.location?.pathname === action
     ? new URLSearchParams(navigation.location.search).get("q")?.trim().slice(0, 200) ?? ""
     : defaultValue;
-  useEffect(() => setValue(requested), [requested]);
+  // Align before committing the new destination. An effect here can run after
+  // the first keystroke on the pending screen and erase the reader's next draft.
+  const [input, setInput] = useState({ query: requested, value: requested });
+  if (input.query !== requested) setInput({ query: requested, value: requested });
+  const value = input.value;
+  const setValue = (next: string) => setInput({ query: requested, value: next });
   useSlashFocus(inputRef);
   useEffect(() => {
     if (autoFocus) inputRef.current?.focus();

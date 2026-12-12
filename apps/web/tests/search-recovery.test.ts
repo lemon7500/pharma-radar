@@ -306,6 +306,14 @@ test("while a query loads, the next library action includes its intent without t
   assert.doesNotMatch(html, /暂时没有匹配的资料|aria-label="分页"/);
 });
 
+test("the first pending render already displays the destination query without a delayed reset", async () => {
+  const data = { data: pool("older") };
+  const next = await inFlight("/all?q=older", "/all?q=%20newer%20", AllPage, data);
+  assert.match(next, /<input\b[^>]*name="q"[^>]*value="newer"/);
+  const cleared = await inFlight("/all?q=older", "/all?focus=ai-pharma", AllPage, data);
+  assert.match(cleared, /<input\b[^>]*name="q"[^>]*value=""/);
+});
+
 test("a pending selection on the timeline can be combined with another topic", async () => {
   const foci = focusOptions.map(f => ({ ...f, description: "", total: 1 }));
   const data = { overview: { refreshAt: null, hot: null, total: 0, updatedAt: null, foci, areas: [] }, pool: pool("") };
