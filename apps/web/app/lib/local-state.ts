@@ -134,15 +134,20 @@ function savedPublicationTime(value:unknown, publishedAt:string|null, acceptCloc
   return {date:p.date,time:null,precision:"day"};
 }
 
-function normalizeStarred(v: Record<string, unknown>, acceptSavedClock=true): LocalStarredItem {
+// A legacy entry can lack a usable save time. Use the same fallback for all
+// reads in this tab, including exports that must re-read storage for new edits.
+// Imports still use the actual import time. Never infer a publication date.
+let legacyReadTime: string | undefined;
+function normalizeStarred(v: Record<string, unknown>, fromStorage = true): LocalStarredItem {
   const publishedAt=isDisplayableDate(v.publishedAt) ? v.publishedAt : null;
-  const time=savedPublicationTime(v.publicationTime,publishedAt,acceptSavedClock);
+  const time=savedPublicationTime(v.publicationTime,publishedAt,fromStorage);
   return {
     id: String(v.id),
     title: String(v.title),
     summary: typeof v.summary === "string" ? v.summary : null,
     sourceName: typeof v.sourceName === "string" ? v.sourceName : "",
-    savedAt: isDisplayableDate(v.savedAt) ? v.savedAt : new Date().toISOString(),
+    savedAt: isDisplayableDate(v.savedAt) ? v.savedAt
+      : fromStorage ? (legacyReadTime ??= new Date().toISOString()) : new Date().toISOString(),
     publishedAt,
     ...(typeof v.publishedDate === "string" && isValidDate(v.publishedDate) ? { publishedDate:v.publishedDate } : {}),
     ...(time ? {publicationTime:time} : {}),

@@ -158,3 +158,21 @@ test("only a single record too large for v1 goes to manual recovery", async () =
   assert.deepEqual(JSON.parse(result.recovery!).oversized,[bundle.starred[1]]);
   assert.throws(() => state.importBundle(result.recovery!));
 });
+
+test("legacy invalid bookmark dates remain stable across delayed export without masking another tab's edits", async () => {
+  const { state, values, writes } = await openList();
+  const legacy = { ...item("old"), savedAt: "broken", publishedAt: "broken" };
+  values.set(stars, JSON.stringify([legacy]));
+  const [seen] = state.getStarred();
+  assert.equal(seen!.publishedAt, null);
+  await new Promise(resolve => setTimeout(resolve, 24));
+  assert.deepEqual(state.exportBundle().starred, [seen]);
+  values.set(stars, JSON.stringify([{ ...legacy, title: "Corrected title" }]));
+  const [updated] = state.exportBundle().starred;
+  assert.equal(updated!.title, "Corrected title");
+  assert.equal(updated!.savedAt, seen!.savedAt);
+  const valid = "2026-10-12T11:00:00Z";
+  values.set(stars, JSON.stringify([{ ...legacy, savedAt: valid }]));
+  assert.equal(state.exportBundle().starred[0]!.savedAt, valid);
+  assert.deepEqual(writes, []);
+});
