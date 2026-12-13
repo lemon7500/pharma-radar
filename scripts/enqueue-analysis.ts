@@ -8,7 +8,8 @@ const { values } = parseArgs({ options: { all: { type: "boolean", default: false
 const rows = await sql<{ id: string }[]>`
   SELECT a.id FROM articles a JOIN sources s ON s.id = a.source_id
   WHERE s.participation_mode = 'editorial'
-    ${values.all ? sql`` : sql`AND NOT EXISTS (SELECT 1 FROM analyses an WHERE an.article_id = a.id AND an.origin = 'model')`}
+    ${values.all ? sql`` : sql`AND NOT EXISTS (SELECT 1 FROM analyses an WHERE an.article_id = a.id AND an.origin = 'model'
+      AND (an.output->'stale') IS DISTINCT FROM 'true'::jsonb)`}
   ORDER BY a.discovered_at DESC LIMIT ${Number(values.limit)}`;
 for (const r of rows) await enqueue(QUEUES.analyze, { articleId: r.id }, { singletonKey: r.id });
 console.log(`enqueued ${rows.length}`);
