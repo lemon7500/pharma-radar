@@ -8,6 +8,8 @@ import { upsertMaterial } from "@aihot/backend/content/materials";
 import { sourcePublicationTime } from "@aihot/backend/editorial/publication-time";
 import { validateResearchExtraction } from "@aihot/backend/research/profile";
 import { publicPublicationTime } from "@aihot/backend/publication/time";
+import { itemFeed } from "@aihot/backend/publication/feeds";
+import { CATEGORY_LABELS, PUBLIC_API_CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { selectedSnapshot, selectedChanges } from "@aihot/backend/publication/v1";
 import { stopBoss } from "@aihot/backend/jobs/queue";
@@ -34,14 +36,14 @@ before(async () => {
 });
 after(async () => { await app.close(); await stopBoss(); await closeDb(); });
 
-async function record(key: string, publishedAt: Date | null, publishedDate: string | null, original?: unknown, selected = false, explicitId?:string) {
+async function record(key: string, publishedAt: Date | null, publishedDate: string | null, original?: unknown, selected = false, explicitId?:string, clock = now) {
   const bibliography={ doi:null,pmid:null,authors:[],journal:null,publishedDate,publicationTypes:[],isPreprint:false };
   const object="We studied candidate molecules for pharmacological discovery.";
   const methods="We tested the candidates in cultured cells in vitro.";
   const results="Treatment reduced cell viability compared with the control.";
   const body=`${object} ${methods} ${results} ` + "The source abstract provides pharmacological screening data and study methods sufficient for a reading note. ".repeat(2);
   const u = await upsertMaterial({ sourceId:S, url:`https://example.org/${T}/${key}`, title:`药学资料 ${key} ${T}`,
-    publishedAt, discoveredAt:now, via:"fetch", bodyText:body,
+    publishedAt, discoveredAt:clock, via:"fetch", bodyText:body,
     raw:{ publicationTime:original, privateSourceToken:"PRIVATE-SOURCE-TOKEN" },
     bibliography,...(explicitId ? {id:explicitId} : {}) });
   if(selected) {
@@ -51,7 +53,7 @@ async function record(key: string, publishedAt: Date | null, publishedDate: stri
   }
   await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,title_zh,summary_zh,score,selected,category)
     VALUES(${u.articleId},1,'rule','pass',${`药学资料 ${key} ${T}`},'材料范围说明',60,${selected},${selected ? "tip" : null})`;
-  await publishArticle(u.articleId,{ now,releasedAt:new Date(now.getTime()-60000) });
+  await publishArticle(u.articleId,{ now:clock,releasedAt:new Date(clock.getTime()-60000) });
   return u.articleId;
 }
 const get = async (url:string) => { const r=await app.inject({method:"GET",url}); assert.equal(r.statusCode,200,r.body); return r.body; };
@@ -256,5 +258,57 @@ test("date filters agree with named, dotted, US, midnight and legacy fractional 
     const page = await loadPool({ ...query, now: cutoff });
     assert.deepEqual(new Set(page.items.map(i => i.id)), ids);
     for (const item of page.items) assert.deepEqual(item.publicationTime, { date, precision: "day", time: null });
+  }
+});
+
+test("category RSS explains the seven-day window on both routes and keeps general feeds distinct", async () => {
+  for (const category of PUBLIC_API_CATEGORY_KEYS) {
+    for (const full of [false, true]) {
+      const path = '/feed/' + (full ? 'full/' : '') + 'category/' + category + '.xml';
+      const $ = cheerio.load(await get(path), { xml: true });
+      const description = $("channel > description").text();
+      assert.ok(description.includes(CATEGORY_LABELS[category]));
+      assert.match(description, /最近 7 天的精选，最多 50 条/);
+      assert.match(description, /按发表时间筛选，缺少发表时间时按收录时间筛选。条目显示的书目日期可能更早/);
+      assert.match(description, /没有符合条件的精选时，列表暂时为空/);
+      assert.equal(description.includes("明确允许再分发"), full);
+      assert.equal(description.includes("摘要版"), !full);
+      assert.equal(new URL($("channel > atom\\:link").attr("href")!).pathname, path);
+      assert.ok($("channel > item").length <= 50);
+    }
+  }
+  for (const path of ["/feed.xml", "/feed/full.xml"]) {
+    const $ = cheerio.load(await get(path), { xml: true });
+    assert.match($("channel > description").text(), /最新 50 条/);
+    assert.doesNotMatch($("channel > description").text(), /7 天/);
+  }
+  const all = cheerio.load(await get("/feed/all.xml"), { xml: true });
+  assert.match(all("channel > description").text(), /最近 7 天的公开动态，最多 50 条.*缺少发表时间时按收录时间筛选/);
+  const guide = await get("/llms.txt");
+  assert.match(guide, /\[分类 RSS\].*\[分类全文 RSS\].*最近 7 天的精选，最多 50 条.*缺少发表时间时按收录时间筛选/);
+  assert.ok(guide.includes(`/feed/full/category/${PUBLIC_API_CATEGORY_KEYS[0]}.xml`));
+  assert.match(guide, /\[全部动态 RSS\].*最近 7 天.*最多 50 条.*收录时间/);
+});
+
+test("category subscriptions use the publication cutoff and only fall back to discovery when missing", async () => {
+  // Keep selections created at the current time out of these 50 feed slots.
+  const clock = new Date("2012-04-12T09:35:00Z");
+  const boundary = new Date(clock.getTime() - 7 * 86400_000);
+  const earlier = new Date(boundary.getTime() - 1000);
+  const inside = await record("rss-limit", boundary, beijingDate(boundary), sourcePublicationTime(boundary.toISOString(), boundary), true, undefined, clock);
+  const outside = await record("rss-before", earlier, beijingDate(earlier), sourcePublicationTime(earlier.toISOString(), earlier), true, undefined, clock);
+  const fallback = await record("rss-fallback", null, null, undefined, true, undefined, clock);
+  const older = await record("rss-bibliography", null, "2010-03-04", undefined, true, undefined, clock);
+  for (const kind of ["selected", "selected-full"] as const) {
+    const $ = cheerio.load(await itemFeed(kind, "tip", clock), { xml: true });
+    const guids = $("channel > item > guid").map((_i, el) => $(el).text()).get();
+    assert.ok(guids.includes(inside));
+    assert.ok(!guids.includes(outside));
+    assert.ok(guids.includes(fallback));
+    const dated = $("item").filter((_i, el) => $(el).find("guid").text() === older);
+    assert.equal(dated.find("dc\\:date").text(), "2010-03-04");
+    assert.equal(dated.find("pubDate").length, 0);
+    const unknown = $("item").filter((_i, el) => $(el).find("guid").text() === fallback);
+    assert.equal(unknown.find("pubDate, dc\\:date").length, 0);
   }
 });

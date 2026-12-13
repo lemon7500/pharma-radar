@@ -12,6 +12,7 @@ import { textToHtml } from "../content/sanitize.ts";
 import { categoryCondition, listedCondition, selectedCondition, xView, type ItemRow } from "./items.ts";
 import { dailyUrl, itemUrl, siteUrl } from "./links.ts";
 import { publicationLabel } from "@aihot/contracts/publication-time";
+import { ALL_RSS_SCOPE, CATEGORY_RSS_SCOPE } from "@aihot/contracts/rss";
 import { publicPublicationTime } from "./time.ts";
 
 interface FeedMeta {
@@ -26,7 +27,7 @@ interface FeedMeta {
 const FEEDS: Record<"selected" | "selectedFull" | "all" | "daily", FeedMeta> = {
   selected: { id: "selected", path: "/feed.xml", title: `${SITE.name} — 精选`, description: `最新 50 条 ${SITE.name} 精选摘要，保留标题、站内阅读与原文入口；需要阅读器内全文可改订 /feed/full.xml。`, homePath: "/", pollHintMinutes: 30 },
   selectedFull: { id: "selected-full", path: "/feed/full.xml", title: `${SITE.name} — 精选全文`, description: "与精选摘要相同的最新 50 条；仅对明确允许再分发的来源内联正文，其余仍提供摘要和阅读入口。", homePath: "/", pollHintMinutes: 30 },
-  all: { id: "all", path: "/feed/all.xml", title: `${SITE.name} — 全部动态`, description: "最近 7 天公开动态，保留旧版兼容顺序；发表日期及精度见各条目，不含低相关条目和已合并的重复条目。", homePath: "/all", pollHintMinutes: 30 },
+  all: { id: "all", path: "/feed/all.xml", title: `${SITE.name} — 全部动态`, description: `${ALL_RSS_SCOPE}保留原订阅顺序，排除低相关和已合并的重复条目。`, homePath: "/all", pollHintMinutes: 30 },
   daily: { id: "daily", path: "/feed/daily.xml", title: `${SITE.name} ${withSubject("日报")}`, description: `${SITE.name} 每天 08:00 北京时间发布的${withSubject("日报")}，保留最近 30 期。`, homePath: "/daily", pollHintMinutes: 30 },
 };
 
@@ -112,8 +113,7 @@ function itemXml(r: FeedRow, includeContent: boolean, now: Date): string {
 
 export type ItemFeedKind = "selected" | "selected-full" | "all";
 
-// Like the live feeds, items are the newest by their original publish time (the pubDate shown):
-// 50 per feed; a category feed holds only its last 7 days (by original publish time).
+// Discovery is a fallback for filtering and ordering only. It never supplies a missing pubDate.
 
 export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKey | null, now = new Date()): Promise<string> {
   const includeContent = kind === "selected-full";
@@ -144,8 +144,8 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
     meta = {
       title: includeContent ? `${SITE.name} — ${label}全文` : `${SITE.name} — ${label}`,
       description: includeContent
-        ? `${SITE.name} 每日精选「${label}」分类全文源。仅对明确允许再分发的来源内联正文。`
-        : `${SITE.name} 每日精选「${label}」分类摘要，按分类订阅、不被全量精选刷屏。`,
+        ? `${SITE.name}「${label}」全文版收录${CATEGORY_RSS_SCOPE}仅在来源明确允许再分发时附上正文。`
+        : `${SITE.name}「${label}」摘要版收录${CATEGORY_RSS_SCOPE}`,
       homePath: "/",
       selfPath: includeContent ? `/feed/full/category/${category}.xml` : `/feed/category/${category}.xml`,
       ttl: 30,
