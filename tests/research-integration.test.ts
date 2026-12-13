@@ -65,13 +65,14 @@ test('share images and exported reading notes hide unverified legacy claims and 
  await publishArticle(id);
  const pendingShare=await loadItemShare(id);assert.match(pendingShare!.summary!,/待确认/);assert.ok(!pendingShare!.summary!.includes('临床疗效'));assert.equal(pendingShare!.researchKicker,'原始研究');
  const detail=await loadItemDetail(id);assert.equal(detail.kind,'found');if(detail.kind==='found'){assert.ok(!detail.detail.tags.includes('临床试验'));assert.ok(detail.detail.tags.includes('药理机制'));assert.equal(detail.detail.category,'clinical');}
- const pendingNote=await exportMarkdown(id);assert.ok(pendingNote);assert.match(pendingNote.body,/暂不生成深入导读/);assert.ok(!pendingNote.body.includes('活性降低25')&&!pendingNote.body.includes('未经证实的临床疗效'));
+ const pendingNote=await exportMarkdown(id);assert.ok(pendingNote);assert.match(pendingNote.body,/暂不生成深入导读/);assert.doesNotMatch(pendingNote.body,/临床分期：/);assert.ok(!pendingNote.body.includes('活性降低25')&&!pendingNote.body.includes('未经证实的临床疗效'));
  const quote='We enrolled patients in a randomized phase II clinical trial.';
  const clinicalBody=quote+' Our study compared the trial groups using prespecified clinical endpoints and reported the trial design.';
  const supported=validateResearchExtraction({evidenceStages:[{value:'clinical',quote}],clinicalPhase:{value:'II',quote},claims:{question:{text:'开展随机II期临床试验。',quote}}},{title:'Clinical trial',bodyText:clinicalBody,bibliography:bib});
  await sql`UPDATE articles SET body_text=${clinicalBody},revision=revision+1,research_profile=${sql.json(supported.profile as never)},research_support=${sql.json(supported.support)},research_revision=revision+1 WHERE id=${id}`;
  await sql`UPDATE analyses SET input_revision=(SELECT revision FROM articles WHERE id=${id}) WHERE article_id=${id}`;
  await publishArticle(id);const verified=await loadItemDetail(id);assert.equal(verified.kind,'found');if(verified.kind==='found'){assert.ok(verified.detail.tags.includes('临床试验'));assert.equal(verified.detail.research?.clinicalPhase,'II');}
+ const clinicalNote=await exportMarkdown(id);assert.ok(clinicalNote?.body.includes('- 临床分期：II 期'));
 });
 test('admin rejects unsupported research, audits verified corrections and preserves them on republish',async()=>{
  const id=await record(5);

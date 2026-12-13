@@ -125,7 +125,6 @@ const stagePatterns: Record<string, RegExp> = {
   computational: /\b(?:in silico|computational|molecular docking|machine[- ]learning|deep[- ]learning|neural network|language models?|transformer|density functional|virtual screening|simulation|artificial intelligence)\b|计算模拟|分子对接|虚拟筛选|机器学习|人工智能/i,
   "in-vitro": /\bin vitro\b|cell (?:line|culture)|cultured cells|[A-Z0-9-]+ cells|体外|细胞系|细胞实验/i,
   animal: /\b(?:mice|mouse|rats|rat|rodent models?|animal model|zebrafish)\b|小鼠|大鼠|动物模型|斑马鱼/i,
-  clinical: /\b(?:clinical trial|clinical study|randomi[sz]ed|phase [123iv]+ trial|enrolled patients|participants were)\b|临床试验|随机对照|受试者|患者入组/i,
 };
 const completedAssay = /\b(?:measured|assessed|determined|confirmed|validated|performed|observed|revealed|showed|yielded)\b/i;
 const incompleteAssay = /\b(?:planned|proposed|pending|awaiting|awaits?|remains?|remained)\b|\bto\s+be\b|\b(?:no|not|never|cannot|\w+n['’]t)\b.*\b(?:measured|assessed|determined|confirmed|validated|performed|observed|revealed|showed|yielded)\b/i;
@@ -144,12 +143,351 @@ function completedPluralStage(value: string, quote: string): boolean {
   });
 }
 const normalized = (v: string) => collapseWhitespace(scientificText(v)).toLowerCase();
+// Allocation alone can mean a dataset split or animal groups. Require a
+// clinical cue in the citation and evidence of actual research in the body.
+const humanAllocation = /\b(?:(?:enrolled|randomi[sz]ed|recruited) (?:\d+ )?(?:patients|participants|volunteers)(?![\u2019\x27]? (?:data|records?|samples?|charts?|images?))|(?:patients|participants|volunteers) (?:were |had been )?(?:enrolled|randomi[sz]ed|recruited))\b|患者入组|(?:患者|受试者)(?:被|按.{1,8})?随机分|(?:入组|纳入)(?:了)?\s*(?:\d+\s*(?:例|名)?\s*)?(?:患者|受试者)(?!的?(?:资料|数据|记录|病历|样本))/i;
+const clinicalStudy = /\b(?:clinical (?:trials?|stud(?:y|ies))|randomi[sz]ed (?:controlled )?trials? (?:in|of|among) (?:\d+ )?(?:patients|participants|adults|volunteers))\b|临床(?:试验|研究)/i;
+const studyActivity = /\b(?:conducted|performed|enrolled|recruited|received|measured|completed|underwent|compared|evaluated|demonstrated|found|observed|showed|reported|assessed|administered)\b|开展了?|入组|纳入|给予|接受|比较了|观察了|结果显示|证实|发现/i;
+const nonTrialContext = [
+  /\b(?:never|not) (?:yet )?(?:conduct|perform|initiate|start|complete|undertake|enrol|recruit|randomi[sz]e)\b|\bno (?:\w+ ){0,4}trials? (?:were|was) (?:conducted|performed|initiated)\b/i,
+  /\b(?:without|before|requires?|needs?|future|propose[ds]?|plan(?:s|ned)?|protocol|design of|warrants?|will|should|would|could|might)\b.{0,65}\b(?:clinical (?:trial|stud)|phase[- ]|enroll|randomi[sz]|recruit)/i,
+  /\b(?:no|not|never)\b(?: (?:a|an|yet|such|any|in|further|human|randomi[sz]ed|controlled|double-blind|placebo-controlled|prospective|large|eligible)){0,6} (?:clinical (?:trial|stud)|phase[- ]|(?:patients|participants|volunteers) (?:were |had been )?(?:enrolled|randomi[sz]ed|recruited)|enroll|randomi[sz]|recruit)/i,
+  /\b(?:trials?|study|studies|patients|participants)\b.{0,55}\b(?:not|never|no longer|wasn't|weren't|hasn't|haven't) (?:yet )?(?:been )?(?:initiated|conducted|performed|started|undertaken|enrolled|recruited|randomi[sz]ed)\b/i,
+  /\b(?:trials?|study|studies|patients|participants)\b.{0,45}\b(?:planned|pending|proposed|needed|required|warranted|will|should|would|protocol)\b/i,
+  /(?:尚无|未曾|未能|未开展|未进行|未实施|未入组|未纳入|没有|未来|计划|拟|需开展|建议|有待|将开展).{0,35}(?:临床|患者|入组|受试者)|临床(?:研究|试验).{0,25}(?:尚未|未开展|未进行|未实施|有待|仍待|方案|计划中)/,
+  /\b(?:mice|rats?|mouse|rodents?|animals?|preclinical|simulated|virtual patients|training set|test set|validation set)\b|小鼠|大鼠|动物|模拟试验|虚拟患者|训练集|测试集|验证集/i,
+];
+const priorStudies = /\b(?:prior|previous|earlier|historical|background)\b.{0,40}\b(?:trials?|studies|study)\b|\b(?:this|our) (?:systematic )?review\b|既往.{0,16}(?:临床|试验)|本综述/i;
+
+// Check the surrounding sentence, even when only "phase II study" was
+// quoted. A cited trial may be part of a review, but not the present trial.
+const labOnly = /\b(?:in[- ]vitro|ex[- ]vivo|cell(?:ular)? (?:cultures?|lines?|assays?)|cultured cells?)\b|体外(?:细胞|研究|实验|试验)|细胞(?:培养|实验|株|系)/i;
+const reusedTrial = [
+  /\b(?:using|used|trained on|applied to|analy[sz]ed|analy[sz]ing)\b.{0,55}\b(?:trials?|study)\s+(?:data|records?|samples?|datasets?)\b/i,
+  /(?:利用|基于|使用|分析).{0,35}临床(?:研究|试验)的?(?:数据|病历|记录|样本)/,
+  /\b(?:published|archived|pre[- ]?existing|external)\b.{0,80}\b(?:trials?|study|studies|data|records?)\b/i,
+  /\b(?:(?:secondary|post[- ]hoc|pooled) analys(?:is|es)|re[- ]?analy[sz](?:ed|ing|is)|(?:data|records?|datasets?|results|samples?) (?:from|of|derived from))\b.{0,85}\b(?:trials?|study|studies)\b/i,
+  /\b(?:trials?|study|studies)\b.{0,45}\b(?:dataset|database|data set|previously published|secondary analysis)\b/i,
+  /(?:已发表|既有|历史|存档|二次分析|再分析|引用|汇总分析).{0,45}(?:临床|试验|患者|数据)|(?:试验|临床研究).{0,30}(?:二次分析|再分析|数据库)/,
+];
+const humanParticipants = /\b(?:patients?|participants?|adults?|volunteers?|human subjects?)\b(?!['’]? (?:data|records?|samples?|images?|charts?))|患者|受试者/i;
+
+// A phase must qualify the actual trial, not a group number or metabolic phase.
+const englishPhase = /\bphase[\s-]+(IV|III|II|I|[1-4])(?:\s*\/\s*(IV|III|II|I|[1-4]))?[\s-]+(?:(?:randomi[sz]ed|controlled|clinical|multicent(?:re|er)|open-label|double-blind|placebo-controlled)[,\s-]+){0,6}(?:trials?|study)\b/i;
+const chinesePhase = /(?:第\s*|(?<![\da-z/]))(IV|III|II|I|[1-4])(?:\s*\/\s*(IV|III|II|I|[1-4]))?\s*期(?:随机|对照|双盲|多中心)*临床(?:研究|试验)/i;
+const phaseFormat = /^(?:I|II|III|IV|1|2|3|4)(?:\/(?:I|II|III|IV|1|2|3|4))?$/;
+const canonicalPhase = (phase: string) => phase.toUpperCase().split("/").map(part =>
+  ({ I: "1", II: "2", III: "3", IV: "4" } as Record<string, string>)[part] ?? part).join("/");
+
+function explicitPhase(text: string): string | null {
+  const match = englishPhase.exec(text) ?? chinesePhase.exec(text);
+  return match ? canonicalPhase([match[1], match[2]].filter(Boolean).join("/")) : null;
+}
+
+function clinicalSupport(quote: string, body: string, type: ResearchProfile["documentType"], phase?: string): boolean {
+  const citation = normalized(quote);
+  const start = body.indexOf(citation);
+  if (start < 0) return false;
+  const boundary = /[.!?。！？；;]/;
+  let offset = 0;
+  for (const part of citation.split(boundary)) {
+    const pos = start + offset;
+    offset += part.length + 1;
+    const fragment = part.trim();
+    if (!fragment) continue;
+    // A partial word can turn "preclinical" into "clinical".
+    if (/\w/.test(part[0]!) && /\w/.test(body[pos - 1] ?? "")) continue;
+    if (/\w/.test(part.at(-1)!) && /\w/.test(body[pos + part.length] ?? "")) continue;
+    const reviewedTrials = type === "review" && /\bclinical evidence\b.{0,120}\bstudies were\b.{0,80}\btrials\b/i.test(fragment)
+      && !prospectOnly.test(fragment) && !/\b(?:absent|unavailable|lacking|no|not|never)\b|\bin vitro\b/i.test(fragment);
+    const citedPhase = explicitPhase(fragment);
+    if (phase ? citedPhase !== canonicalPhase(phase)
+      : !humanAllocation.test(fragment) && !clinicalStudy.test(fragment) && !citedPhase && !reviewedTrials) continue;
+
+    // Read past both ends of the quote to catch omitted negations, plans
+    // and truncated compound phases. The title cannot override the abstract.
+    let left = pos, right = pos + part.length;
+    while (left > 0 && !boundary.test(body[left - 1]!)) left--;
+    while (right < body.length && !boundary.test(body[right]!)) right++;
+    const sentence = body.slice(left, right);
+    if (nonTrialContext.some(pattern => pattern.test(sentence))) continue;
+    if (phase && explicitPhase(sentence) !== citedPhase) continue;
+    if (citedPhase && !clinicalStudy.test(sentence) && !humanParticipants.test(sentence)
+      && !/\brandomi[sz]ed (?:controlled )?trials?\b/i.test(sentence)) continue;
+    if (type !== "review" && reusedTrial.some(pattern => pattern.test(sentence))) continue;
+    if (type !== "review" && labOnly.test(sentence) && !humanAllocation.test(sentence)) continue;
+    if (type !== "review" && !humanAllocation.test(sentence) && !studyActivity.test(sentence)) continue;
+    if (type !== "review" && priorStudies.test(sentence)) continue;
+    return true;
+  }
+  return false;
+}
+
 export type ResearchSupport = Record<string, string>;
 export type ResearchRejections = Record<string, string>;
-function comparisons(text: string): string[] {
-  const canonical = text.replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/≤|<=/g,"≤").replace(/≥|>=/g,"≥");
-  return [...canonical.matchAll(/(≤|≥|<|>)\s*(\d+(?:\.\d+)?)/g)].map(m=>m[1]+m[2]);
+// Keep offsets stable while folding full-width digits and mathematical signs.
+// Avoid NFKC here: x² and x2, for example, are not the same observation.
+function numericForm(text: string): string {
+  return text.toLowerCase().replace(/[０-９．％＋－＜＞＝]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/[−‐‑]/g, "-");
 }
+
+const measureUnits = [
+  ["day", /^(?:days?\b|天|日)/],
+  ["week", /^(?:(?:weeks?|wks?)\b|周|星期)/],
+  ["month", /^(?:(?:months?|mos?)\b|个月|月)/],
+  ["year", /^(?:(?:years?|yrs?)\b|年|岁)/],
+  ["hour", /^(?:(?:hours?|hrs?|h)\b|小时)/],
+  ["minute", /^(?:(?:minutes?|mins?)\b|分钟)/],
+  ["second", /^(?:(?:seconds?|secs?)\b|秒)/],
+  ["mg", /^(?:mg\b|毫克)/], ["kg", /^(?:kg\b|千克|公斤)/], ["g", /^(?:g\b|克)/],
+  ["km", /^(?:km\b|千米|公里)/], ["cm", /^(?:cm\b|厘米)/], ["mm", /^(?:mm\b|毫米)/],
+  ["percent", /^(?:%|per *cent\b|percentage points?\b|个?百分点)/],
+] as const;
+
+type Quantity = { start: number; end: number; value: string; unit: string };
+const decimal = (value: string) => value.replace(/^([+-]?)\./, (_, sign) => sign + "0.");
+
+// Date formats may differ between the source and the Chinese note. Match
+// the entire date, never its individual year, month and day as measurements.
+function calendarDate(value: string): string | null {
+  const parts = /^(\d{4})[-年](\d{1,2})[-月](\d{1,2})日?$/.exec(value);
+  if (parts) return [parts[1], parts[2]!.padStart(2, "0"), parts[3]!.padStart(2, "0")].join("-");
+  const named = /^(\d{1,2}) ([a-z]+) (\d{4})$/.exec(value);
+  if (!named) return null;
+  const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+  const month = months.indexOf(named[2]!.slice(0, 3)) + 1;
+  return month ? [named[3], String(month).padStart(2, "0"), named[1]!.padStart(2, "0")].join("-") : null;
+}
+
+// Parse a small region around the citation. Retain both ends of each value
+// so that a clipped digit, sign, identifier or unit cannot support a new fact.
+function quantities(text: string, from = 0, to = text.length): Set<string> {
+  const tokens: Quantity[] = [];
+  for (const match of text.matchAll(/\d{4}(?:-\d{2}-\d{2}|年\d{1,2}月\d{1,2}日)|\d{1,2} (?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?) \d{4}\b|(?:\d+(?:[ ,]\d{3}(?!\d))*(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?/g)) {
+    const pos = match.index, end = pos + match[0].length;
+    const left = text.slice(Math.max(0, pos - 32), pos);
+    const right = text.slice(end, end + 24);
+    const point = /\b(days?|weeks?|months?|years?|hours?|minutes?)[ -]$/.exec(left);
+    const code = /[a-zα-ω][a-zα-ω0-9]*-?$/.exec(left);
+    const sign = /[+–-] ?$/.exec(left);
+    const prefix = /(百分之|第) ?$/.exec(left);
+    const token = { start: pos, end, value: decimal(match[0].replace(/[ ,]/g, "")), unit: "" };
+    const date = calendarDate(match[0]);
+    if (date) {
+      token.value = date;
+      token.unit = "date";
+      tokens.push(token);
+      continue;
+    }
+    if (/[×x] *10[-+]$/.test(left)) {
+      token.start -= 1;
+      token.value = text[token.start] + token.value;
+      token.unit = "exponent";
+    } else if (point) {
+      token.unit = "at:" + point[1]!.replace(/s$/, "");
+      token.start -= point[0].length;
+    } else if (code && !/\d-to-$/.test(left)) {
+      const suffix = /^[a-zα-ω][a-zα-ω0-9]*/.exec(right)?.[0] ?? "";
+      token.start -= code[0].length;
+      token.end += suffix.length;
+      token.value = text.slice(token.start, token.end);
+    } else if (prefix) {
+      token.unit = prefix[1] === "第" ? "ordinal" : "percent";
+      token.start -= prefix[0].length;
+    } else if (sign && !/[\d%] *[-–] ?$|\d-to-$/.test(left)) {
+      token.value = (sign[0].startsWith("+") ? "+" : "-") + token.value;
+      token.start -= sign[0].length;
+    }
+    const rel = /(?:[<>]=?|[≤≥]) *$/.exec(text.slice(Math.max(0, token.start - 4), token.start));
+    if (rel) token.start -= rel[0].length;
+    const gap = /^ *-? */.exec(right)![0];
+    for (const [kind, pattern] of measureUnits) {
+      const unit = pattern.exec(right.slice(gap.length));
+      if (!unit) continue;
+      if (kind === "year" && /^(?:19|20)\d{2}$/.test(token.value) && unit[0] === "年") break;
+      token.end = end + gap.length + unit[0].length;
+      token.unit = (token.unit === "ordinal" ? "at:" : "") + kind;
+      break;
+    }
+    if (!code && !token.unit && /^[a-zα-ω](?![a-zα-ω])/.test(right)) {
+      token.value += right[0];
+      token.end++;
+    }
+    tokens.push(token);
+  }
+  // English leads with the shared unit ("days 3, 7 and 14"). Chinese
+  // ordinals and ranges carry it at the end ("第3、7、14天", "6–12 h").
+  for (let i = 1; i < tokens.length; i++) {
+    const prev = tokens[i - 1]!, curr = tokens[i]!;
+    const gap = text.slice(prev.end, curr.start).trim();
+    if (!curr.unit && ((prev.unit.startsWith("at:") && /^(?:,|and|, and|to|[-–])$/.test(gap))
+      || (prev.unit === "percent" && /^(?:至|到|[-–~～])$/.test(gap)))) {
+      curr.unit = prev.unit;
+      curr.start = prev.start;
+    }
+  }
+  for (let i = tokens.length - 2; i >= 0; i--) {
+    const curr = tokens[i]!, next = tokens[i + 1]!;
+    const gap = text.slice(curr.end, next.start).trim();
+    const range = /^(?:to|-to-|至|到|[-–—~～、±])$/.test(gap);
+    const list = /^(?:,|and|, and|和)$/.test(gap) && /^(?:at:)?(?:day|week|month|year|hour|minute|second)$/.test(next.unit);
+    if ((!range && !list) || !next.unit || (curr.unit && curr.unit !== "ordinal")) continue;
+    curr.unit = next.unit;
+    curr.end = next.end;
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const curr = tokens[i]!;
+    const at = /(?:\bat |在)$/.exec(text.slice(Math.max(0, curr.start - 4), curr.start));
+    if ((!at && text[curr.start] !== "第") || !/^(?:day|week|month|year|hour|minute|second)$/.test(curr.unit)) continue;
+    const mark = curr.start - (at?.[0].length ?? 0);
+    for (let j = i; j < tokens.length && tokens[j]!.end === curr.end; j++) {
+      const member = tokens[j]!;
+      member.unit = "at:" + member.unit;
+      member.start = mark;
+    }
+  }
+  const whole = tokens.filter(q => q.start >= from && q.end <= to);
+  const values = new Set(whole.map(q => q.unit + ":" + q.value));
+  // A pair of individually supported percentages need not be a range.
+  for (let i = 1; i < whole.length; i++) {
+    const a = whole[i - 1]!, b = whole[i]!;
+    if (a.unit !== "percent" || b.unit !== "percent") continue;
+    if (a.end === b.end || a.start === b.start || /^(?:[-–—~～至到]|to)$/.test(text.slice(a.end, b.start).trim())) {
+      values.add("range:" + a.value + ":" + b.value);
+    }
+  }
+  return values;
+}
+
+function supportedNumbers(text: string, quote: string, corpus: string): boolean {
+  const claimed = quantities(numericForm(text));
+  if (!claimed.size) return true;
+  const excerpt = normalized(quote);
+  // Match in a single occurrence: the same words may start inside a decimal
+  // in one sentence and at a real numeric boundary in another.
+  for (let at = corpus.indexOf(excerpt); at !== -1; at = corpus.indexOf(excerpt, at + 1)) {
+    const start = Math.max(0, at - 40), end = at + excerpt.length;
+    const cited = quantities(numericForm(corpus.slice(start, end + 40)), at - start, end - start);
+    if ([...claimed].every(n => cited.has(n))) return true;
+  }
+  return false;
+}
+
+function comparisons(text: string): string[] {
+  const canonical = numericForm(text).replace(/ｐ/g, "p").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/≤|<=/g,"≤").replace(/≥|>=/g,"≥");
+  const values = [...canonical.matchAll(/(≤|≥|<|>|(?<=p\s?)=)\s*([+–-]?\s*(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)/g)]
+    .map(m => m[1]! + decimal(m[2]!.replace(/\s/g, "").replace(/–/g, "-")));
+  // The ordinary comparison tokens above only see the right bound of
+  // "0.01 < P < 0.05". Keep both limits from the same interval together.
+  for (const m of canonical.matchAll(/(?<![a-z0-9_.])((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)\s*([≤≥<>])\s*p\s*([≤≥<>])\s*((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)/g)) {
+    values.push(decimal(m[1]!) + m[2]! + "p" + m[3]! + decimal(m[4]!));
+  }
+  return values;
+}
+// Match the value and its unit together. Preserve offsets so that a clipped
+// quote cannot turn the tail of a decimal into a rate, or points into a rate.
+function percentageValues(text: string, bounds?: { from: number; to: number }): Set<string> {
+  const values = new Set<string>();
+  const { from, to } = bounds ?? { from: 0, to: text.length };
+  const source = text.replace(/[０-９．％]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const measured = /(?<![\d.])(?:(\d+(?:\.\d+)?|\.\d+)\s*(?:[-–—~～至到]|to\b)\s*)?(\d+(?:\.\d+)?|\.\d+)\s*((?:percentage|per\s*cent|%)[\s-]*points?\b|个?百分点|%|per\s*cent\b)/gi;
+  for (const match of source.matchAll(measured)) {
+    const [whole, start, end, unit] = match;
+    if (match.index < from || match.index + whole.length > to) continue;
+    const before = source.slice(Math.max(0, match.index - 16), match.index);
+    if (/\d(?:[,， ]|e[−+\-]?| *\/ *)$/i.test(before) && !/\d+\.\d+，$/.test(before)) {
+      // Ambiguous numeric fragments cannot serve as evidence.
+      if (!bounds) values.add("ambiguous");
+      continue;
+    }
+    const kind = /point|百分点/i.test(unit!) ? "points" : "rate";
+    if (start) values.add(kind + start);
+    values.add(kind + end);
+  }
+  const prefixed = /百分之\s*(\d+(?:\.\d+)?|\.\d+)(?:\s*[-–—~～至到]\s*(\d+(?:\.\d+)?|\.\d+))?/g;
+  for (const match of source.matchAll(prefixed)) {
+    if (match.index < from || match.index + match[0].length > to) continue;
+    if (/^[,，]\d/.test(source.slice(match.index + match[0].length))) {
+      if (!bounds) values.add("ambiguous");
+      continue;
+    }
+    values.add("rate" + match[1]);
+    if (match[2]) values.add("rate" + match[2]);
+  }
+  return values;
+}
+function supportedPercentages(text: string, quote: string, corpus: string): boolean {
+  if (!/[%％]|per\s*cent|百分/i.test(text)) return true;
+  if (/百分之\s*[零〇一二三四五六七八九十百两]|[零〇一二三四五六七八九十百两]\s*[%％]/.test(text)) return false;
+  const claimed = percentageValues(text);
+  if (!claimed.size) return true;
+  if (claimed.has("ambiguous")) return false;
+  const excerpt = normalized(quote);
+  for (let at = corpus.indexOf(excerpt); at !== -1; at = corpus.indexOf(excerpt, at + 1)) {
+    // Parse with surrounding context but only count units wholly inside this excerpt.
+    const start = Math.max(0, at - 32), end = at + excerpt.length;
+    const cited = percentageValues(corpus.slice(start, end + 32), { from: at - start, to: end - start });
+    if ([...claimed].every(value => cited.has(value))) return true;
+  }
+  return false;
+}
+// Quotes and claims have already had one scientificText pass. Resolve at
+// most one extra layer of markup and require the stored form to be stable
+// when publication validates it again. Keep the original raw length limits.
+function stableClaimPart(value: string): string | null {
+  if (!/[<&]/.test(value)) return value;
+  const clean = collapseWhitespace(scientificText(value));
+  if (!clean || (/[<&]/.test(clean) && collapseWhitespace(scientificText(clean)) !== clean)) return null;
+  return clean;
+}
+
+// Abstain unless one complete sentence and one unqualified Chinese claim
+// have the same explicit subject or named groups. These are conflicts with
+// the cited excerpt, not inferences about uncited parts of the paper.
+function narrowClaimIssue(text: string, quote: string, body: string): string | null {
+  // Ignore layout spaces only at token boundaries, never inside numerals.
+  const claim = numericForm(text).replace(/ ?[。.]$/, "");
+  const perGroup = /^每组 ?(?:纳入|入组) ?(\d+) ?人$/.exec(claim);
+  const direction = /^(完成率|应答率|缓解率) ?(上升|升高|增加|下降|降低|减少) ?(\d+(?:\.\d+)?) ?%$/.exec(claim);
+  const improvement = /^(监测|研究|分析|调查) ?(?:证实|确认) ?(?:出现|存在) ?改善$/.exec(claim);
+  const groups = /^([ab]) ?组 ?(\d+(?:\.\d+)?) ?% ?[，,] ?([ab]) ?组 ?(\d+(?:\.\d+)?) ?%$/.exec(claim);
+  if (!perGroup && !direction && !improvement && !groups) return null;
+
+  const sentence = normalized(quote);
+  const at = body.indexOf(sentence);
+  if (at < 0 || !sentence.endsWith(".") || (at > 0 && !/[.?!。！？] $/.test(body.slice(at - 2, at)))
+    || (at + sentence.length < body.length && body[at + sentence.length] !== " ")
+    || body.indexOf(sentence, at + 1) !== -1) return null;
+
+  if (perGroup) {
+    const total = /^the (?:survey|study|trial) (?:included|enrolled) (?:a total of )?(\d+) participants\.$/.exec(sentence)
+      ?? /^a total of (\d+) participants were (?:enrolled|included)\.$/.exec(sentence);
+    if (total && total[1] === perGroup[1]) return "per-group-count-not-in-quote";
+  }
+  if (improvement) {
+    const noEvidence = /^the (monitoring|study|analysis|survey) (?:failed to|did not) (?:show|demonstrate) improvement(?: in this (?:survey|study))?\.$/.exec(sentence);
+    const subjects: Record<string, string> = { monitoring: "监测", study: "研究", analysis: "分析", survey: "调查" };
+    if (noEvidence && subjects[noEvidence[1]!] === improvement[1]) return "negation-conflict";
+  }
+  if (direction) {
+    const change = /^the (?:observed )?(completion|response|remission) rate (rose|increased|fell|decreased) by (\d+(?:\.\d+)?) ?(?:percent|%)\.$/.exec(sentence);
+    if (change && change[3] === direction[3]) {
+      const label = change[1] === "completion" ? "完成率" : change[1] === "response" ? "应答率" : "缓解率";
+      const rose = change[2] === "rose" || change[2] === "increased";
+      if (label === direction[1] && rose !== /^(?:上升|升高|增加)$/.test(direction[2]!)) return "rate-direction-conflict";
+    }
+  }
+  if (groups && groups[1] !== groups[3]) {
+    const rates = /^the rate was (\d+(?:\.\d+)?) ?(?:percent|%) in group ([ab]) and (\d+(?:\.\d+)?) ?(?:percent|%) in group ([ab])\.$/.exec(sentence);
+    if (rates && rates[2] !== rates[4] && Number(rates[1]) !== Number(rates[3])) {
+      const reversed = groups[1] === rates[2] ? [rates[3], rates[1]] : [rates[1], rates[3]];
+      if (groups[2] === reversed[0] && groups[4] === reversed[1]) return "group-rate-conflict";
+    }
+  }
+  return null;
+}
+
 export function researchReady(profile: ResearchProfile): boolean {
   const c = profile.claims;
   return profile.documentType === "review" ? !!(c.object && c.results)
@@ -163,7 +501,8 @@ export function validateResearchExtraction(value: unknown, material: ResearchMat
   const rejections: ResearchRejections = {};
   if (profile.status === "insufficient") return { profile, support, rejections: { material: "insufficient-material" } };
   const v = record(value);
-  const corpus = normalized(`${material.title}\n${material.bodyText || material.excerpt || ""}`);
+  const clinicalBody = normalized(material.bodyText || material.excerpt || "");
+  const corpus = `${normalized(material.title)} ${clinicalBody}`.trim();
   const supported = (input: unknown, key: string): Record<string, any> | null => {
     const entry = record(input);
     if (!input) return null;
@@ -198,9 +537,10 @@ export function validateResearchExtraction(value: unknown, material: ResearchMat
         const cellOnly = value === "animal" && /\b(?:murine|mouse|rat)[ -](?:derived[ -])?(?:cell|macrophage|fibroblast)|(?:mice|mouse|rat)\s+cell|小鼠.*细胞/i.test(quote) && !/\b(?:treated|administered|injected|in vivo|animal model|mice were|rats were)\b|动物模型|体内|给药/i.test(quote);
         // A completed biophysical binding assay is in vitro; an assay suggested for later is not.
         const measuredSpr = value === "in-vitro" && quote.split(/[.!?。；;]/).some(sentence => /\bsurface plasmon resonance\b/i.test(sentence) && completedAssay.test(sentence) && !prospectOnly.test(sentence) && !incompleteAssay.test(sentence));
-        // A review may describe completed trials; clinical background is not an original trial.
-        const reviewedTrials = value === "clinical" && profile.documentType === "review" && quote.split(/[.!?。；;]/).some(sentence => /\bclinical evidence\b.{0,120}\bstudies were\b.{0,80}\btrials\b/i.test(sentence) && !prospectOnly.test(sentence) && !/\b(?:planned|proposed|pending|absent|unavailable|lacking|no|not|never|animals?|mice|mouse|rats?|rodents?|preclinical)\b|\bin vitro\b/i.test(sentence));
-        if ((!stagePatterns[value]!.test(quote) && !completedPluralStage(value, quote) && !measuredSpr && !reviewedTrials) || cellOnly || (value === "clinical" && /\b(?:no|not|without|future|warrant|before|preclinical)\b.{0,40}\bclinical|未.*临床|尚无.*临床/i.test(quote))) { delete support[`${field}.${value}`]; rejections[`${field}.${value}`] = "stage-not-supported"; continue; }
+        const matches = value === "clinical"
+          ? clinicalSupport(quote, clinicalBody, profile.documentType)
+          : !cellOnly && (stagePatterns[value]!.test(quote) || completedPluralStage(value, quote) || measuredSpr);
+        if (!matches) { delete support[`${field}.${value}`]; rejections[`${field}.${value}`] = "stage-not-supported"; continue; }
       }
       values.push(value);
     }
@@ -208,25 +548,34 @@ export function validateResearchExtraction(value: unknown, material: ResearchMat
     if (values.length || field !== "areas") (profile[field] as string[]) = [...new Set(values)];
   }
   const phase = supported(v.clinicalPhase, "clinicalPhase");
-  if (phase && profile.documentType === "original-research" && profile.origin === "primary" && profile.evidenceStages.includes("clinical") && /^(?:I|II|III|IV|1|2|3|4)(?:\/(?:I|II|III|IV|1|2|3|4))?$/.test(String(phase.value))) {
-    const roman: Record<string, string> = { I: "1", II: "2", III: "3", IV: "4" };
-    const wanted = String(phase.value).split("/").map(x => roman[x] || x).join("/");
-    const cited = String(phase.quote).match(/(?:phase|第)\s*(IV|III|II|I|[1-4])(?:\s*\/\s*(IV|III|II|I|[1-4]))?/i);
-    if (cited && [cited[1], cited[2]].filter(Boolean).map(x => roman[x!.toUpperCase()] || x).join("/") === wanted) profile.clinicalPhase = String(phase.value);
+  if (phase && profile.documentType === "original-research" && profile.origin === "primary"
+    && profile.evidenceStages.includes("clinical") && typeof phase.value === "string" && phaseFormat.test(phase.value)
+    && clinicalSupport(String(phase.quote), clinicalBody, profile.documentType, phase.value)) {
+    profile.clinicalPhase = phase.value;
   }
   if (phase && !profile.clinicalPhase) { delete support.clinicalPhase; rejections.clinicalPhase = "phase-requires-original-clinical-study"; }
   for (const c of RESEARCH_CLAIMS) {
     const entry = supported(record(v.claims)[c.key], `claims.${c.key}`);
     if (entry && typeof entry.text === "string" && entry.text.length > (c.key === "results" ? 800 : 600)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "claim-too-long"; continue; }
-    const text = entry && string(entry.text, c.key === "results" ? 800 : 600);
-    if (!text) continue;
-    const numbers = text.match(/\d+(?:\.\d+)?/g) || [];
-    const citedNumbers = new Set(String(entry.quote).match(/\d+(?:\.\d+)?/g) || []);
-    if (numbers.some(n => !citedNumbers.has(n))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "numbers-not-in-quote"; continue; }
-    if (comparisons(text).some(comparison => !comparisons(String(entry.quote)).includes(comparison))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "comparison-not-in-quote"; continue; }
+    const initial = entry && string(entry.text, c.key === "results" ? 800 : 600);
+    if (!initial) continue;
+    const key = `claims.${c.key}`;
+    const text = stableClaimPart(initial);
+    const quote = stableClaimPart(support[key]!);
+    if (!quote || !text) { delete support[key]; rejections[key] = "unstable-claim-markup"; continue; }
+    support[key] = quote;
+    if (!supportedPercentages(text, quote, corpus)) {
+      delete support[`claims.${c.key}`];
+      rejections[`claims.${c.key}`] = "percentage-not-in-quote";
+      continue;
+    }
+    if (!supportedNumbers(text, quote, corpus)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "numbers-not-in-quote"; continue; }
+    if (comparisons(text).some(comparison => !comparisons(quote).includes(comparison))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "comparison-not-in-quote"; continue; }
+    const issue = narrowClaimIssue(text, quote, clinicalBody);
+    if (issue) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = issue; continue; }
     if ((!profile.evidenceStages.includes("clinical") || profile.documentType === "review") && /临床疗效|临床有效|患者获益|已获批|治愈/.test(text)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "unsupported-clinical-conclusion"; continue; }
-    if (c.key === "limitations" && /未(?:报告|说明|提供|提及)|没有(?:报告|说明|提供)|not (?:reported|provided|described)/i.test(text) && !/not (?:reported|provided|described)|未(?:报告|说明|提供|提及)/i.test(String(entry.quote))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "material-scope-is-not-study-limitation"; continue; }
-    if (c.key === "results" && /bibliometric|scientometric|文献计量/i.test(corpus) && /证实.*(?:药效|疗效|治疗效果)|验证.*(?:药效|疗效)|改善.*(?:疾病|症状)/.test(text) && /bibliometric|publication|citation|trend|hotspot|文献|趋势|热点/i.test(String(entry.quote))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "bibliometric-is-not-efficacy"; continue; }
+    if (c.key === "limitations" && /未(?:报告|说明|提供|提及)|没有(?:报告|说明|提供)|not (?:reported|provided|described)/i.test(text) && !/not (?:reported|provided|described)|未(?:报告|说明|提供|提及)/i.test(quote)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "material-scope-is-not-study-limitation"; continue; }
+    if (c.key === "results" && /bibliometric|scientometric|文献计量/i.test(corpus) && /证实.*(?:药效|疗效|治疗效果)|验证.*(?:药效|疗效)|改善.*(?:疾病|症状)/.test(text) && /bibliometric|publication|citation|trend|hotspot|文献|趋势|热点/i.test(quote)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "bibliometric-is-not-efficacy"; continue; }
     profile.claims[c.key] = text;
   }
   profile.status = researchReady(profile) ? "ready" : "pending";
@@ -245,7 +594,9 @@ export function publicResearch(value: unknown, fallback: ResearchProfile): Resea
   out.origin = SOURCE_ORIGINS.some(x => x.key === v.origin) ? v.origin : "unknown";
   out.basis = ["fulltext", "abstract", "title", "insufficient"].includes(v.basis) ? v.basis : fallback.basis;
   out.status = ["ready", "pending", "insufficient"].includes(v.status) ? v.status : fallback.status;
-  out.clinicalPhase = out.documentType === "original-research" && out.evidenceStages.includes("clinical") && /^(?:I|II|III|IV|1|2|3|4)(?:\/(?:I|II|III|IV|1|2|3|4))?$/.test(String(v.clinicalPhase)) ? v.clinicalPhase : null;
+  out.clinicalPhase = out.documentType === "original-research" && out.origin === "primary"
+    && !isSecondary(out.bibliography) && out.evidenceStages.includes("clinical")
+    && typeof v.clinicalPhase === "string" && phaseFormat.test(v.clinicalPhase) ? v.clinicalPhase : null;
   for (const c of RESEARCH_CLAIMS) out.claims[c.key] = string(record(v.claims)[c.key], 800);
   out.status = researchReady(out) ? "ready" : "pending";
   if (out.basis === "title" || out.basis === "insufficient") { out.evidenceStages = []; out.clinicalPhase = null; out.claims = fallback.claims; out.status = "insufficient"; }
