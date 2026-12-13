@@ -3,7 +3,8 @@ import { Link, useLoaderData, useNavigate, useSearchParams } from "react-router"
 import type { Route } from "./+types/agent";
 import { SITE, withSubject } from "@aihot/industry/site";
 import { FEATURES } from "@aihot/industry/features";
-import { CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
+import { CATEGORY_KEYS, CATEGORY_LABELS, type CategoryKey } from "@aihot/contracts/taxonomy";
+import { RESEARCH_FOCI, type ResearchFocus } from "@aihot/contracts/research";
 import { MCP_TOOL_NAMES as T } from "@aihot/contracts/mcp";
 import { listPath, pageMeta, siteUrl } from "../lib/seo";
 import { CodeBlock, CopyButton } from "../components/CodeBlock";
@@ -107,6 +108,48 @@ function McpTab({ base }: { base: string }) {
   );
 }
 
+// Category feeds use the original category keys. Topic pages use independent research facets.
+const RELATED_CATEGORIES: Partial<Record<ResearchFocus, CategoryKey>> = {
+  "tcm-natural-products": "tcm",
+  "ai-pharma": "ai-pharma",
+};
+
+function CategorySubscriptions({ base }: { base: string }) {
+  return (
+    <Section title="按分类订阅精选">
+      <p>每个分类的订阅源只收录最近 7 天的精选，最多 50 条。按发表时间计算，缺少发表时间时按收录时间计算。近期没有符合条件的精选时，订阅列表会暂时为空。</p>
+      <p className="mt-2">摘要版和全文版收录相同的条目。全文版仅在来源明确授权再分发时附上正文。</p>
+      <p className="mt-2">专题按研究方向归集，范围与分类可能不同。想看较早或未入选的资料，可以打开对应专题。</p>
+      <div className="mt-4 space-y-3">
+        {RESEARCH_FOCI.map(({ key, label }) => {
+          const category = RELATED_CATEGORIES[key];
+          if (!category) return null;
+          const name = CATEGORY_LABELS[category];
+          return (
+            <div key={key} className="card p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-[15px] font-semibold text-ink">{name}分类精选</h4>
+                <Link to={`/topics/${key}`} className="inline-flex items-center gap-1 text-accent hover:underline">
+                  查看{label}专题 <IconChevronRight size={14} />
+                </Link>
+              </div>
+              {[["摘要", "/feed/category/"], ["全文", "/feed/full/category/"]].map(([kind, path]) => {
+                const url = `${base}${path}${category}.xml`;
+                return (
+                  <div key={kind} className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                    <code className="min-w-0 flex-1 basis-64 select-all [overflow-wrap:anywhere] font-mono text-[12.5px] text-ink-3">{url}</code>
+                    <CopyButton text={url} label={`复制${name}${kind}地址`} className="!text-ink-3" />
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })}
+      </div>
+    </Section>
+  );
+}
+
 function RssTab({ base }: { base: string }) {
   const feeds = [
     ["精选摘要（推荐）", "最新 50 条精选摘要，保留标题、站内阅读与原文入口。", "/feed.xml"],
@@ -134,6 +177,7 @@ function RssTab({ base }: { base: string }) {
           );
         })}
       </div>
+      <CategorySubscriptions base={base} />
       <Section title="给阅读器和 Agent 的约定">
         <Bullets items={[
           "支持 ETag 条件请求，未变化时返回 304；建议每 30 分钟或更慢轮询。",
