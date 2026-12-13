@@ -8,6 +8,13 @@ import { StarButton } from "../feed/parts";
 import { ResearchTags } from "./ResearchRecord";
 import { siteUrl } from "../../lib/seo";
 import { publicationTime, publicationLabel } from "@aihot/contracts/publication-time";
+function repeatsFindings(summary: string, results?: string | null, limitations?: string | null) {
+  // Match only what the reader sees. Keep punctuation, qualifiers and numbers intact.
+  const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+  if (!results?.trim()) return false;
+  return normalize(summary) === normalize([results, limitations].filter(Boolean).join(" "));
+}
+
 const PosterSheet = lazy(() => import("../item/PosterSheet"));
 export function ResearchDetail({ item }: { item:SiteItemDetail }) {
   const navigate = useNavigate(); const [message,setMessage] = useState(""); const [poster,setPoster] = useState(false);
@@ -46,7 +53,14 @@ export function ResearchDetail({ item }: { item:SiteItemDetail }) {
         {!!r?.materialSources?.length && <ul className="material-source-links" aria-label="已核对的来源材料">{r.materialSources.map(s => <li key={s.url}><a href={s.url} target="_blank" rel="noopener noreferrer">{s.label} ↗</a></li>)}</ul>}
         </>}
       </section>
-      {ready && item.summary && <section className="research-abstract"><h2>阅读概要</h2><p>{item.summary}</p></section>}
+      {ready && item.summary && (
+        repeatsFindings(item.summary, r.claims.results, r.claims.limitations)
+          ? <details key={item.id} className="research-abstract mb-8">
+              <summary className="cursor-pointer py-3 text-sm font-semibold text-accent-ink">阅读概要</summary>
+              <p>{item.summary}</p>
+            </details>
+          : <section className="research-abstract"><h2>阅读概要</h2><p>{item.summary}</p></section>
+      )}
       {ready && item.reason && <aside className="reading-significance"><h2>为什么值得读</h2><p>{item.reason}</p></aside>}
       <div className="research-claim-sections">{present.map(c => <section id={`research-${c.key}`} key={c.key}><h2>{c.label}</h2><p>{r!.claims[c.key]}</p></section>)}{!!missing.length && <section id="research-missing"><h2>待核对的信息</h2><p className="claim-missing">{missing.map(c => c.label).join("、")}：这些字段尚未形成有来源支持的导读内容，请结合原文核对。</p></section>}</div>
       {original && item.readingMode !== "summary-only" && <section className="research-source-body"><h2>{item.body?.zhKind === "translation" ? "来源正文 · AI 翻译" : "已授权展示的来源正文"}</h2><div className="prose" dangerouslySetInnerHTML={{__html:original}} /></section>}
