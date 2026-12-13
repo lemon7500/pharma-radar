@@ -196,3 +196,65 @@ test("publication sorting uses proved same-day clocks before paging and rejects 
   assert.deepEqual(first.items.slice(0,3).map(v=>v.id),[epochId,lateId,earlyId]);
   assert.equal(new Set([...first.items,...second.items].map(v=>v.id)).size,52);
 });
+
+test("historical UTC imports without a zone keep their written day in the reader and date filters", async () => {
+  const date = "2026-10-01", next = "2026-10-02", key = `unzoned-history-${T}`;
+  // Simulate a pre-fix UTC collector. Its stored Beijing day and time precision are not source evidence.
+  const value = "2026-10-01T23:35:00", at = new Date(value + "Z");
+  const id = await record(key, at, null, { value, at: at.toISOString(), precision: "time", date: next });
+  const query = { channel: "all" as const, category: null, tag: null, q: key, timeBasis: "publication" as const, now };
+  const original = await loadPool({ ...query, from: date, to: date });
+  assert.equal(original.total, 1);
+  assert.equal(original.items[0]!.id, id);
+  assert.deepEqual(original.items[0]!.publicationTime, { date, precision: "day", time: null });
+  assert.equal((await loadPool({ ...query, from: next, to: next })).total, 0);
+});
+
+test("date-only evidence sorts behind verified clocks and remains filterable before UTC midnight", async () => {
+  const date = "2026-10-01", key = `unzoned-sort-${T}`;
+  // todayCount covers the date-bounded catalogue, independent of the search term.
+  const beforeDawn = await loadPool({ channel: "all", category: null, tag: null, timeBasis: "publication",
+    from: date, to: date, now: new Date(date + "T00:05:00+08:00") });
+  const day = new Date(date), clock = date + "T00:02:00+08:00", at = new Date(clock);
+  const stamp = new Date(date + "T00:03:00+08:00");
+  const zoned = await record(`${key}-zoned`, at, null, sourcePublicationTime(clock, at));
+  const epoch = await record(`${key}-epoch`, stamp, null, sourcePublicationTime(stamp.getTime(), stamp, "epoch_ms"));
+  const midnight = await record(`${key}-midnight`, day, null, {
+    value: date + "T00:00:00", at: day.toISOString(), precision: "time", date,
+  });
+  const dated = await record(`${key}-day`, day, null, sourcePublicationTime(date, day));
+  const query = { channel: "all" as const, category: null, tag: null, q: key, timeBasis: "publication" as const, from: date, to: date };
+  const results = await loadPool({ ...query, now });
+  assert.deepEqual(results.items.slice(0, 2).map(i => [i.id, i.publicationTime?.time]), [[epoch, "00:03"], [zoned, "00:02"]]);
+  for (const id of [midnight, dated]) {
+    assert.deepEqual(results.items.find(i => i.id === id)?.publicationTime, { date, precision: "day", time: null });
+  }
+
+  // The identical instant is a future clock only for the row whose source explicitly supplied UTC.
+  await record(`${key}-utc`, day, null, sourcePublicationTime(day.toISOString(), day));
+  const dawn = await loadPool({ ...query, now: new Date(date + "T00:05:00+08:00") });
+  assert.equal(dawn.total, 4);
+  assert.equal(dawn.todayCount - beforeDawn.todayCount, 4);
+  assert.deepEqual(new Set(dawn.items.map(i => i.id)), new Set([zoned, epoch, midnight, dated]));
+});
+
+test("date filters agree with named, dotted, US, midnight and legacy fractional source days", async () => {
+  const date = "2024-02-29", key = "source-calendars-" + T, at = new Date(date);
+  const ids = new Set<string>();
+  for (const value of ["2024-02-29Z", "星期四 29 Feb 2024", "Thu, February 29, 2024", "29 Feb  2024",
+    "2024.2.29", "02/29/2024", "29-Feb-24", "2024/02/29 23:35", "Thu, February 29, 2024 23:35:00"]) {
+    const meta = sourcePublicationTime(value, at);
+    assert.equal(meta?.precision, "day", value);
+    ids.add(await record(key + "-" + ids.size, at, null, meta));
+  }
+  const historic = new Date(date + "T23:35:00.123Z");
+  for (const value of ["星期四 29 Feb 2024 23:35:00.1239999", "Thu, February 29, 2024 23:35:00.123"]) {
+    ids.add(await record(key + "-" + ids.size, historic, null, { value, at: historic.toISOString(), precision: "time", date: "2024-03-01" }));
+  }
+  const query = { channel: "all" as const, category: null, tag: null, q: key, timeBasis: "publication" as const, from: date, to: date };
+  for (const cutoff of [new Date(date + "T00:05:00+08:00"), now]) {
+    const page = await loadPool({ ...query, now: cutoff });
+    assert.deepEqual(new Set(page.items.map(i => i.id)), ids);
+    for (const item of page.items) assert.deepEqual(item.publicationTime, { date, precision: "day", time: null });
+  }
+});

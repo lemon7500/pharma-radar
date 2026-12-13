@@ -104,7 +104,7 @@ test("production analysis loads source precision and recapture fills only matchi
 });
 
 test("RSS and JSON retain source precision and reject impossible ISO dates before persistence", async () => {
-  const values = ["2026-10-01","2026-10-01T00:00:00Z","2026-02-30",""];
+  const values = ["2026-10-01","2026-10-01T00:00:00Z","2026-02-30","","2026-10-01T23:35:00"];
   const server = http.createServer((_req,res) => {
     res.writeHead(200,{"content-type":"application/rss+xml"});
     res.end(`<rss version="2.0"><channel>${values.map((value,i)=>`<item><title>Clock ${i}</title><link>https://example.org/clock/${i}</link><pubDate>${value}</pubDate></item>`).join("")}</channel></rss>`);
@@ -120,9 +120,25 @@ test("RSS and JSON retain source precision and reject impossible ISO dates befor
       assert.equal((candidates[1]!.raw as {publicationTime:{precision:string}}).publicationTime.precision,"time");
       assert.equal(candidates[2]!.publishedAt,null);
       assert.equal(candidates[3]!.publishedAt,null);
+      assert.equal(candidates[4]!.publishedAt?.toISOString(),"2026-10-01T00:00:00.000Z");
+      assert.equal((candidates[4]!.raw as {publicationTime:{precision:string}}).publicationTime.precision,"day");
     }
   } finally {
     config.allowPrivateNetworkFetch = previous;
     await new Promise<void>(resolve=>server.close(()=>resolve()));
+  }
+});
+
+test("early Beijing collection retains today's verified source day without accepting future instants", async () => {
+  const discoveredAt = new Date("2026-10-01T00:05:00+08:00");
+  for (const [i, value] of ["2026-10-01", "2026-10-01T23:35", "2026-10-01T00:00:00Z", "2026-10-02"].entries()) {
+    const publishedAt = parseSourcePublishedAt(value);
+    const material = await upsertMaterial({
+      sourceId: SOURCE, title: "Early day", url: "https://example.org/early/" + T + "/" + i,
+      publishedAt, discoveredAt, via: "fetch", raw: { publicationTime: sourcePublicationTime(value, publishedAt) },
+    });
+    const loaded = (await loadAnalyzeInput(material.articleId))!;
+    assert.equal(loaded.publishedAt?.toISOString() ?? null, i < 2 ? "2026-10-01T00:00:00.000Z" : null);
+    assert.equal(editorialPublicationTime(loaded, discoveredAt), i < 2 ? "2026-10-01" : null);
   }
 });
