@@ -5,6 +5,7 @@ import { SITE, withSubject } from "@aihot/industry/site";
 import { FEATURES } from "@aihot/industry/features";
 import { CATEGORY_KEYS, CATEGORY_LABELS, type CategoryKey } from "@aihot/contracts/taxonomy";
 import { RESEARCH_FOCI, type ResearchFocus } from "@aihot/contracts/research";
+import { ALL_RSS_SCOPE, CATEGORY_RSS_SCOPE } from "@aihot/contracts/rss";
 import { MCP_TOOL_NAMES as T } from "@aihot/contracts/mcp";
 import { listPath, pageMeta, siteUrl } from "../lib/seo";
 import { CodeBlock, CopyButton } from "../components/CodeBlock";
@@ -117,7 +118,7 @@ const RELATED_CATEGORIES: Partial<Record<ResearchFocus, CategoryKey>> = {
 function CategorySubscriptions({ base }: { base: string }) {
   return (
     <Section title="按分类订阅精选">
-      <p>每个分类的订阅源只收录最近 7 天的精选，最多 50 条。按发表时间计算，缺少发表时间时按收录时间计算。近期没有符合条件的精选时，订阅列表会暂时为空。</p>
+      <p>每个分类的订阅源只收录{CATEGORY_RSS_SCOPE}</p>
       <p className="mt-2">摘要版和全文版收录相同的条目。全文版仅在来源明确授权再分发时附上正文。</p>
       <p className="mt-2">专题按研究方向归集，范围与分类可能不同。想看较早或未入选的资料，可以打开对应专题。</p>
       <div className="mt-4 space-y-3">
@@ -154,7 +155,7 @@ function RssTab({ base }: { base: string }) {
   const feeds = [
     ["精选摘要（推荐）", "最新 50 条精选摘要，保留标题、站内阅读与原文入口。", "/feed.xml"],
     ["精选全文", "与精选摘要相同的最新 50 条；只对明确允许再分发的来源内联正文。", "/feed/full.xml"],
-    ["最近 7 天全部动态", "最近 7 天公开动态，保留原订阅顺序；每条注明来源发表日期与精度。", "/feed/all.xml"],
+    ["最近 7 天全部动态", `${ALL_RSS_SCOPE}保留原订阅顺序，每条注明来源发表日期与精度。`, "/feed/all.xml"],
     [withSubject("日报"), `每天 08:00 北京时间发布的${withSubject("日报")}，保留最近 30 期。`, "/feed/daily.xml"],
   ];
   const categories = CATEGORY_KEYS.join("|");
