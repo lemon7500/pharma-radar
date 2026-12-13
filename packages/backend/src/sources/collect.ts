@@ -108,6 +108,7 @@ const DAY_MS = 86_400_000;
 const needsTitle = (title: string) => title.length > 100 || /^(read more|learn more|continue reading|more|阅读全文|阅读更多|查看详情|了解更多)$/i.test(title.trim());
 
 interface PmcProgress {
+  partial: boolean;
   runId: number;
   cursor: SourceRow["cursor"];
   conflicts: number;
@@ -140,7 +141,7 @@ async function store(sourceId: string, candidates: Candidate[], backfill: string
     // failed projection must not turn the next cursor replay into a no-op.
     const res = pmc ? await sql.begin(async tx => {
       await checkProgress(tx, sourceId, pmc);
-      const result = await upsertMaterial(material, tx);
+      const result = await upsertMaterial(material, tx, { europePmc: pmc.partial ? "partial" : "complete" });
       if (result.created || result.revised || result.bibliographyChanged) {
         await publishArticleTx(tx, result.articleId);
       }
@@ -176,6 +177,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
   let found = 0;
   let pmc = false;
   let progress: PmcProgress | undefined;
+  let interrupted: Error | undefined;
   let phase: PmcPhase = "配置检查";
   let ordinal = 0;
   try {
@@ -198,12 +200,27 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     else if (source.kind === "web_list") candidates = await fetchWebList(source);
     else if (pmc) {
       phase = "准备检索";
-      const result = await fetchEuropePmc(source, {
-        read: opts.europePmcRead,
-        onRequest: n => { ordinal = n; },
-      });
+      let recovered: Candidate[] = [];
+      try {
+        const result = await fetchEuropePmc(source, {
+          read: opts.europePmcRead,
+          onRequest: n => { ordinal = n; },
+          readOwners: async urls => {
+            phase = "整理候选资料";
+            return sql<{ sameSource: boolean; url: string; doi: string | null; pmid: string | null }[]>`
+              SELECT source_id = ${sourceId} AS "sameSource", url, bibliography->>'doi' AS doi, bibliography->>'pmid' AS pmid
+              FROM articles WHERE url IN ${sql(urls)}`;
+          },
+          onContinuationTimeout: rows => { recovered = rows; },
+        });
+        candidates = result.candidates; nextCursor.europePmc = result.cursor; detail = result.detail;
+      } catch (error) {
+        if (!recovered.length || firstImport || source.config.detail || source.config.itemUrlPrefixRewrite
+          || !(error instanceof Error) || error.name !== "TimeoutError") throw error;
+        candidates = recovered;
+        interrupted = error;
+      }
       phase = "整理候选资料";
-      candidates = result.candidates; nextCursor.europePmc = result.cursor; detail = result.detail;
     }
     else if (source.kind === "json_list") candidates = await fetchJsonList(source);
     else {
@@ -278,8 +295,13 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     }
 
     phase = "入库与排队";
-    if (pmc) progress = { runId: run!.id, cursor: source.cursor, conflicts: 0, created: 0, revised: 0 };
+    if (pmc) progress = { runId: run!.id, cursor: source.cursor, conflicts: 0, created: 0, revised: 0, partial: !!interrupted };
     ({ created, revised } = await store(sourceId, candidates, firstImport ? "first-import" : null, progress));
+    // Only a complete scan may move the fixed cursor or reset the backoff.
+    if (interrupted) {
+      phase = "准备检索";
+      throw interrupted;
+    }
     if (progress?.conflicts) detail = { ...detail, bibliographyConflicts: progress.conflicts };
     phase = "保存采集进度";
 
@@ -315,8 +337,12 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
       WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}
         AND (NOT ${pmc} OR NOT EXISTS (SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId} AND id > ${run!.id}))`;
     const conflictCount = progress?.conflicts;
+    const failedDetail = {
+      ...(conflictCount ? { bibliographyConflicts: conflictCount } : {}),
+      ...(interrupted ? { partialLatest: true } : {}),
+    };
     await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created},
-      detail = coalesce(${conflictCount ? sql.json({ bibliographyConflicts: conflictCount }) : null}::jsonb, detail),
+      detail = coalesce(${conflictCount || interrupted ? sql.json(failedDetail) : null}::jsonb, detail),
       error = ${message} WHERE id = ${run!.id} AND status <> 'ok'`;
     return { sourceId, status: "failed", found, created, revised, error: message };
   }

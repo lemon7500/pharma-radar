@@ -132,16 +132,24 @@ export function identityKeyFor(m: MaterialInput): string {
  * stored content really changes. Concurrent reports of the same material are serialised on the row,
  * so every change gets its own revision number. Returns whether processing is needed.
  */
-export async function upsertMaterial(m: MaterialInput, db: Db = sql): Promise<MaterialResult> {
-  const run = (tx: Db) => upsertIn(tx, m);
+export async function upsertMaterial(m: MaterialInput, db: Db = sql, options: { europePmc?: "complete" | "partial" } = {}): Promise<MaterialResult> {
+  const run = (tx: Db) => upsertIn(tx, m, options.europePmc);
   return "begin" in db ? (db as typeof sql).begin(run) : run(db);
 }
 
-async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
+async function upsertIn(db: Db, m: MaterialInput, pmc?: "complete" | "partial"): Promise<MaterialResult> {
+  const insertOnly = pmc === "partial";
   let identityKey = identityKeyFor(m);
   const bibliography = normalizeBibliography(m.bibliography);
   const hasBibliography = bibliographyPresent(bibliography) || bibliography.isPreprint === true || bibliography.publicationTypes.length > 0;
   let conflict = false;
+  // Full listings and timeout recovery share a lock even when both URLs
+  // and DOIs differ. Use the same lock order (PMID, URL, DOI) in both paths.
+  // Each PMC candidate has its own READ COMMITTED transaction. A separate
+  // query after the lock sees the prior writer's commit.
+  if (pmc && bibliography.pmid) {
+    await db`SELECT pg_advisory_xact_lock(hashtext('research-pmid'), hashtext(${bibliography.pmid}))`;
+  }
   // A PMC record initially keyed by DOI can be returned later without it. Match
   // its exact owning URL before considering another DOI or inserting a new row.
   if (m.bibliography && !m.identityKey) {
@@ -161,6 +169,27 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
     // old links when the URL and the DOI already identify different records.
     conflict ||= matches.length > 1;
     identityKey = matches[0]?.identity_key ?? doiKey;
+  }
+  const contradicts = (prior: Bibliography) =>
+    conflict || (prior.pmid && bibliography.pmid && prior.pmid !== bibliography.pmid)
+      || (prior.doi && bibliography.doi && prior.doi !== bibliography.doi)
+      || (bibliography.doi && identityKey.startsWith("doi:") && identityKey !== "doi:" + bibliography.doi);
+  // A PMID is a conflict guard, never permission to merge unrelated DOIs.
+  // Conflicting legacy rows keep their own IDs and links pending review.
+  if (pmc && bibliography.pmid) {
+    const owners = await db<{ id: string; backfill: boolean; identity_key: string; doi: string | null }[]>
+      `SELECT id, backfill, identity_key, bibliography->>'doi' AS doi
+      FROM articles WHERE bibliography->>'pmid' = ${bibliography.pmid} LIMIT 2`;
+    const owner = owners[0];
+    if (owner) {
+      const unchanged = { articleId: owner.id, created: false, revised: false, backfill: owner.backfill };
+      if (owners.length > 1 || owner.identity_key !== identityKey) return { ...unchanged, bibliographyConflict: true };
+      if (insertOnly) {
+        // An ordinary replay stays silent, but a contradictory DOI still belongs in the fetch audit.
+        return contradicts(normalizeBibliography({ doi: owner.doi, pmid: bibliography.pmid }))
+          ? { ...unchanged, bibliographyConflict: true } : unchanged;
+      }
+    }
   }
   const discoveredAt = m.discoveredAt ?? new Date();
   const title = collapseWhitespace(m.title).slice(0, 1000) || m.url;
@@ -197,11 +226,8 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
     SELECT id, source_id, revision, content_hash, backfill, title, body_text, excerpt, published_at, raw, bibliography, url FROM articles WHERE identity_key = ${identityKey} FOR UPDATE`;
   const unchanged: MaterialResult = { articleId: existing!.id, created: false, revised: false, backfill: existing!.backfill };
   const prior = normalizeBibliography(existing!.bibliography);
-  if (conflict || (prior.pmid && bibliography.pmid && prior.pmid !== bibliography.pmid)
-      || (prior.doi && bibliography.doi && prior.doi !== bibliography.doi)
-      || (bibliography.doi && identityKey.startsWith("doi:") && identityKey !== "doi:" + bibliography.doi)) {
-    return { ...unchanged, bibliographyConflict: true };
-  }
+  if (contradicts(prior)) return { ...unchanged, bibliographyConflict: true };
+  if (insertOnly) return unchanged;
   await db`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at, source_url)
            VALUES (${existing!.id}, ${m.sourceId}, ${m.via}, ${discoveredAt}, ${m.url}) ON CONFLICT (article_id, source_id, via) DO UPDATE SET source_url = coalesce(article_discoveries.source_url, EXCLUDED.source_url)`;
   // Another source listing the same material (an aggregator, a translated mirror, a hot signal) is a

@@ -81,6 +81,78 @@ test("a corrected first publication date reaches every reader surface without a 
   assert.deepEqual(await snapshot(id), current);
 });
 
+// A saved three-page window plus the first item of the next scan. Only the
+// complete newest page can be displaced before the fixed cursor is replayed.
+async function pendingWindow() {
+  const { sid, id, paper, update } = await fixture();
+  const make = () => ({ ...paper, id: String(10000000000 + Math.floor(Math.random() * 90000000000)), doi: "10.1234/" + tag() });
+  const lead = make(), tail = make();
+  await sql`UPDATE sources SET interval_minutes=180 WHERE id=${sid}`;
+  const seed = await collectSource(sid, { europePmcRead: pages(paper, paper, paper, tail) });
+  assert.equal(seed.status, "ok");
+  const [prev] = await sql`SELECT cursor, last_ok_at FROM sources WHERE id=${sid}`;
+  assert.equal(prev!.cursor.europePmc.windows[0].cursor, "p3");
+  return { sid, id, update, lead, tail, prev: prev! };
+}
+const listingPage = (result: Record<string, unknown>[]) => ({ hitCount: result.length, resultList: { result } });
+const timedOut = () => new DOMException("do-not-record-test-value", "TimeoutError");
+
+for (const ordinal of [2, 3]) {
+  test(`timeout at request ${ordinal} retains a displaced complete first-page paper only once`, async () => {
+    const { sid, id, update, lead, tail, prev } = await pendingWindow();
+    const before = await snapshot(id);
+    for (let i = 1; i <= 3; i++) {
+      let n = 0;
+      const result = await collectSource(sid, { europePmcRead: async () => {
+        if (++n === ordinal) throw timedOut();
+        if (n === 1) return listingPage([lead, { ...update, title: "Should not replace an existing record" }]);
+        return { ...listingPage([tail]), hitCount: 6, nextCursorMark: "p4" };
+      } });
+      assert.equal(n, ordinal);
+      assert.deepEqual([result.status, result.created, result.revised], ["failed", i === 1 ? 1 : 0, 0]);
+      assert.equal(result.error, `Europe PMC · 第 ${ordinal} 次请求（固定窗口）· 请求超时`);
+      const [row] = await sql`SELECT cursor, last_ok_at, fail_count, next_fetch_at-last_fetch_at=interval '360 minutes' AS backoff,
+        (SELECT new_count FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1) AS added FROM sources WHERE id=${sid}`;
+      assert.deepEqual([row!.cursor, row!.last_ok_at, row!.fail_count, row!.backoff, row!.added],
+        [prev.cursor, prev.last_ok_at, i, true, result.created]);
+      assert.deepEqual(await snapshot(id), before);
+    }
+    const [kept] = await sql`SELECT id FROM articles WHERE source_id=${sid} AND bibliography->>'doi'=${lead.doi}`;
+    assert.equal(Number((await snapshot(kept!.id)).jobs), 1);
+    const recovered = await collectSource(sid, { europePmcRead: async url =>
+      new URL(url).searchParams.get("cursorMark") === "p3" ? listingPage([tail]) : listingPage([]) });
+    assert.deepEqual([recovered.status, recovered.created], ["ok", 1]);
+    assert.equal((await read(sid, lead)).created, 0);
+    assert.equal(Number((await snapshot(kept!.id)).jobs), 1);
+  });
+}
+
+for (const kind of ["duplicate", "same-doi", "sparse", "preprint", "undated", "future", "invalid-date", "invalid-page", "cancelled", "new-query", "superseded"]) {
+  test(`no partial inserts for ${kind} on a continuation failure`, async () => {
+    const { sid, lead, tail } = await pendingWindow();
+    if (kind === "new-query") await sql`UPDATE sources SET config=${sql.json({ ...config, url: config.url.replace("drug", "medicine") })} WHERE id=${sid}`;
+    let n = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++n === 1) {
+        const row = kind === "sparse" ? { ...lead, abstractText: "" }
+          : kind === "undated" ? { ...lead, firstPublicationDate: "" }
+          : kind === "future" ? { ...lead, firstPublicationDate: new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10) }
+          : kind === "invalid-date" ? { ...lead, firstPublicationDate: "2025-02-30" }
+          : kind === "preprint" ? { ...lead, pubTypeList: { pubType: ["Preprint"] } } : lead;
+        return { ...listingPage(kind === "duplicate" ? [lead, lead] : [row]), hitCount: 6, nextCursorMark: "p1" };
+      }
+      if (kind === "same-doi" && n === 2) return { ...listingPage([{ ...tail, doi: lead.doi }]), hitCount: 6, nextCursorMark: "p4" };
+      if (kind === "invalid-page") return {};
+      if (kind === "cancelled") throw new DOMException("cancel", "AbortError");
+      if (kind === "superseded") await sql`INSERT INTO fetch_runs (source_id) VALUES (${sid})`;
+      throw timedOut();
+    } });
+    assert.equal(n, kind === "same-doi" ? 3 : 2);
+    assert.deepEqual([result.status, result.created, result.revised], ["failed", 0, 0]);
+    assert.equal((await sql`SELECT 1 FROM articles WHERE source_id=${sid}`).length, 1);
+  });
+}
+
 test("a DOI rediscovered by another source retains both discoveries without changing the owning record", async () => {
   const { id, update } = await fixture();
   const before = await snapshot(id);
@@ -340,3 +412,192 @@ test("an overlapping page cannot suppress a supported correction or trigger new 
   assert.equal((await collectSource(sid, { europePmcRead: pages(sparse, correctedPage) })).status, "ok");
   assert.deepEqual(await snapshot(id), current);
 });
+
+function mirrorPair(owner: "MED" | "PMC") {
+  const pmid = String(10000000000 + Math.floor(Math.random() * 90000000000));
+  const shared = { pmid, doi: "10.1234/" + tag(), title: "Drug discovery for natural products " + tag() };
+  const med = { ...shared, source: "MED", id: pmid };
+  const pmc = { ...shared, source: "PMC", id: "PMC9" + pmid };
+  const primary = owner === "MED" ? med : pmc;
+  const old = { ...primary, abstractText: paper.abstractText, firstPublicationDate: original };
+  return { old, update: { ...old, abstractText: old.abstractText + " Updated by the original record." },
+    mirror: owner === "MED" ? pmc : med };
+}
+
+for (const owner of ["MED", "PMC"] as const) {
+  for (const first of [true, false]) {
+    test(`an established ${owner} record refreshes once with its mirror ${first ? "last" : "first"}`, async () => {
+      const sid = await source();
+      const { old, update, mirror } = mirrorPair(owner);
+      assert.equal((await read(sid, old)).created, 1);
+      const page = () => pages(...(first ? [update, mirror] : [mirror, update]));
+      const refresh = await collectSource(sid, { europePmcRead: page() });
+      assert.deepEqual([refresh.status, refresh.found, refresh.created, refresh.revised], ["ok", 1, 0, 1]);
+      const replay = await collectSource(sid, { europePmcRead: page() });
+      assert.deepEqual([replay.status, replay.created, replay.revised], ["ok", 0, 0]);
+      const matches = await sql`SELECT url,revision,body_text FROM articles WHERE source_id=${sid}`;
+      assert.equal(matches.length, 1);
+      assert.equal(matches[0]!.url, "https://europepmc.org/article/" + owner + "/" + old.id);
+      assert.equal(matches[0]!.revision, 2);
+      assert.equal(matches[0]!.body_text, update.abstractText);
+      const [run] = await sql`SELECT detail FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
+      assert.deepEqual([run!.detail.read, run!.detail.duplicates, run!.detail.truncated], [2, 1, false]);
+    });
+  }
+}
+
+test("owner metadata reaches the projection without taking the mirror's text or authors", async () => {
+  const { sid, id, update } = await fixture();
+  const mirror = { ...update, source: "PMC", id: "PMC9" + update.id, pmid: update.id,
+    abstractText: paper.abstractText, authorList: null, authorString: "Mirror", firstPublicationDate: original };
+  const before = await snapshot(id);
+  const result = await collectSource(sid, { europePmcRead: pages(update, mirror) });
+  assert.deepEqual([result.status, result.created, result.revised], ["ok", 0, 0]);
+  const current = await snapshot(id);
+  assert.equal(current.shown.publishedDate, corrected);
+  assert.deepEqual(current.shown.authors, before.shown.authors);
+  for (const key of ["revision", "analysis_id", "jobs", "receipts"]) assert.deepEqual(current[key], before[key]);
+});
+
+test("a mirror cannot change ownership on first discovery or a second source's listing", async () => {
+  const sid = await source();
+  const other = await source();
+  const { old, update, mirror } = mirrorPair("PMC");
+  const fresh = await collectSource(sid, { europePmcRead: pages(mirror, old) });
+  assert.deepEqual([fresh.status, fresh.created, fresh.revised], ["ok", 1, 0]);
+  const discovery = await collectSource(other, { europePmcRead: pages(update, mirror) });
+  assert.deepEqual([discovery.status, discovery.created, discovery.revised], ["ok", 0, 0]);
+  const rows = await sql`SELECT url, revision, body_text,
+    (SELECT count(*)::int FROM article_discoveries WHERE article_id=a.id) AS discoveries
+    FROM articles a WHERE source_id IN (${sid},${other})`;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.url, "https://europepmc.org/article/PMC/" + old.id);
+  assert.deepEqual([rows[0]!.revision, rows[0]!.body_text, rows[0]!.discoveries], [1, old.abstractText, 2]);
+});
+
+test("a conflicting mirror still reports a PMID conflict without replacing the original", async () => {
+  const sid = await source();
+  const { old, update, mirror } = mirrorPair("MED");
+  await read(sid, old);
+  const result = await collectSource(sid, { europePmcRead: pages(update, { ...mirror, pmid: "99887766" }) });
+  assert.deepEqual([result.status, result.created, result.revised], ["ok", 0, 0]);
+  const [run] = await sql`SELECT detail FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
+  assert.equal(run!.detail.bibliographyConflicts, 1);
+  const [record] = await sql`SELECT revision,body_text FROM articles WHERE source_id=${sid}`;
+  assert.deepEqual([record!.revision, record!.body_text], [1, old.abstractText]);
+});
+
+for (const owner of ["MED", "PMC"] as const) {
+  test(`an address owned by another source must not hide DOI conflicts for ${owner}`, async () => {
+    const sid = await source(), other = await source();
+    const { old, update, mirror } = mirrorPair(owner);
+    assert.equal((await read(sid, old)).created, 1);
+    // Reproduce a legacy conflict directly. New acquisitions must reject it.
+    const distinct = { ...mirror, doi: "10.1234/" + tag(), pmid: null };
+    const orphan = { ...distinct, source: "PMC", id: "PMC" + old.pmid };
+    assert.equal((await read(other, orphan)).created, 1);
+    await sql`UPDATE articles SET url=${"https://europepmc.org/article/" + mirror.source + "/" + mirror.id},
+      bibliography=jsonb_set(bibliography,'{pmid}',to_jsonb(${old.pmid}::text)) WHERE source_id=${other}`;
+    const rows = () => sql`SELECT id, revision, body_text, bibliography FROM articles
+      WHERE source_id IN (${sid}, ${other}) ORDER BY id`;
+    const before = await rows();
+    const result = await collectSource(sid, { europePmcRead: pages(update, mirror) });
+    assert.deepEqual([result.status, result.created, result.revised], ["ok", 0, 0]);
+    const [run] = await sql`SELECT detail FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
+    assert.equal(run!.detail.bibliographyConflicts, 1);
+    assert.deepEqual(await rows(), before);
+  });
+}
+
+test("a timeout cannot take ownership from a mirror and recovery still updates only the owner", async () => {
+  const { sid } = await pendingWindow();
+  const { old, update, mirror } = mirrorPair("PMC");
+  const other = await source();
+  const seed = await read(other, old);
+  assert.equal(seed.created, 1);
+  const med = { ...mirror, firstPublicationDate: original, abstractText: paper.abstractText };
+  let requests = 0;
+  const failed = await collectSource(sid, { europePmcRead: async () => {
+    if (++requests === 2) throw timedOut();
+    return listingPage([med]);
+  } });
+  assert.deepEqual([failed.status, failed.created, failed.revised], ["failed", 0, 0]);
+  const discovery = () => sql`SELECT a.source_id,a.revision,a.body_text,(SELECT count(*)::int FROM article_discoveries d WHERE d.article_id=a.id) AS seen
+    FROM articles a WHERE a.bibliography->>'doi'=${old.doi}`;
+  const [before] = await discovery();
+  assert.deepEqual([before!.source_id, before!.revision, before!.seen], [other, 1, 1]);
+  const recovery = await collectSource(other, { europePmcRead: pages(update, mirror) });
+  assert.deepEqual([recovery.status, recovery.created, recovery.revised], ["ok", 0, 1]);
+  const after = await discovery();
+  assert.equal(after.length, 1);
+  assert.deepEqual([after[0]!.source_id,after[0]!.revision,after[0]!.body_text], [other,2,update.abstractText]);
+});
+
+for (const variant of ["different PMID", "different DOI", "unchanged"] as const) {
+  test(`partial listing records an identity conflict only for contradictory metadata: ${variant}`, async () => {
+    const { sid, lead, prev } = await pendingWindow();
+    const other = await source();
+    const prior = { ...lead };
+    if (variant === "different PMID") prior.id = String(Number(lead.id) + 1);
+    if (variant === "different DOI") prior.doi = "10.1234/" + tag();
+    assert.equal((await read(other, prior)).created, 1);
+    const rows = () => sql`SELECT id, revision, bibliography, url,
+      (SELECT count(*)::int FROM article_discoveries WHERE article_id=a.id) AS discoveries
+      FROM articles a WHERE bibliography->>'pmid' IN (${lead.id}, ${prior.id})
+      OR bibliography->>'doi' IN (${lead.doi}, ${prior.doi})`;
+    const initial = await rows();
+    assert.equal(initial.length, 1);
+    let requests = 0;
+    const run = await collectSource(sid, { europePmcRead: async () => {
+      if (++requests === 2) throw timedOut();
+      return listingPage([lead]);
+    } });
+    assert.deepEqual([run.status, run.created, run.revised], ["failed", 0, 0]);
+    const [audit] = await sql`SELECT detail FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
+    assert.equal(audit!.detail.bibliographyConflicts ?? 0, variant === "unchanged" ? 0 : 1);
+    const [state] = await sql`SELECT cursor, last_ok_at FROM sources WHERE id=${sid}`;
+    assert.deepEqual([state!.cursor, state!.last_ok_at], [prev.cursor, prev.last_ok_at]);
+    assert.deepEqual([...await rows()], [...initial]);
+  });
+}
+
+// Distinct URLs and DOIs cannot bypass the shared PMID check. Include both
+// directions, with and without a timeout on the MED listing.
+for (const partial of [false, true]) {
+  for (const first of ["MED", "PMC", "concurrent"] as const) {
+    test(`same PMID, different DOIs: ${partial ? "partial" : "full"} MED, ${first} first`, async () => {
+      const { sid, lead, prev } = await pendingWindow(), other = await source();
+      const mirror = { ...lead, source: "PMC", id: "PMC9" + lead.id, pmid: lead.id, doi: "10.1234/" + tag() };
+      let requests = 0;
+      const med = () => collectSource(sid, { europePmcRead: async () => {
+        if (++requests === 1) return listingPage([lead]);
+        if (partial) throw timedOut();
+        return listingPage([]);
+      } });
+      const pmc = () => read(other, mirror);
+      const acquire = async () => {
+        if (first === "concurrent") return Promise.all([med(), pmc()]);
+        if (first === "MED") return [await med(), await pmc()] as const;
+        const b = await pmc();
+        return [await med(), b] as const;
+      };
+      const [a, b] = await acquire();
+      assert.deepEqual([a.status, b.status, a.created + b.created, a.revised + b.revised],
+        [partial ? "failed" : "ok", "ok", 1, 0]);
+      if (first !== "concurrent") assert.equal(a.created, first === "MED" ? 1 : 0);
+      const losingSource = a.created ? other : sid;
+      const [audit] = await sql`SELECT detail FROM fetch_runs WHERE source_id=${losingSource} ORDER BY id DESC LIMIT 1`;
+      assert.equal(audit!.detail.bibliographyConflicts, 1);
+      const rows = await sql`SELECT a.bibliography->>'doi' AS doi, a.source_id, a.revision,
+        (SELECT count(*)::int FROM article_discoveries d WHERE d.article_id=a.id) AS discoveries
+        FROM articles a WHERE a.bibliography->>'pmid'=${lead.id}`;
+      assert.equal(rows.length, 1);
+      assert.deepEqual([rows[0]!.doi, rows[0]!.source_id, rows[0]!.revision, rows[0]!.discoveries],
+        [a.created ? lead.doi : mirror.doi, a.created ? sid : other, 1, 1]);
+      if (partial) {
+        const [state] = await sql`SELECT cursor, last_ok_at FROM sources WHERE id=${sid}`;
+        assert.deepEqual([state!.cursor, state!.last_ok_at], [prev.cursor, prev.last_ok_at]);
+      }
+    });
+  }
+}
