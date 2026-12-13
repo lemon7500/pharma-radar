@@ -129,7 +129,7 @@ export default function StarredPage() {
               <IconDownload size={13} /> {partial ? "仅导出可读取记录" : "导出"}
             </button>
           )}
-          <input ref={fileRef} type="file" aria-label="导入阅读清单备份" accept="application/json,.json" className="sr-only" onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; void doImport(file); }} />
+          <input ref={fileRef} type="file" aria-label="导入阅读清单备份" accept="application/json,.json" hidden onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; void doImport(file); }} />
         </div>
       </header>
       <p className="rounded-tile border border-line bg-surface px-4 py-2.5 text-[12.5px] text-ink-3">收藏和已读记录保存在当前浏览器，换设备前请先导出。导入时保留原有收藏和发表日期，具体发表时刻请打开资料页核对。</p>
