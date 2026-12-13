@@ -6,21 +6,64 @@ export const RESEARCH_PROCESSING_VERSION = "reliability-1";
 const superscript: Record<string, string> = Object.fromEntries(Array.from("0123456789+-=()in").map((c, i) => [c, Array.from("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿ")[i]!]));
 const subscript: Record<string, string> = Object.fromEntries(Array.from("0123456789+-=()").map((c, i) => [c, Array.from("₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎")[i]!]));
 
+const qualifier = /^\s*(?:\(|(?:in|when|with|for|and|but|at|among|where|if|or|while)\b)/i;
+// A truncated tag can contain flag attributes as well as key/value pairs.
+const attributeToken = /(?:^|\s)(?:(?:hidden|disabled|role|title|href|style|class|id|lang|tabindex|inert|checked|selected|autofocus)(?=\s|$)|(?:aria|data)-|\w+_\w+)/i;
+
+// Only build this index for ambiguous comparisons. An enclosing <p> owns
+// its </p> even when several "0.01<P ... (P>...)" expressions intervene.
+// Any remaining matching ends indicate actual markup, even in long passages.
+function closedMarkup(markup: string): Set<number> {
+  const closed = new Set<number>();
+  const byLetter = new Map<string, { wrappers: number; ambiguous: number[] }>();
+  for (const tag of markup.matchAll(/<(\/?)([a-z])(?=[\s>])([^<>]*)>/gi)) {
+    const key = tag[2]!.toLowerCase();
+    const state = byLetter.get(key) ?? { wrappers: 0, ambiguous: [] };
+    byLetter.set(key, state);
+    if (tag[1]) {
+      if (state.wrappers) state.wrappers--;
+      else if (state.ambiguous.length) closed.add(state.ambiguous.pop()!);
+    } else if (qualifier.test(tag[3]!)) state.ambiguous.push(tag.index);
+    else state.wrappers++;
+  }
+  return closed;
+}
+
 /** Parse scientific HTML once. Comparisons are text, not an arbitrary <…> tag span.
  * Recognise encoded markup without decoding &lt; comparisons before the HTML parser.
  * The output is also safe to normalise again (plain P < 0.05 survives).
  */
 export function scientificText(value: string): string {
   const markup = value.replace(/&lt;(\/?(?:i|b|em|strong|p|h[1-6]|div|br|sup|sub|span)(?:\s[^&<>]*?)?\s*\/?)&gt;/gi, "<$1>");
+  let closed: Set<number> | undefined;
   // A letter immediately after '<' can start an element and swallow a
   // comparison and its caveats. Leave normal tags and attributes intact.
   const protectedMarkup = markup.replace(
-    /([a-z0-9０-９]\s*)<(?=(?:[a-z]{1,4}|p-value)\s*(?:[<≤≥=]|&lt;)|[a-z](?:$|[.,;:!?)\]，。；：！？）\u3400-\u9fff]|\s([^<>]*)(?:<|$)))/gi,
-    (match: string, left: string, tail?: string) => {
+    /([a-z0-9０-９]\s*)<(?=(?:[a-z]{1,4}|p-value)\s*(?:[<≤≥=]|&lt;)|[a-z](?:$|[.,;:!?)\]，。；：！？）\u3400-\u9fff]|\s([^<>]*)(>?)))/gi,
+    (match: string, left: string, tail: string | undefined, gt: string | undefined, offset: number) => {
+      if (tail === undefined) return left + "&lt;";
+      if (gt) {
+        // A second comparison, e.g. "0.01<P in both arms (P>0.05)".
+        // A bare '>' or a number following an ordinary tag is insufficient.
+        if (tail.length > 256 || !qualifier.test(tail) || attributeToken.test(tail)) return match;
+        if (!/(?:[(,;]\s*[a-z]|\b(?:with|and|or|not|but|while|where|adjusted|corrected|groups|arms)\s+[a-z]|\blimit of)\s*$/i.test(tail)) return match;
+        const start = offset + left.length;
+        const end = start + 3 + tail.length;
+        if (!/^\s*(?:\d|\.\d|[a-z]\b)/i.test(markup.slice(end + 1, end + 33))) return match;
+        closed ??= closedMarkup(markup);
+        if (closed.has(start)) return match;
+      }
       // A truncated tag may still carry attributes. Only excuse numeric
       // assignments in the following text, e.g. "with n=10" or "(t = 3)".
-      if (tail?.includes("=")) {
-        const remaining = tail.replace(/(?:^|[\s(])[ntxp]\s*=\s*(?:\d+(?:\.\d+)?|\.\d+)(?=$|[\s)\],;:。；，、）]|\.(?:\s|$))/gi, "");
+      if (tail.includes("=")) {
+        const quotedContext = qualifier.test(tail) && !attributeToken.test(tail);
+        const remaining = tail.replace(/(?:^|[\s(])[ntxp]\s*=\s*(["']?)(?:\d+(?:\.\d+)?|\.\d+)\1(?=$|[\s)\],;:。；，、）]|\.(?:\s|$))/gi,
+          (assignment: string, quote: string, at: number) => {
+            if (!quote) return "";
+            // Do not expose a bare or truncated quoted HTML attribute.
+            const next = tail.slice(at + assignment.length);
+            return quotedContext && /^(?:[)\],;:。；，、）]|\.(?:\s|$)|\s+(?:(?:and|or|but not when)\s+[ntxp]\s*=|(?:in|participants|patients)\s+\w))/i.test(next) ? "" : assignment;
+          });
         if (remaining.includes("=")) return match;
       }
       return left + "&lt;";

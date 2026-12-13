@@ -612,3 +612,87 @@ for (const [html, expected] of [
   assert.equal(scientificText(html), expected);
   assert.equal(scientificText(expected), expected);
 });
+
+for (const expression of [
+  '0.01<P when n="7".', "A<B<C when n='7'.", 'A <B with n="7" and x="2.5".',
+  "0.01<P in both groups (P>0.05).", "A <B in both groups (P > 0.05).",
+  "A<B<C but no effect (n=7, P>0.05).", "0.01<p for women, but p>0.05 elsewhere.",
+  "0.01<P (P>0.01) and T>2.", "A<B and C>D.", "A<B but not C>D.",
+  "0.01<P in both groups (adjusted P>0.05).", "0.01<P in both groups (corrected P>0.05).",
+  'A <B when n="7" but not when n="8".', 'A <B when n="7" participants were followed.',
+]) test("scientific text preserves the qualification after " + expression, () => {
+  const quote = "The comparison was " + expression + " Only the first group was assessed.";
+  const text = "研究报告 " + expression + " 仅评估第一组。";
+  for (const source of [quote, quote.replaceAll("<", "&lt;").replaceAll(">", "&gt;"), quote.replaceAll("<", "&#60;").replaceAll(">", "&#62;")]) {
+    const bodyText = "<p>" + source + "</p><p>Further work is needed.</p>";
+    const plain = quote + "\n\nFurther work is needed.";
+    assert.equal(scientificText(bodyText), plain);
+    assert.equal(scientificText(plain), plain);
+    const material = { title: "Source record", bibliography, bodyText };
+    const input = { claims: { results: { quote: source, text } } };
+    const extracted = validateResearchExtraction(input, material);
+    const edited = validateAdminResearch(input, material);
+    for (const result of [extracted, edited, validateStoredResearch(edited.profile, edited.support, material)]) {
+      assert.equal(result.profile.claims.results, text);
+      assert.equal(result.support["claims.results"], quote);
+    }
+  }
+});
+
+for (const [original, altered] of [
+  ['when n="7".', 'when n="8".'],
+  ["in both arms (P>0.05).", "in both arms (P>0.15)."],
+  ["in both arms (P > 0.05).", "in both arms (P < 0.05)."],
+]) test("a change in the qualification cannot be hidden by cleaning / " + original, () => {
+  const quote = "The comparison was 0.01<P " + original + " Other endpoints were not assessed.";
+  const { material } = fixture(quote);
+  const text = "研究报告 0.01<P " + original + " 其余终点未评估。";
+  for (const change of ["text", "quote", "both"]) {
+    const input = { claims: { results: {
+      quote: change === "text" ? quote : quote.replace(original, altered),
+      text: change === "quote" ? text : text.replace(original, altered),
+    } } };
+    const result = validateResearchExtraction(input, material);
+    assert.equal(result.profile.claims.results, null);
+    assert.equal(result.support["claims.results"], undefined);
+    assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布/);
+  }
+});
+
+for (const [html, expected] of [
+  ['A<b n="7">visible</b>', "Avisible"], ['A<b n="7"', "A"], ['A<i hidden n="7"', "A"],
+  ['A<b title="in both groups (P>0.05)">visible</b>', "Avisible"],
+  ["A<B in both groups (P>0.05). More.</B>", "A0.05). More."],
+  ["A<b hidden P>0.05 and more", "A0.05 and more"],
+  ['A<b data-n="7" title="hidden">0.05</b>', "A0.05"],
+  ['A<b when n="7" class=hidden', "A"],
+  ['A<b when n="7"hidden', "A"],
+  ['A<b when n="7">0.05</b>', "A0.05"],
+  ['A<b when n="7" title="X>0.05">visible</b>', "Avisible"],
+]) test("qualification guard leaves attributes to the HTML parser / " + html, () => {
+  assert.equal(scientificText(html), expected);
+  assert.equal(scientificText(expected), expected);
+});
+
+test("long paragraphs and long inline elements keep their own closing tags", () => {
+  const long = "Earlier measurements. ".repeat(64);
+  const comparison = "0.01<P in both groups (P>0.05).";
+  assert.equal(scientificText("<p>" + long + comparison + "</p>"), long + comparison);
+  assert.equal(scientificText("A<b in both groups (P>0.05). " + long + "</b>"), ("A0.05). " + long).trim());
+  assert.equal(scientificText("<p>" + comparison + " " + comparison + "</p>"), comparison + " " + comparison);
+});
+
+for (const attr of ['when n="7" hidden', 'when n="7" data-study-identifier', 'when n="7" aria-hidden',
+  'when n="7" in data-study-identifier', 'when n="7" in aria-label', 'when n="7" in hidden',
+  'when n="7"; hidden', 'when n="7", data-study-identifier', 'in hidden and P>0.05).',
+  "in hidden P>0.05).", "in group_id P>0.05).", 'when n="7" other P>0.05).']) {
+  test("a truncated single-letter tag cannot supply evidence / " + attr, () => {
+    const quote = "The comparison was A<b " + attr;
+    const material = { title: "Source record", bibliography, bodyText: quote };
+    const input = { claims: { results: { quote, text: "研究报告 A<b " + attr } } };
+    assert.equal(scientificText(quote), "The comparison was A" + (attr.includes(">") ? "0.05)." : ""));
+    const extracted = validateResearchExtraction(input, material);
+    assert.notEqual(extracted.support["claims.results"], quote);
+    assert.notEqual(extracted.profile.claims.results, input.claims.results.text);
+  });
+}
