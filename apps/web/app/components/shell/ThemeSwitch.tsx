@@ -16,7 +16,12 @@ export function ThemeSwitch({ className = "" }: { className?: string }) {
   const [mounted, setMounted] = useState(false);
   const buttons = useRef<Array<HTMLButtonElement | null>>([]);
   useEffect(() => setMounted(true), []);
-  const current: Choice = !mounted ? "system" : (pref ?? "system");
+  // Until hydration the server cannot know the saved choice or handle a click.
+  const frame = `relative grid h-[52px] min-w-[140px] shrink-0 rounded-full border border-line bg-bg-sunk p-[3px] ${className}`;
+  if (!mounted) {
+    return <div role="status" className={`${frame} place-items-center text-[13px] text-ink-3`}>正在加载外观设置…</div>;
+  }
+  const current: Choice = pref ?? "system";
   const index = OPTIONS.findIndex((o) => o.key === current);
 
   const choose = (key: Choice) => {
@@ -31,7 +36,7 @@ export function ThemeSwitch({ className = "" }: { className?: string }) {
   };
 
   return (
-    <div role="radiogroup" aria-label="外观" className={`relative grid h-[52px] min-w-[140px] shrink-0 grid-cols-3 rounded-full border border-line bg-bg-sunk p-[3px] ${className}`}>
+    <div role="radiogroup" aria-label="外观" className={`${frame} grid-cols-3`}>
       <span
         aria-hidden="true"
         className="absolute inset-y-[3px] left-[3px] w-[calc((100%-6px)/3)] rounded-full border border-line bg-surface shadow-[var(--shadow-card)] transition-transform duration-200 ease-[var(--ease-out-quart)]"
