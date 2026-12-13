@@ -16,6 +16,7 @@ import { currentPageRetryHref, PageLoadError } from "./components/ui/PageLoadErr
 import { THEME_BOOT_SCRIPT } from "./lib/local-state";
 import { apiGet } from "./lib/api.server";
 import { useHydratedFlag } from "./lib/hydration";
+import { useLibraryReturnFocus } from "./lib/library-return-focus";
 
 export const links: Route.LinksFunction = () => [
   { rel: "icon", href: "/favicon.ico", sizes: "any" },
@@ -70,6 +71,7 @@ export function meta({ error }: Route.MetaArgs) {
 /** Sidebar, main column and phone tab bar around a page (or an error). */
 function SiteShell({ changelogVersion, children }: { changelogVersion: string | null; children: ReactNode }) {
   const navigation = useNavigation();
+  const captureOpening = useLibraryReturnFocus();
   return (
     <div className="research-site min-h-dvh">
       <NavigationProgress active={navigation.state === "loading"} />
@@ -79,7 +81,7 @@ function SiteShell({ changelogVersion, children }: { changelogVersion: string | 
       <Sidebar changelogVersion={changelogVersion} />
       <div className="reader-main">
         <header className="reader-mobile-brand"><Link to="/" aria-label="Pharma Radar 首页"><Wordmark size={22} /></Link><Link to="/all?search=1">检索</Link></header>
-        <main id="main" className="journal-main">{children}</main>
+        <main id="main" className="journal-main" onClickCapture={captureOpening}>{children}</main>
         <JournalFooter />
       </div>
       <MobileTabBar changelogVersion={changelogVersion} />
