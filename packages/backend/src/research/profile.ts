@@ -635,7 +635,11 @@ export function validateAdminResearch(value: unknown, material: ResearchMaterial
       if (!(accepted.profile[field] as string[]).includes(record(entry).value) || !accepted.support[`${field}.${record(entry).value}`]) invalid.push(field);
     }
   }
-  for (const key of ["documentType", "origin", "clinicalPhase"] as const) if (record(v[key]).value && accepted.profile[key] !== record(v[key]).value) invalid.push(key);
+  // Automatic metadata may match the edit even when its submitted quote was rejected.
+  for (const key of ["documentType", "origin", "clinicalPhase"] as const) {
+    const supplied = record(v[key]).value;
+    if (supplied && (accepted.profile[key] !== supplied || !accepted.support[key])) invalid.push(key);
+  }
   for (const c of RESEARCH_CLAIMS) if (record(record(v.claims)[c.key]).text && !accepted.profile.claims[c.key]) invalid.push(c.key);
   if (invalid.length) throw Object.assign(new Error(`来源依据不足，无法发布：${[...new Set(invalid)].join("、")}。请填写已获取材料中的原文片段。`), { statusCode:400 });
   return accepted;
