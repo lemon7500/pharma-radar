@@ -3,7 +3,7 @@ import type { FeedItemSummary } from "@aihot/contracts/site";
 import { INDEX_CONTENT_SUMMARY } from "@aihot/contracts/site";
 import { researchBasisLabel, DOCUMENT_TYPES, EVIDENCE_STAGES, RESEARCH_AREAS, RESEARCH_FOCI } from "@aihot/contracts/research";
 import { StarButton } from "../feed/parts";
-import { markRead, useReadSet } from "../../lib/local-state";
+import { recordRead, useReadSet } from "../../lib/local-state";
 import { publicationTime, publicationLabel } from "@aihot/contracts/publication-time";
 export function ResearchTags({ item }: { item: FeedItemSummary }) {
   if (item.contentStage === "index") return <span className="research-label">导读整理中</span>;
@@ -39,5 +39,5 @@ export function ResearchRecord({ item, variant = "library", read = false, onOpen
 }
 export function ResearchList({ items, variant = "library" }: { items: FeedItemSummary[]; variant?: "library" | "editorial" }) {
   const read = useReadSet();
-  return <div className="research-list">{items.map(item => <ResearchRecord key={item.id} item={item} variant={variant} read={read.has(item.id)} onOpen={markRead} />)}</div>;
+  return <div className="research-list">{items.map(item => <ResearchRecord key={item.id} item={item} variant={variant} read={read.has(item.id)} onOpen={recordRead} />)}</div>;
 }

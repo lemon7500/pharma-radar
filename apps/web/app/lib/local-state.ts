@@ -274,6 +274,51 @@ export function markRead(id: string): boolean {
   return true;
 }
 
+// All reading-list writers use the same origin-scoped lock, including v1 imports
+// that update both collections. Re-read storage *inside* the lock. Keep file and
+// network I/O outside it. Older browsers without Web Locks retain the v1 path.
+async function readingWrite<T>(mutate: () => T): Promise<T> {
+  let entered = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const locks = window.navigator?.locks;
+    if (!locks) {
+      entered = true;
+      return mutate();
+    }
+    const controller = new AbortController();
+    timer = setTimeout(() => controller.abort(), 3000);
+    return await locks.request("pharma-radar-reading-v1", { mode: "exclusive", signal: controller.signal }, () => {
+      if (controller.signal.aborted) throw new Error("等待更新已超时，请重试。");
+      entered = true;
+      return mutate();
+    });
+  } catch (error) {
+    // Never replay an operation outside the lock after denial, timeout or a
+    // partial write. Keep the original validation errors for backup files.
+    if (entered) throw error;
+    throw new Error("暂时不能更新本机阅读记录，请稍后重试。");
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export function saveStar(item: Omit<LocalStarredItem, "savedAt">, wanted: boolean) {
+  return readingWrite(() => toggleStar(item, wanted)).catch(() => null);
+}
+
+export function discardStar(id: string) {
+  return readingWrite(() => removeStar(id)).catch(() => false);
+}
+
+export function recordRead(id: string) {
+  return readingWrite(() => markRead(id)).catch(() => false);
+}
+
+export function restoreReading(text: string) {
+  return readingWrite(() => importBundle(text));
+}
+
 // --- theme ---
 export type ThemePreference = "light" | "dark" | null;
 

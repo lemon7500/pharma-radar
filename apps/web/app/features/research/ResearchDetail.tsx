@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router";
 import type { SiteItemDetail } from "@aihot/contracts/site";
 import { INDEX_CONTENT_SUMMARY } from "@aihot/contracts/site";
 import { researchBasisLabel, DOCUMENT_TYPES, SOURCE_ORIGINS, RESEARCH_CLAIMS } from "@aihot/contracts/research";
-import { markRead } from "../../lib/local-state";
+import { recordRead } from "../../lib/local-state";
 import { StarButton } from "../feed/parts";
 import { ResearchTags } from "./ResearchRecord";
 import { siteUrl } from "../../lib/seo";
@@ -18,7 +18,11 @@ function repeatsFindings(summary: string, results?: string | null, limitations?:
 const PosterSheet = lazy(() => import("../item/PosterSheet"));
 export function ResearchDetail({ item }: { item:SiteItemDetail }) {
   const navigate = useNavigate(); const [message,setMessage] = useState(""); const [poster,setPoster] = useState(false);
-  useEffect(() => { if (!markRead(item.id)) setMessage("浏览器存储已满或不可用，已读状态未能保存。你仍可继续阅读。"); },[item.id]);
+  useEffect(() => {
+    let active = true;
+    void recordRead(item.id).then(saved => { if (active && !saved) setMessage("已读状态暂未保存。你仍可继续阅读。"); });
+    return () => { active = false; };
+  }, [item.id]);
   const index = item.contentStage === "index";
   const title = index ? item.originalTitle || item.title : item.title;
   const r = !index && item.readingMode === "summary-only" ? null : item.research;
