@@ -1,5 +1,5 @@
 // Uploaded originals live in private object storage; Render's disk is only a cache.
-import { mkdir, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createClient } from "@supabase/supabase-js";
 import { config, credential } from "../config.ts";
@@ -36,18 +36,37 @@ export async function putDurableFile(key: string, data: Buffer, contentType: str
   await writeFile(file, data);
 }
 
+async function downloadOriginal(key: string): Promise<Buffer | null> {
+  const remote = store();
+  if (!remote) return null;
+  const { data, error } = await remote.download(key);
+  if (error) {
+    if ("statusCode" in error && String(error.statusCode) === "404") return null;
+    throw new Error(`durable download failed (${error.name})`);
+  }
+  return Buffer.from(await data.arrayBuffer());
+}
+
+// A download can finish after erasure. Never write a private screenshot back to disk on read.
+export async function readFeedbackScreenshot(name: string): Promise<Buffer | null> {
+  if (name === "." || name === "..") throw new Error("invalid screenshot name");
+  const key = `feedback-screenshots/${name}`;
+  const file = filePath(key);
+  try {
+    return await readFile(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return downloadOriginal(key);
+  }
+}
+
 export async function restoreDurableFile(key: string): Promise<boolean> {
   const file = filePath(key);
   if (await stat(file).then((s) => s.isFile(), () => false)) return true;
-  const remote = store();
-  if (!remote) return false;
-  const { data, error } = await remote.download(key);
-  if (error) {
-    if ("statusCode" in error && String(error.statusCode) === "404") return false;
-    throw new Error(`durable download failed (${error.name})`);
-  }
+  const data = await downloadOriginal(key);
+  if (!data) return false;
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, Buffer.from(await data.arrayBuffer()));
+  await writeFile(file, data);
   return true;
 }
 

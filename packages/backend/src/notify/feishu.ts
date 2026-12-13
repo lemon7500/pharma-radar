@@ -2,12 +2,10 @@
 // feedback chat, operations alert chat, image upload). Content groups use custom bot webhooks.
 // Alerts and feedback never go to content groups, and content never goes to internal chats.
 // Everything outward is off unless explicitly enabled (development and parallel runs stay silent).
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import { config, credential } from "../config.ts";
 import { sql } from "../db.ts";
-import { durableStorageConfigured, restoreDurableFile } from "../operations/durable-files.ts";
+import { durableStorageConfigured, readFeedbackScreenshot } from "../operations/durable-files.ts";
 import { cleanupFeedbackScreenshot } from "../operations/feedback-abuse.ts";
 
 const API = "https://open.feishu.cn/open-apis";
@@ -33,20 +31,20 @@ async function tenantToken(): Promise<string> {
   return tokenCache.token;
 }
 
-async function uploadImage(data: Buffer, filename: string): Promise<string> {
+async function uploadImage(data: Buffer, filename: string, token: string): Promise<string> {
   const form = new FormData();
   form.set("image_type", "message");
   form.set("image", new Blob([new Uint8Array(data)]), filename);
-  const res = await fetch(`${API}/im/v1/images`, { method: "POST", headers: { authorization: `Bearer ${await tenantToken()}` }, body: form, signal: AbortSignal.timeout(30_000) });
+  const res = await fetch(`${API}/im/v1/images`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: form, signal: AbortSignal.timeout(30_000) });
   const json = (await res.json()) as { code: number; data?: { image_key: string }; msg?: string };
   if (json.code !== 0 || !json.data) throw new Error(`feishu upload: ${json.msg}`);
   return json.data.image_key;
 }
 
-async function sendToChat(chatId: string, msgType: "text" | "post" | "interactive", content: unknown): Promise<string> {
+async function sendToChat(chatId: string, msgType: "text" | "post" | "interactive", content: unknown, token?: string): Promise<string> {
   const res = await fetch(`${API}/im/v1/messages?receive_id_type=chat_id`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${await tenantToken()}` },
+    headers: { "content-type": "application/json", authorization: `Bearer ${token ?? await tenantToken()}` },
     body: JSON.stringify({ receive_id: chatId, msg_type: msgType, content: JSON.stringify(content) }),
     signal: AbortSignal.timeout(20_000),
   });
@@ -137,39 +135,60 @@ interface FeedbackScreenshot {
   created_at: Date;
 }
 
-async function screenshotFor(fb: FeedbackScreenshot): Promise<{ imageKey: string | null; note: string | null }> {
+// Older erasures retained the retry marker and internal note. Exclude their tombstone
+// from both the bounded sweep and direct attempts, including in-flight retries.
+export const awaitingForward = () => sql`forwarded_at IS NULL AND forward_error IS NOT NULL
+  AND content <> '（已按要求删除）'`;
+
+// Erasing feedback clears its pending marker. Recheck after slow I/O, before each external
+// transfer. An HTTP request already in flight cannot be recalled.
+async function pendingFeedback(id: number, key: string | null): Promise<boolean> {
+  const [row] = await sql`SELECT 1 FROM feedback WHERE id = ${id} AND ${awaitingForward()}
+    AND screenshot_key IS NOT DISTINCT FROM ${key}`;
+  return !!row;
+}
+
+async function screenshotFor(fb: FeedbackScreenshot): Promise<{ imageKey: string | null; note: string | null } | null> {
   const key = fb.screenshot_key;
   if (fb.screenshot_cleanup_key) await cleanupFeedbackScreenshot(fb);
   if (key?.startsWith("feishu:")) return { imageKey: key.slice("feishu:".length), note: null };
   if (key === "gone:upload") return { imageKey: null, note: "（截图未能上传）" };
   if (key === "gone:missing") return { imageKey: null, note: "（截图文件已不存在）" };
   if (!key?.startsWith("local:")) return { imageKey: null, note: null };
-  const file = path.join(config.dataDir, "feedback-screenshots", key.slice("local:".length));
-  const storageKey = `feedback-screenshots/${path.basename(file)}`;
-  await restoreDurableFile(storageKey);
-  const data = await readFile(file).catch(() => null);
+  const name = key.slice("local:".length);
+  const storageKey = `feedback-screenshots/${name}`;
+  const data = await readFeedbackScreenshot(name);
+  const replaceOriginal = async (next: string) => {
+    const [changed] = await sql`UPDATE feedback SET screenshot_key = ${next}, screenshot_cleanup_key = ${storageKey}
+      WHERE id = ${fb.id} AND screenshot_key = ${key} AND ${awaitingForward()} RETURNING id`;
+    if (!changed) return false;
+    fb.screenshot_key = next;
+    return true;
+  };
   if (!data) {
     // An absent cache plus absent remote configuration does not prove the private original is gone.
     if ((fb.screenshot_remote ?? config.environmentName === "production") && !durableStorageConfigured()) {
       throw new Error("Remote storage configuration is required to restore this screenshot");
     }
-    await sql`UPDATE feedback SET screenshot_key = 'gone:missing', screenshot_cleanup_key = ${storageKey} WHERE id = ${fb.id}`;
+    if (!await replaceOriginal("gone:missing")) return null;
     await cleanupFeedbackScreenshot({ ...fb, screenshot_cleanup_key: storageKey });
     return { imageKey: null, note: "（截图文件已不存在）" };
   }
+  const token = await tenantToken();
+  if (!await pendingFeedback(fb.id, key)) return null;
   let imageKey: string;
   try {
-    imageKey = await uploadImage(data, path.basename(file));
+    imageKey = await uploadImage(data, name, token);
   } catch (error) {
     // Only an upload failure is governed by the one-day give-up rule.
     if (Date.now() - fb.created_at.getTime() < SCREENSHOT_GIVE_UP_MS) throw error;
-    await sql`UPDATE feedback SET screenshot_key = 'gone:upload', screenshot_cleanup_key = ${storageKey} WHERE id = ${fb.id}`;
+    if (!await replaceOriginal("gone:upload")) return null;
     const removed = await cleanupFeedbackScreenshot({ ...fb, screenshot_cleanup_key: storageKey });
     return { imageKey: null, note: removed ? "（截图未能上传，已删除）" : "（截图未能上传，原文件等待清理）" };
   }
   // Retain the original's key and accounting in the same commit as the reusable Feishu image key.
   // Deletion failure must not turn a successful upload into an upload failure or prevent text delivery.
-  await sql`UPDATE feedback SET screenshot_key = ${`feishu:${imageKey}`}, screenshot_cleanup_key = ${storageKey} WHERE id = ${fb.id}`;
+  if (!await replaceOriginal(`feishu:${imageKey}`)) return null;
   await cleanupFeedbackScreenshot({ ...fb, screenshot_cleanup_key: storageKey });
   return { imageKey, note: null };
 }
@@ -183,10 +202,13 @@ export async function forwardFeedbackToFeishu(id: number): Promise<"sent" | "dis
   const chat = credential("integrations", "FEISHU_INTERNAL_CHAT_ID");
   if (!chat) return "disabled";
   const [fb] = await sql<{ id: number; content: string; email: string | null; note: string | null; page_url: string | null; screenshot_key: string | null; screenshot_cleanup_key: string | null; screenshot_remote: boolean | null; created_at: Date }[]>`
-    SELECT id, content, email, note, page_url, screenshot_key, screenshot_cleanup_key, screenshot_remote, created_at FROM feedback WHERE id = ${id} AND forwarded_at IS NULL`;
+    SELECT id, content, email, note, page_url, screenshot_key, screenshot_cleanup_key, screenshot_remote, created_at FROM feedback WHERE id = ${id} AND ${awaitingForward()}`;
   if (!fb) return "disabled";
   try {
     const shot = await screenshotFor(fb);
+    if (!shot) return "disabled";
+    const token = await tenantToken();
+    if (!await pendingFeedback(id, fb.screenshot_key)) return "disabled";
     const paragraphs: unknown[][] = [
       [{ tag: "text", text: fb.content }],
       [{ tag: "text", text: `页面：${fb.page_url ?? "—"}` }],
@@ -195,11 +217,11 @@ export async function forwardFeedbackToFeishu(id: number): Promise<"sent" | "dis
     if (fb.note) paragraphs.push([{ tag: "text", text: fb.note }]);
     if (shot.imageKey) paragraphs.push([{ tag: "img", image_key: shot.imageKey }]);
     else if (shot.note) paragraphs.push([{ tag: "text", text: shot.note }]);
-    await sendToChat(chat, "post", { zh_cn: { title: `反馈 #${fb.id}`, content: paragraphs } });
-    await sql`UPDATE feedback SET forwarded_at = now(), forward_error = NULL WHERE id = ${id}`;
+    await sendToChat(chat, "post", { zh_cn: { title: `反馈 #${fb.id}`, content: paragraphs } }, token);
+    await sql`UPDATE feedback SET forwarded_at = now(), forward_error = NULL WHERE id = ${id} AND ${awaitingForward()}`;
     return "sent";
   } catch (error) {
-    await sql`UPDATE feedback SET forward_error = ${String(error instanceof Error ? error.message : error).slice(0, 300)} WHERE id = ${id}`;
+    await sql`UPDATE feedback SET forward_error = ${String(error instanceof Error ? error.message : error).slice(0, 300)} WHERE id = ${id} AND ${awaitingForward()}`;
     throw error;
   }
 }
