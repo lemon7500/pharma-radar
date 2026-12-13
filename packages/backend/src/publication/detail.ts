@@ -4,7 +4,7 @@ import TurndownService from "turndown";
 import { sql } from "../db.ts";
 import { proxyBodyImages } from "../media/imgproxy.ts";
 import { textToHtml } from "../content/sanitize.ts";
-import { ITEM_COLUMNS, ITEM_FROM, editorialSourceCondition, selectedCondition, toItemSummary, xView, type ItemRow } from "./items.ts";
+import { ITEM_COLUMNS, ITEM_FROM, editorialSourceCondition, publicResearchScope, selectedCondition, toItemSummary, xView, type ItemRow } from "./items.ts";
 import { itemUrl } from "./links.ts";
 import { hasItemPage } from "./rules.ts";
 import { SITE } from "@aihot/industry/site";
@@ -174,8 +174,9 @@ export async function exportMarkdown(id: string): Promise<{ filename: string; bo
   lines.push(`- 本站收录时间：${row.discovered_at.toISOString()}`);
   lines.push(`- ${SITE.name}：${itemUrl(row.id)}`);
   lines.push(`- 原文：${row.url}`, "");
-  if (row.research && row.channel !== "x") {
-    const r = row.research, b = r.bibliography;
+  const r = publicResearchScope(row);
+  if (r && row.channel !== "x") {
+    const b = r.bibliography;
     lines.push("## 文献信息", "", `- 作者：${b.authors.join("；") || "待确认"}`, `- 期刊：${b.journal || row.source_name}`,
       `- DOI：${b.doi || "待确认"}`, `- 发表日期：${time.date || "待确认"}`,
       `- 同行评议：${b.isPreprint ? "预印本，尚未确认同行评议" : "以来源记录为准"}`,

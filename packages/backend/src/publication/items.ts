@@ -7,6 +7,7 @@ import { proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
 import { displayTags } from "./rules.ts";
 import type { ResearchProfile } from "@aihot/contracts/research";
 import { publicPublicationTime } from "./time.ts";
+import { bibliographyPresent, isPublisherBriefType } from "../research/profile.ts";
 
 export interface ItemRow {
   source_publication_time?: unknown;
@@ -170,6 +171,23 @@ export function xView(row: Pick<ItemRow, "x_post" | "zh_text"> & Partial<Pick<It
   };
 }
 
+/** Old projections defaulted to paper-abstract even for publisher briefs.
+ * Preserve reviewed scope and never infer a DOI or the underlying study's contents. */
+export function publicResearchScope(row: Pick<ItemRow, "source_id" | "source_kind" | "url" | "channel" | "visibility" | "research">): ResearchProfile | null {
+  if (row.visibility !== "public" || !row.research) return null;
+  const r = row.research;
+  if (row.channel !== "news" || r.origin !== "secondary" || r.documentType !== "news-policy" || r.basis !== "abstract"
+    || (r.materialKind != null && r.materialKind !== "paper-abstract") || r.materialSources?.length) return r;
+  const b = r.bibliography;
+  if (b?.isPreprint || !Array.isArray(b?.publicationTypes) || !Array.isArray(b.authors)) return r;
+  // Classifying the origin may use one matching type. Replacing the scope requires unanimous metadata.
+  const confirmedBrief = b.publicationTypes.length > 0 && b.publicationTypes.every(t => typeof t === "string" && isPublisherBriefType(t));
+  const legacyBrief = !b.publicationTypes.length && !bibliographyPresent(b)
+    && row.source_id === "rss-nature-drug-discovery" && row.source_kind === "rss"
+    && /^https:\/\/www\.nature\.com\/articles\/d41573-\d{3}-\d{5}-[0-9a-z]$/.test(row.url);
+  return confirmedBrief || legacyBrief ? { ...r, materialKind: "publisher-summary" } : r;
+}
+
 export function toItemSummary(row: ItemRow): ItemSummary {
   const x = row.channel === "x" ? xView(row, true) : null;
   return {
@@ -195,7 +213,7 @@ export function toItemSummary(row: ItemRow): ItemSummary {
     discoveredAt: row.discovered_at.toISOString(),
     timelineAt: row.timeline_at.toISOString(),
     category: (row.category as CategoryKey | null) ?? null,
-    research: row.research ?? null,
+    research: publicResearchScope(row),
     tags: displayTags(row.tags),
     score: row.score === null ? null : Math.round(Number(row.score)),
     selected: row.selected,
