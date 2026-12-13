@@ -17,6 +17,7 @@ let logs = "";
 let deadline: number;
 let refreshAt: string;
 let metaDelayMs = 0;
+let statsUnavailable = false;
 const apiCookies: Array<string | undefined> = [];
 const api = createServer((req, res) => {
   const url = new URL(req.url!, "http://api.local");
@@ -38,6 +39,14 @@ const api = createServer((req, res) => {
     return res.end(JSON.stringify({selected:[],latest:[],total:0,updatedAt:null,foci:[],areas:[],refreshAt}));
   }
   if (url.pathname === "/api/site/pool") return res.end(JSON.stringify({filters:{channel:"all",category:null,tag:null,q:null,tab:"time",sort:"newest",timeBasis:"publication",selectedOnly:url.searchParams.get("view") === "selected"},items:[],page:1,pageCount:1,total:0,todayCount:0,freshness:"2026-09-28T00:00:00Z",generatedAt:"2026-09-28T00:00:00Z"}));
+  if (url.pathname === "/api/site/stats") {
+    if (statsUnavailable) {
+      res.statusCode = 503;
+      return res.end(JSON.stringify({ code: "unavailable" }));
+    }
+    return res.end(JSON.stringify({ sources: 5, sourceKinds: { rss: 5 }, heatOnlySources: 0,
+      items: 10, selected: 3, dailies: 0, day: { collected: 0, selected: 1 }, sampleSources: [], latest: [] }));
+  }
   if (url.pathname === "/api/site/hot") return res.end(JSON.stringify({ entries: [] }));
   if (url.pathname === "/api/site/echo-client") return res.end(JSON.stringify({ forwarded: req.headers["x-forwarded-for"], real: req.headers["x-real-ip"] }));
   if (url.pathname === "/api/site/items/long-lived") return res.end(JSON.stringify({ id: "long-lived", title: "t" }));
@@ -118,6 +127,24 @@ test("HTML and navigation share freshness; cookies do not personalize public res
   assert.equal(signedIn.headers.get("Set-Cookie"), null);
   assert.equal(await signedIn.text(), await plain.text());
   assert.ok(apiCookies.every((cookie) => !cookie));
+});
+
+test("about never caches a statistics outage and resumes normal caching on recovery", async () => {
+  try {
+    for (const unavailable of [true, false]) {
+      statsUnavailable = unavailable;
+      for (const path of ["/about", "/about.data"]) {
+        const res = await fetch(origin + path);
+        const body = await res.text();
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("Cache-Control"), unavailable
+          ? "private, no-store" : "public, max-age=300, s-maxage=300, must-revalidate");
+        if (unavailable) assert.equal(res.headers.get("X-Accel-Expires"), "0");
+        else assert.match(res.headers.get("X-Accel-Expires")!, /^@\d+$/);
+        if (path === "/about") assert.equal(body.includes("统计数据暂时无法加载"), unavailable);
+      }
+    }
+  } finally { statsUnavailable = false; }
 });
 
 test("missing routes cannot be hidden by a root-only request; errors and redirects stay uncached", async () => {

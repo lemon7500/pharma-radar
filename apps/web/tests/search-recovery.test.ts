@@ -8,7 +8,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import "react-dom";
 import "react/jsx-runtime";
-import { createMemoryRouter, MemoryRouter, RouterProvider } from "react-router";
+import { createMemoryRouter, MemoryRouter, Outlet, RouterProvider } from "react-router";
 import { transformSync } from "rolldown/utils";
 import { FACET_GROUPS } from "@aihot/contracts/research";
 import type { PoolResponse } from "@aihot/contracts/site";
@@ -38,7 +38,7 @@ const hooks = registerHooks({
 });
 after(() => hooks.deregister());
 const { loader, default: AllPage, SearchBusy } = await import("../app/routes/all.tsx");
-const { PageLoadError, currentPageRetryHref } = await import("../app/components/ui/PageLoadError.tsx");
+const { PageLoadError, currentPageRetryHref, restoreRetryAnchor } = await import("../app/components/ui/PageLoadError.tsx");
 const { ErrorBoundary } = await import("../app/root.tsx");
 
 const pool = (q: string): PoolResponse => ({
@@ -112,6 +112,66 @@ test("a busy API response redirects to a recovery page whose retry executes the 
     const hostile = renderToStaticMarkup(createElement(MemoryRouter, { initialEntries: ["/all/search-busy?retry=" + encodeURIComponent("//outside.example/all")] }, createElement(SearchBusy)));
     assert.ok(!hostile.includes("outside.example")); assert.ok(hostile.includes('href="/all"'));
   } finally { globalThis.fetch = original; }
+});
+
+test("restricted history access cannot interrupt a successfully loaded detail", () => {
+  const denied = () => { throw new Error("unavailable"); };
+  for (const view of [{ get history() { return denied(); } }, { history: { get state() { return denied(); } } }]) {
+    assert.doesNotThrow(() => restoreRetryAnchor(view as unknown as Window));
+  }
+});
+
+test("fragment recovery runs once after an explicit retry and respects the current history entry", () => {
+  for (const mode of ["outside", "seen", "scrolled", "different", "missing", "denied", "ordinary", "invalid"]) {
+    const calls: string[] = [];
+    const hash = mode === "invalid" ? "#with space" : "#research-citation";
+    const entry = { idx: 2, key: "paper", usr: { source: "library" } };
+    const history = {
+      state: mode === "ordinary" ? entry : { ...entry, retryAnchor: hash },
+      replaceState(state: typeof entry) { if (mode === "denied") throw Error("unavailable"); this.state = state; },
+    };
+    const view = { history, location: { hash: mode === "different" ? "#research-object" : hash },
+      scrollY: mode === "scrolled" ? 200 : 0, innerHeight: 840,
+      document: { getElementById(id: string) {
+        if (mode === "missing") return null;
+        return { getBoundingClientRect: () => ({ top: mode === "seen" ? 200 : 1000 }), scrollIntoView: () => calls.push(id) };
+      } },
+    } as unknown as Window;
+    restoreRetryAnchor(view);
+    restoreRetryAnchor(view);
+    assert.deepEqual(calls, mode === "outside" ? ["research-citation"] : [], mode);
+    if (mode !== "denied") assert.deepEqual(history.state, entry);
+  }
+});
+
+test("an item error stays under the library shell, keeps its safe fragment and distinguishes 503 from 404", async () => {
+  const itemRoute = await import("../app/routes/item.tsx");
+  const href = "/items/test?context=record#research-citation";
+  assert.equal(currentPageRetryHref("/items/test", "?context=record", "#research-citation"), href);
+  for (const bad of ["//other.test", "#bad\n", "?#test", "#a b"]) {
+    assert.equal(currentPageRetryHref("/items/test", "?context=record", bad), "/items/test?context=record");
+  }
+  assert.equal(currentPageRetryHref("//other.test", "", "#research-citation"), "/");
+  for (const status of [503, 404]) {
+    const router = createMemoryRouter([{
+      id: "shell", Component: () => createElement("main", { id: "retained-shell" }, createElement(Outlet)),
+      ErrorBoundary: () => createElement("main", null, "lost shell"),
+      children: [{ path: "/items/:id", id: "paper", ErrorBoundary: itemRoute.ErrorBoundary,
+        loader: () => { throw new Response("fixture", { status }); } }],
+    }], { initialEntries: [href] });
+    try {
+      await idle(router);
+      const html = render(router);
+      assert.ok(html.includes("retained-shell"));
+      assert.equal(html.includes("重新加载此页"), status === 503);
+      assert.equal(html.includes("内容已不再公开"), status === 404);
+      if (status === 503) assert.ok(html.includes('href="/items/test?context=record"'));
+      assert.ok(!html.includes("fixture"));
+      const tags = itemRoute.meta({ error: router.state.errors?.paper, loaderData: undefined } as Parameters<typeof itemRoute.meta>[0]);
+      assert.match(JSON.stringify(tags), status === 503 ? /暂时无法加载/ : /内容不存在/);
+      assert.match(JSON.stringify(tags), /noindex/);
+    } finally { router.dispose(); }
+  }
 });
 
 test("temporary failures render a same-page reload link usable without JavaScript while 404s do not encourage retries", () => {
@@ -274,4 +334,130 @@ test("topic empty states offer a real way out with and without area and date fil
     const empty = html.match(/class="library-empty"[^>]*>[\s\S]*?<a\b[^>]*href="([^"]+)"/);
     assert.equal(empty?.[1], target);
   }
+});
+
+async function inFlight(path: string, destination: string, Component: typeof AllPage, data: object) {
+  let release!: () => void;
+  const router = createMemoryRouter([{ path: "*", Component, loader: ({ request }) => {
+    if (new URL(request.url).pathname + new URL(request.url).search === destination)
+      return new Promise<object>(resolve => { release = () => resolve(data); });
+    return data;
+  } }], { initialEntries: [path] });
+  try {
+    await idle(router);
+    const pending = router.navigate(destination);
+    const html = render(router);
+    release(); await pending;
+    return html;
+  } finally { router.dispose(); }
+}
+
+test("while a query loads, the next library action includes its intent without treating old results as new", async () => {
+  const path = "/all?q=older&page=2&view=selected";
+  const next = { q: "newer", focus: "ai-pharma", area: "mechanisms", view: "selected", ...readerDates };
+  const data = { data: { ...pool("older"), page: 2, pageCount: 3 } };
+  const html = await inFlight(path, "/all?" + new URLSearchParams(next), AllPage, data);
+  assertLibraryLink(html, "发表最早", { ...next, sort: "oldest" });
+  assertLibraryLink(html, "编辑精选", { q: "newer", focus: "ai-pharma", area: "mechanisms", ...readerDates });
+  assertSearchScope(html, { focus: "ai-pharma", area: "mechanisms", view: "selected", ...readerDates });
+  assert.match(html, /aria-label="移除研究环节筛选：药理机制"/);
+  assert.match(html, /name="from"[^>]*value="2026-01-01"/);
+  assert.match(html, /“older”/);
+  assert.doesNotMatch(html, /暂时没有匹配的资料|aria-label="分页"/);
+});
+
+test("the first pending render already displays the destination query without a delayed reset", async () => {
+  const data = { data: pool("older") };
+  const next = await inFlight("/all?q=older", "/all?q=%20newer%20", AllPage, data);
+  assert.match(next, /<input\b[^>]*name="q"[^>]*value="newer"/);
+  const cleared = await inFlight("/all?q=older", "/all?focus=ai-pharma", AllPage, data);
+  assert.match(cleared, /<input\b[^>]*name="q"[^>]*value=""/);
+});
+
+test("a pending selection on the timeline can be combined with another topic", async () => {
+  const foci = focusOptions.map(f => ({ ...f, description: "", total: 1 }));
+  const data = { overview: { refreshAt: null, hot: null, total: 0, updatedAt: null, foci, areas: [] }, pool: pool("") };
+  const html = await inFlight("/", "/?focus=" + bothFoci[0], HomePage, data);
+  assert.ok(html.includes('href="/?focus=' + encodeURIComponent(bothFoci.join(",")) + '"'));
+  assert.match(html, /role="status"/);
+  assert.ok(html.indexOf('aria-busy="true"') > html.indexOf('role="status"'));
+  assert.doesNotMatch(html, /当前条件下暂无资料/);
+});
+
+test("topic navigation carries pending area and dates only for the same topic", async () => {
+  const path = "/topics/ai-pharma";
+  const topic = { slug: "ai-pharma", name: "Test", definition: "", total: 0, indexable: false, related: [] };
+  const data = { data: { topic, items: [], page: 1, pageCount: 1, filteredTotal: 0, area: null } };
+  const query = "?area=mechanisms&from=2026-01-01";
+  const same = await inFlight(path + "/page/2", path + query, TopicPage, data);
+  assertLibraryLink(same, "在资料库组合筛选", { focus: "ai-pharma", area: "mechanisms", from: "2026-01-01" });
+  assert.match(same, /role="status"/);
+  const other = await inFlight(path, "/topics/other" + query, TopicPage, data);
+  assertLibraryLink(other, "在资料库组合筛选", { focus: "ai-pharma" });
+});
+
+test("an unrelated destination never supplies filters to a page still on screen", async () => {
+  const html = await inFlight("/all?q=older", "/items/another?focus=ai-pharma&q=other", AllPage, { data: pool("older") });
+  assertLibraryLink(html, "发表最早", { q: "older", sort: "oldest" });
+  assert.doesNotMatch(html, /上一次的结果|aria-busy="true"/);
+});
+
+test("about only caches complete statistics and keeps a measured zero", async () => {
+  const about = await import("../app/routes/about.tsx");
+  const original = globalThis.fetch;
+  const stats = { sources: 0, sourceKinds: {}, heatOnlySources: 0, items: 10, selected: 3,
+    dailies: 0, day: { collected: 0, selected: 1 }, sampleSources: [], latest: [] };
+  try {
+    for (const sample of [null, {}, { ...stats, day: null }, { ...stats, sources: -1 },
+      { ...stats, latest: [null] }, { ...stats, sourceKinds: { rss: "unknown" } }, stats]) {
+      globalThis.fetch = async input => String(input).endsWith("/stats")
+        ? Response.json(sample, { status: sample ? 200 : 503 }) : Response.json({});
+      const result = await about.loader({ request: new Request("http://local/about") });
+      const cache = new Headers(result.init?.headers).get("Cache-Control") ?? "";
+      if (sample === stats) {
+        assert.deepEqual(result.data.stats, stats);
+        assert.match(cache, /s-maxage=300/);
+      } else {
+        assert.equal(result.data.stats, null);
+        assert.match(cache, /no-store/);
+      }
+    }
+  } finally { globalThis.fetch = original; }
+});
+
+test("about remains usable without inventing a source count when statistics are unavailable", async () => {
+  const about = await import("../app/routes/about.tsx");
+  const html = await renderReaderPage("/about", about.default, { contact: {}, stats: null });
+  assert.doesNotMatch(html, /上百|\d+ 个信源|\d+个信源|\{sources\}/);
+  assert.match(html, /统计数据暂时无法加载/);
+  assert.match(html, /href="\/\?view=selected"/);
+  assert.match(html, /href="\/feedback"/);
+  assert.doesNotMatch(html, /看今天的精选|初始按小时检查|抓到的都存下来/);
+});
+
+test("about distinguishes measured zero from unavailable stats and labels enabled sources", async () => {
+  const about = await import("../app/routes/about.tsx");
+  for (const sources of [0, 5]) {
+    const stats = { sources, sourceKinds: {}, heatOnlySources: 0, items: 10, selected: 3,
+      dailies: 0, day: { collected: 0, selected: 1 }, sampleSources: [], latest: [] };
+    const html = await renderReaderPage("/about", about.default, { contact: {}, stats });
+    assert.match(html.replace(/<[^>]+>/g, ""), new RegExp(sources + "个已启用信源"));
+    assert.doesNotMatch(html, /统计数据暂时无法加载|进了精选|上百|\{sources\}/);
+  }
+});
+
+test("outdated pages link to page one without dropping a reader's valid criteria", async () => {
+  const sp = { q: "old", focus: "ai-pharma", area: "mechanisms", sort: "oldest", ...readerDates };
+  const data = { ...pool("old"), page: 9, pageCount: 1, total: 7 };
+  const html = await renderReaderPage("/all?" + new URLSearchParams({ ...sp, page: "9", cursor: "stale" }), AllPage, { data });
+  assertLibraryLink(html, "返回第 1 页", sp);
+  assert.doesNotMatch(html, /没有匹配|清除条件，浏览/);
+  const topic = { slug: "ai-pharma", name: "Test", definition: "", total: 7, indexable: false, related: [] };
+  const issue = await renderReaderPage("/topics/ai-pharma/page/9?area=mechanisms&page=9&cursor=stale", TopicPage, {
+    data: { topic, items: [], page: 9, pageCount: 1, filteredTotal: 7, area: "mechanisms" },
+  });
+  assert.match(issue, /href="\/topics\/ai-pharma\?area=mechanisms"[^>]*>返回第 1 页/);
+  const overview = { refreshAt: null, hot: null, total: 7, updatedAt: null, foci: [], areas: [] };
+  const home = await renderReaderPage("/?page=9&focus=ai-pharma&cursor=stale", HomePage, { pool: data, overview });
+  assert.match(home, /href="\/\?focus=ai-pharma"[^>]*>返回第 1 页/);
 });

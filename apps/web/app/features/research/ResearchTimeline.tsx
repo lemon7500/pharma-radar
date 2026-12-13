@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Form, Link, useSearchParams } from "react-router";
+import { Form, Link } from "react-router";
+import { useReaderNavigation } from "../feed/Filters";
 import type { FeedItemSummary } from "@aihot/contracts/site";
 import { beijingWeekday } from "@aihot/contracts/time";
 import { publicationTime } from "@aihot/contracts/publication-time";
@@ -28,7 +29,7 @@ export function ResearchTimeline({ items, editorial = false }: { items: FeedItem
 }
 
 export function PublicationRange({ base = "/all" }: { base?: string }) {
-  const [params] = useSearchParams();
+  const { params } = useReaderNavigation(base);
   return <Form method="get" action={base} className="publication-range">
     {[...params].filter(([k]) => !["from", "to", "page", "cursor", "search"].includes(k)).map(([k,v],i) => <input type="hidden" name={k} value={v} key={`${k}-${i}`} />)}
     <label>起始发表日期<input type="date" name="from" defaultValue={params.get("from") || ""} key={`from-${params.get("from")}`} /></label><label>截止发表日期<input type="date" name="to" defaultValue={params.get("to") || ""} key={`to-${params.get("to")}`} /></label><button type="submit">按日期检索</button>

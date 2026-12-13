@@ -1,9 +1,27 @@
 // Feed filters: the channel and category row, and search.
 import { useEffect, useRef, useState } from "react";
-import { Form, Link, useNavigation, useSearchParams } from "react-router";
+import { Form, Link, useLocation, useNavigation, useSearchParams } from "react-router";
 import { CATEGORY_KEYS, CATEGORY_LABELS, CHANNEL_LABELS, type CategoryKey, type ChannelKey } from "@aihot/contracts/taxonomy";
 import { IconClose, IconSearch } from "../../components/icons";
 import { PillTabs } from "../../components/ui/Tabs";
+
+/**
+ * During a slow load, build the next action from the destination already requested.
+ * Only controls use the pending URL. Counts and records stay tied to loaded data.
+ */
+export function useReaderNavigation(base: string) {
+  const [current] = useSearchParams();
+  const navigation = useNavigation();
+  const next = navigation.state === "loading" ? navigation.location : undefined;
+  const samePage = next && (next.pathname === base || (
+    base.startsWith("/topics/") && next.pathname.startsWith(base + "/page/") &&
+    /^\d+$/.test(next.pathname.slice(base.length + 6))
+  ));
+  return {
+    params: samePage ? new URLSearchParams(next.search) : current,
+    loading: !!samePage,
+  };
+}
 
 /** Same page with some query parameters changed (paging state dropped). */
 export function hrefWith(base: string, params: URLSearchParams, patch: Record<string, string | null>) {
@@ -52,10 +70,19 @@ function useSlashFocus(ref: React.RefObject<HTMLInputElement | null>) {
  * at the height of md tabs, with a "/" hint. Phones ("bar"): full width with a separate 搜索 button.
  */
 export function SearchField({ action = "/all", defaultValue = "", keep = {}, variant = "track", autoFocus = false }: { action?: string; defaultValue?: string; keep?: Record<string, string | null>; variant?: "track" | "bar"; autoFocus?: boolean }) {
-  const [value, setValue] = useState(defaultValue);
   const navigation = useNavigation();
   const inputRef = useRef<HTMLInputElement>(null);
-  useEffect(() => setValue(defaultValue), [defaultValue]);
+  // A response for a query already submitted must not overwrite newer typing.
+  const { pathname } = useLocation();
+  const requested = pathname === action && navigation.state === "loading" && navigation.location?.pathname === action
+    ? new URLSearchParams(navigation.location.search).get("q")?.trim().slice(0, 200) ?? ""
+    : defaultValue;
+  // Align before committing the new destination. An effect here can run after
+  // the first keystroke on the pending screen and erase the reader's next draft.
+  const [input, setInput] = useState({ query: requested, value: requested });
+  if (input.query !== requested) setInput({ query: requested, value: requested });
+  const value = input.value;
+  const setValue = (next: string) => setInput({ query: requested, value: next });
   useSlashFocus(inputRef);
   useEffect(() => {
     if (autoFocus) inputRef.current?.focus();

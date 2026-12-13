@@ -172,3 +172,90 @@ test("source alternatives handle missing identifiers, reserved DOI characters an
     assert.ok(!block.includes("pubmed.ncbi") && !block.includes("doi.org"));
   }
 });
+
+const { ReportPaper } = await import("../app/features/report/ReportPaper.tsx");
+type Citation = import("@aihot/contracts/site").ReportCitation;
+type Issue = import("@aihot/contracts/site").ReportDetail;
+const citation: Citation = {
+  itemId: "first", sourceId: null, title: "Study one", sourceName: "Journal", sourceIconUrl: null,
+  sourceUrl: "https://journal.example/first", summary: "Summary", firstParty: true, publishedAt: null,
+  role: null, storyPublicId: null, available: true,
+};
+const withdrawn: Citation = { ...citation, itemId: "withdrawn", sourceUrl: "", summary: null, title: "Old study", available: false };
+function issue(overrides: Partial<Issue> = {}) {
+  const report: Issue = {
+    kind: "daily", key: "2026-12-12", title: "Test", revision: 1, generatedAt: "2026-12-12T00:00:00Z",
+    windowStart: "2026-12-11T00:00:00Z", windowEnd: "2026-12-12T00:00:00Z",
+    highlights: [], sections: [], flashes: [], stories: [], metrics: {}, readingMinutes: 1,
+    lead: null, overview: null, cover: null, prev: null, next: null, ...overrides,
+  };
+  return render(createElement(ReportPaper, { report, index: [] }));
+}
+
+test("empty issues link back to the library without promising nonexistent citations or history", () => {
+  for (const html of [issue(), issue({kind: "weekly", key: "2026-W50"}), issue({kind: "monthly", key: "2026-12"})]) {
+    assert.match(html, /本期没有入选内容/);
+    assert.match(html, /href="\/all"/);
+    assert.doesNotMatch(html, /href="#report-history"|每条均附原文/);
+  }
+});
+
+test("the daily lead and its highlights skip withdrawn records while preserving their notice", () => {
+  const html = issue({highlights: [withdrawn, citation], sections: [{ label: "Studies", summary: null, items: [withdrawn, citation] }]});
+  assert.doesNotMatch(html, /href="(?:\/items\/withdrawn|#r-withdrawn|)"/);
+  assert.match(html, /下架/);
+  assert.match(html, /<h2[^>]*><a[^>]*href="\/items\/first"/);
+  assert.equal(html.split('href="https://journal.example/first"').length - 1, 1);
+});
+
+test("flash links expose a verifiable source and never route readers to withdrawn items", () => {
+  const html = issue({flashes: [citation, withdrawn]});
+  assert.match(html, /href="https:\/\/journal\.example\/first"[^>]*rel="noopener noreferrer"/);
+  assert.match(html, /href="\/items\/first"/);
+  assert.doesNotMatch(html, /href="\/items\/withdrawn"/);
+  assert.match(html, /下架/);
+});
+
+test("legacy citations without a usable source never point back to the issue itself", () => {
+  for (const sourceUrl of ["", "/daily", "file:///missing", "https://", "  "]) {
+    const flash = { ...citation, sourceUrl, itemId: null };
+    const html = issue({ flashes: [flash], highlights: [flash], sections: [{label:"Legacy", summary:null, items:[flash]}] });
+    assert.doesNotMatch(html, /href="(?:|file:[^"]*|\/daily|https:\/\/|\s+)"/);
+    assert.match(html, /原文链接待核对/);
+  }
+});
+
+
+test("a withdrawn-only issue links out without calling a withdrawn record the lead", () => {
+  const html = issue({ highlights: [withdrawn], sections: [{ label: "Studies", summary: null, items: [withdrawn] }] });
+  assert.match(html, /下架/);
+  assert.match(html, /href="\/all"/);
+  assert.doesNotMatch(html, /href="#r-withdrawn"|href="\/items\/withdrawn"|aria-label="头版"/);
+});
+
+test("standalone highlights and editorial summaries stay readable in older issues", () => {
+  const html = issue({ kind: "weekly", key: "2026-W50", highlights: [citation] });
+  assert.match(html, /href="\/items\/first"/);
+  assert.match(html, /href="https:\/\/journal\.example\/first"/);
+  assert.doesNotMatch(html, /没有入选内容|0 条研究进展/);
+  const text = issue({ kind: "monthly", key: "2026-12", lead: { title: "Editor notes", leadParagraph: "Short overview" } });
+  assert.match(text, /Short overview/);
+  assert.match(text, /href="\/all"/);
+  assert.doesNotMatch(text, /0 条研究进展/);
+});
+
+test("ambiguous URLs and credentials never become article or highlight destinations", () => {
+  for (const sourceUrl of ["https:relative", "https://user@example.invalid/paper", "http:/paper"]) {
+    const c = { ...citation, itemId: null, sourceUrl };
+    const html = issue({ kind: "weekly", key: "2026-W50", highlights: [c], sections: [{label: "References", summary: null, items: [c]}] });
+    assert.equal(html.includes(sourceUrl), false);
+    assert.match(html, /原文链接待核对/);
+  }
+});
+
+test("legacy same-title citations keep distinct originals while collapsing true repeats", () => {
+  const first = { ...citation, itemId: null };
+  const second = { ...first, sourceUrl: "https://other.example/same-title" };
+  const html = issue({ sections: [{ label: "Notes", summary: null, items: [first, second, first] }] });
+  for (const c of [first, second]) assert.equal(html.split('href="' + c.sourceUrl + '"').length - 1, 1);
+});

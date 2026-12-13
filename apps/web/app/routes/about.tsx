@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link, useLoaderData } from "react-router";
+import { data, Link, useLoaderData } from "react-router";
+import type { Route } from "./+types/about";
 import type { SiteStats } from "@aihot/contracts/site";
 import { apiGet } from "../lib/api.server";
 import { shortSourceName } from "../lib/format";
@@ -10,9 +11,19 @@ import { buttonClass } from "../components/ui/Controls";
 import { IconArrowRight } from "../components/icons";
 import { SignalRiver, type RiverSource } from "../features/about/SignalRiver";
 
-/** Shared caches may keep this page for five minutes. */
-export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=600" };
+export function headers({ loaderHeaders }: Route.HeadersArgs) {
+  return loaderHeaders;
+}
+
+// Stats can be unavailable independently of the rest of the page.
+function usableStats(stats: SiteStats | null): stats is SiteStats {
+  if (!stats?.day || !stats.sourceKinds || typeof stats.sourceKinds !== "object" || Array.isArray(stats.sourceKinds)) return false;
+  const counts = [stats.sources, stats.items, stats.selected, stats.dailies, stats.day.collected, stats.day.selected,
+    ...Object.values(stats.sourceKinds)];
+  return counts.every(n => Number.isSafeInteger(n) && n >= 0)
+    && Array.isArray(stats.sampleSources) && stats.sampleSources.every(s => typeof s?.name === "string" && typeof s.kind === "string")
+    && Array.isArray(stats.latest) && stats.latest.every(item =>
+      typeof item?.id === "string" && typeof item.title === "string" && typeof item.source === "string");
 }
 
 interface ContactSettings {
@@ -23,11 +34,14 @@ interface ContactSettings {
 }
 
 export async function loader({ request }: { request: Request }) {
-  const [contact, stats] = await Promise.all([
+  const [contact, figures] = await Promise.all([
     apiGet<ContactSettings>("/api/site/contact", { signal: request.signal }).catch((): ContactSettings => ({ wechatQr: null, feishuQr: null, makerAvatar: null })),
     apiGet<SiteStats>("/api/site/stats", { signal: request.signal }).catch(() => null),
   ]);
-  return { contact, stats };
+  const stats = usableStats(figures) ? figures : null;
+  return data({ contact, stats }, {
+    headers: { "Cache-Control": stats ? "public, max-age=0, s-maxage=300, stale-while-revalidate=600" : "private, no-store" },
+  });
 }
 
 export function meta() {
@@ -87,14 +101,14 @@ function stagesOf(stats: SiteStats | null): Stage[] {
     {
       no: "01",
       title: "采集",
-      figure: stats && <Figure n={stats.sources} unit="个信源" />,
+      figure: stats && <Figure n={stats.sources} unit="个已启用信源" />,
       text: ABOUT.steps.collect,
       note: kinds,
     },
     {
       no: "02",
       title: "收录",
-      figure: stats && <Figure n={stats.items} unit="条动态" />,
+      figure: stats && <Figure n={stats.items} unit="条资料" />,
       text: ABOUT.steps.store,
       note: stats && <>过去 24 小时收进 {stats.day.collected.toLocaleString("en-US")} 条</>,
     },
@@ -103,7 +117,7 @@ function stagesOf(stats: SiteStats | null): Stage[] {
       title: "精选",
       figure: stats && <Figure n={stats.selected} unit="条精选" />,
       text: ABOUT.steps.select,
-      note: stats && <>过去 24 小时 {stats.day.selected} 条进了精选</>,
+      note: stats && <>按资料时间线统计，近 24 小时有 {stats.day.selected} 条精选</>,
     },
     {
       no: "04",
@@ -200,6 +214,7 @@ export default function AboutPage() {
   const sources = useMemo(() => stats?.sampleSources ?? NO_SOURCES, [stats]);
   const stages = useMemo(() => stagesOf(stats), [stats]);
   const latest = stats?.latest ?? [];
+  const current = latest[at] ?? latest[0];
   // A pulse reaches the paper every second or so; the headline under it changes at most every 2.8s.
   const onArrive = useCallback(() => {
     const now = Date.now();
@@ -219,17 +234,12 @@ export default function AboutPage() {
             <span className="text-accent">{ABOUT.headline[1]}</span>
           </h1>
           <p className="mt-5 max-w-[36em] text-[15.5px] leading-[1.85] text-ink-3 xl:text-[17px]">
-            {ABOUT.lead.split("{sources}").map((part, i) => (
-              <span key={i}>
-                {i > 0 && (stats ? <span className="num font-semibold text-ink">{stats.sources}</span> : "上百")}
-                {part}
-              </span>
-            ))}
+            {ABOUT.lead}
           </p>
         </div>
         <div className="flex flex-wrap gap-3 lg:pb-2">
-          <Link to="/" prefetch="intent" className={buttonClass("primary", "lg")}>
-            看今天的精选 <IconArrowRight size={15} />
+          <Link to="/?view=selected" prefetch="intent" className={buttonClass("primary", "lg")}>
+            查看编辑精选 <IconArrowRight size={15} />
           </Link>
           <Link to="/daily" prefetch="intent" className={buttonClass("secondary", "lg")}>
             读最新{withSubject("日报")}
@@ -241,11 +251,16 @@ export default function AboutPage() {
         <h2 id="how" className="sr-only">
           {SITE.name} 怎么工作
         </h2>
-        <SignalRiver sources={sources} focus={focus} onArrive={onArrive} className="h-[230px] sm:h-[300px] lg:h-[360px] 2xl:h-[420px]">
-          <Latest item={latest[at]} className="absolute left-[75%] top-[calc(42%+42px)] hidden w-[25%] px-6 lg:block" />
-        </SignalRiver>
-        <p className="sr-only">示意图：每条线是一个信源；线汇成一束束，代表同一件事的多篇报道；经过精选的闸门，只有少数几束通过，汇入每天的{withSubject("日报")}。</p>
-        <Latest item={latest[at]} className="mt-2 border-t border-line pt-4 lg:hidden" />
+        {!stats && (
+          <p role="status" className="mb-4 text-sm text-ink-3">
+            统计数据暂时无法加载。你仍可阅读资料和简报，稍后刷新本页查看统计。
+          </p>
+        )}
+        {sources.length > 0 && <SignalRiver sources={sources} focus={focus} onArrive={onArrive} className="h-[230px] sm:h-[300px] lg:h-[360px] 2xl:h-[420px]">
+          <Latest item={current} className="absolute left-[75%] top-[calc(42%+42px)] hidden w-[25%] px-6 lg:block" />
+        </SignalRiver>}
+        {sources.length > 0 && <p className="sr-only">示意图展示资料从采集、归并到精选和简报的过程。</p>}
+        <Latest item={current} className={`mt-2 border-t border-line pt-4 ${sources.length > 0 ? "lg:hidden" : ""}`} />
         <ol className="mt-4 grid grid-cols-1 border-t border-line-strong sm:grid-cols-2 lg:mt-0 lg:grid-cols-4">
           {stages.map((s, i) => (
             <li

@@ -1,6 +1,7 @@
 import { SITE, withSubject } from "@aihot/industry/site";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { Link, useLoaderData, useNavigate } from "react-router";
+import { isRouteErrorResponse, Link, useLoaderData, useLocation, useNavigate, useRouteError } from "react-router";
+import { currentPageRetryHref, PageLoadError, restoreRetryAnchor } from "../components/ui/PageLoadError";
 import type { Route } from "./+types/item";
 import type { SiteItemDetail } from "@aihot/contracts/site";
 import { loadOr404 } from "../lib/api.server";
@@ -27,8 +28,22 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   return { item };
 }
 
-export function meta({ loaderData }: Route.MetaArgs) {
-  if (!loaderData) return [{ title: titled("内容不存在") }, { name: "robots", content: "noindex" }];
+// Keep the parent layout and its history-keyed scroll restoration mounted on a failed detail load.
+export function ErrorBoundary() {
+  const error = useRouteError();
+  const { pathname, search, hash } = useLocation();
+  const status = isRouteErrorResponse(error) ? error.status : 500;
+  // Fragments are absent from the HTTP request. Match SSR until hydration completes.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
+  return <PageLoadError status={status} retryHref={currentPageRetryHref(pathname, search, mounted ? hash : "")} />;
+}
+
+export function meta({ loaderData, error }: Route.MetaArgs) {
+  if (!loaderData || error) {
+    const notFound = isRouteErrorResponse(error) && error.status === 404;
+    return [{ title: titled(notFound ? "内容不存在" : "暂时无法加载") }, { name: "robots", content: "noindex" }];
+  }
   const { item } = loaderData;
   return pageMeta({
     title: item.title,
@@ -98,6 +113,10 @@ async function shareOrCopy(item: Pick<SiteItemDetail, "id" | "title">): Promise<
 
 export default function ItemPage() {
   const { item } = useLoaderData<typeof loader>();
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => restoreRetryAnchor());
+    return () => cancelAnimationFrame(frame);
+  }, [item.id]);
   return item.channel === "x" ? <LegacyItemPage /> : <ResearchDetail item={item} />;
 }
 

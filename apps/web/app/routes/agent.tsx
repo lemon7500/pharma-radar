@@ -70,7 +70,7 @@ function Bullets({ items }: { items: ReactNode[] }) {
 }
 
 function Mono({ children }: { children: ReactNode }) {
-  return <code className="mono rounded-mark bg-bg-sunk px-1.5 py-0.5 text-[0.88em] text-ink">{children}</code>;
+  return <code className="mono [overflow-wrap:anywhere] rounded-mark bg-bg-sunk px-1.5 py-0.5 text-[0.88em] text-ink">{children}</code>;
 }
 
 function McpTab({ base }: { base: string }) {
@@ -81,7 +81,7 @@ function McpTab({ base }: { base: string }) {
       <h2 className="text-[20px] font-bold text-ink">加一个地址，Agent 直接调用五个工具</h2>
       <p className="mt-2 text-[14.5px] text-ink-3">适合支持远程 MCP 的 Agent 与开发工具。标准 Streamable HTTP，匿名只读，不需要 token；工具返回简洁文字与同一份结构化数据。</p>
       <div className="mt-6 flex items-center gap-2 rounded-card border border-line bg-surface p-3">
-        <code className="min-w-0 flex-1 truncate font-mono text-[13px] text-ink">{url}</code>
+        <code className="min-w-0 flex-1 select-all [overflow-wrap:anywhere] font-mono text-[13px] text-ink">{url}</code>
         <CopyButton text={url} className="!text-ink-3" />
       </div>
       <CodeBlock title="通用 MCP 配置" lang="json" code={JSON.stringify({ mcpServers: { [name]: { type: "http", url } } }, null, 2)} />
@@ -89,7 +89,7 @@ function McpTab({ base }: { base: string }) {
       <Section title="连上后应看到这五个工具">
         <Bullets items={[
           <><Mono>{T.latest}</Mono>：过去 24 小时或最近 7 天的精选／全部资讯</>,
-          <><Mono>{T.search}</Mono>：搜索最近 7 天的公司、产品、人物或话题</>,
+          <><Mono>{T.search}</Mono>：搜索最近 7 天的药学研究、方法和专题</>,
           <><Mono>{T.hot}</Mono>：当前热点榜与事件排名</>,
           <><Mono>{T.story}</Mono>：一个热点事件的时间线与持续更新的综述</>,
           <><Mono>{T.daily}</Mono>：最新或指定日期的{withSubject("日报")}</>,
@@ -124,12 +124,12 @@ function RssTab({ base }: { base: string }) {
           const url = `${base}${path}`;
           return (
             <div key={path} className="card p-4">
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <span className="text-[15px] font-semibold text-ink">{name}</span>
                 <CopyButton text={url} label="复制地址" className="!text-ink-3" />
               </div>
               <p className="mt-1 text-[13px] leading-relaxed text-ink-3">{desc}</p>
-              <code className="mt-2 block truncate font-mono text-[12.5px] text-ink-4">{url}</code>
+              <code className="mt-2 block select-all [overflow-wrap:anywhere] font-mono text-[12.5px] text-ink-4">{url}</code>
             </div>
           );
         })}

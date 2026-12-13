@@ -134,15 +134,20 @@ function savedPublicationTime(value:unknown, publishedAt:string|null, acceptCloc
   return {date:p.date,time:null,precision:"day"};
 }
 
-function normalizeStarred(v: Record<string, unknown>, acceptSavedClock=true): LocalStarredItem {
+// A legacy entry can lack a usable save time. Use the same fallback for all
+// reads in this tab, including exports that must re-read storage for new edits.
+// Imports still use the actual import time. Never infer a publication date.
+let legacyReadTime: string | undefined;
+function normalizeStarred(v: Record<string, unknown>, fromStorage = true): LocalStarredItem {
   const publishedAt=isDisplayableDate(v.publishedAt) ? v.publishedAt : null;
-  const time=savedPublicationTime(v.publicationTime,publishedAt,acceptSavedClock);
+  const time=savedPublicationTime(v.publicationTime,publishedAt,fromStorage);
   return {
     id: String(v.id),
     title: String(v.title),
     summary: typeof v.summary === "string" ? v.summary : null,
     sourceName: typeof v.sourceName === "string" ? v.sourceName : "",
-    savedAt: isDisplayableDate(v.savedAt) ? v.savedAt : new Date().toISOString(),
+    savedAt: isDisplayableDate(v.savedAt) ? v.savedAt
+      : fromStorage ? (legacyReadTime ??= new Date().toISOString()) : new Date().toISOString(),
     publishedAt,
     ...(typeof v.publishedDate === "string" && isValidDate(v.publishedDate) ? { publishedDate:v.publishedDate } : {}),
     ...(time ? {publicationTime:time} : {}),
@@ -151,18 +156,61 @@ function normalizeStarred(v: Record<string, unknown>, acceptSavedClock=true): Lo
   };
 }
 
-export function getStarred(): LocalStarredItem[] {
-  return cached(KEYS.starred, () => {
-    const raw = readRaw(KEYS.starred);
-    if (!raw) return [];
-    try {
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(isStarredItem).map((v) => normalizeStarred(v as unknown as Record<string, unknown>)).slice(0, STARRED_LIMIT);
-    } catch {
-      return [];
+type ReadingIssue = "unavailable" | "invalid" | null;
+type ListSnapshot<T> = { items: T[]; issue: ReadingIssue };
+
+// Keep the render cache, but never base a mutation on it. A storage event from
+// another tab can still be in transit, and a failed read must not become [] on disk.
+function storedList<T>(key: string, limit: number, valid: (entry: unknown) => entry is T): ListSnapshot<T> {
+  let raw: string | null;
+  try {
+    raw = window.localStorage.getItem(key);
+  } catch {
+    return { items: [], issue: "unavailable" };
+  }
+  if (raw === null) return { items: [], issue: null };
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (Array.isArray(value)) {
+      const items = value.filter(valid).slice(0, limit);
+      return { items, issue: items.length === value.length ? null : "invalid" };
     }
+  } catch {
+    // Leave the original key intact for recovery.
+  }
+  return { items: [], issue: "invalid" };
+}
+
+function loadStars(): ListSnapshot<LocalStarredItem> {
+  const { items, issue } = storedList(KEYS.starred, STARRED_LIMIT, isStarredItem);
+  const seen = new Set<string>();
+  const unique = items.filter(item => {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
   });
+  return { items: unique.map(item => normalizeStarred({ ...item })), issue: unique.length < items.length ? "invalid" : issue };
+}
+
+function loadRead(): ListSnapshot<string> {
+  return storedList(KEYS.read, READ_LIMIT, (id): id is string => typeof id === "string" && ID_PATTERN.test(id));
+}
+
+export function getStarred(): LocalStarredItem[] {
+  return cached(KEYS.starred, loadStars).items;
+}
+
+export function retryLocalReading() {
+  cache.delete(KEYS.starred);
+  cache.delete(KEYS.read);
+  emit(KEYS.starred);
+  emit(KEYS.read);
+}
+
+export function useReadingIssues() {
+  const starred = useSyncExternalStore(subscribeStarred, () => cached(KEYS.starred, loadStars).issue, () => null);
+  const read = useSyncExternalStore(subscribeRead, () => cached(KEYS.read, loadRead).issue, () => null);
+  return { starred, read };
 }
 
 const starredSetCache = { items: null as LocalStarredItem[] | null, ids: new Set<string>() };
@@ -175,35 +223,34 @@ export function isStarred(id: string): boolean {
   return starredSetCache.ids.has(id);
 }
 
-/** Returns the saved state, "limit" without changing a full list, or null when storage rejects a write. */
-export function toggleStar(item: Omit<LocalStarredItem, "savedAt">): boolean | "limit" | null {
-  const list = getStarred();
-  const exists = list.some((s) => s.id === item.id);
+/** The button supplies the intended state so a second tab can't invert a stale toggle. */
+export function toggleStar(item: Omit<LocalStarredItem, "savedAt">, wanted?: boolean): boolean | "limit" | null {
+  const { items: list, issue } = loadStars();
+  if (issue || !isStarredItem(item)) return null;
+  const exists = list.some(s => s.id === item.id);
+  if (wanted === exists) {
+    invalidate(KEYS.starred);
+    return exists;
+  }
   if (!exists && list.length >= STARRED_LIMIT) return "limit";
-  const next = exists ? list.filter((s) => s.id !== item.id) : [{ ...item, savedAt: new Date().toISOString() }, ...list];
+  const next = exists ? list.filter(s => s.id !== item.id) : [{ ...item, savedAt: new Date().toISOString() }, ...list];
   if (!writeRaw(KEYS.starred, JSON.stringify(next))) return null;
   invalidate(KEYS.starred);
   return !exists;
 }
 
 export function removeStar(id: string): boolean {
-  if (!writeRaw(KEYS.starred, JSON.stringify(getStarred().filter((s) => s.id !== id)))) return false;
+  const { items, issue } = loadStars();
+  if (issue) return false;
+  const next = items.filter(s => s.id !== id);
+  if (next.length !== items.length && !writeRaw(KEYS.starred, JSON.stringify(next))) return false;
   invalidate(KEYS.starred);
   return true;
 }
 
 // --- read items (LRU, newest first) ---
 export function getReadIds(): string[] {
-  return cached(KEYS.read, () => {
-    const raw = readRaw(KEYS.read);
-    if (!raw) return [];
-    try {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string" && ID_PATTERN.test(v)).slice(0, READ_LIMIT) : [];
-    } catch {
-      return [];
-    }
-  });
+  return cached(KEYS.read, loadRead).items;
 }
 
 const readSetCache = { ids: null as string[] | null, set: new Set<string>() };
@@ -218,7 +265,8 @@ export function getReadSet(): Set<string> {
 
 export function markRead(id: string): boolean {
   if (!ID_PATTERN.test(id)) return false;
-  const ids = getReadIds();
+  const { items: ids, issue } = loadRead();
+  if (issue) return false;
   if (ids[0] === id) return true;
   const next = [id, ...ids.filter((v) => v !== id)].slice(0, READ_LIMIT);
   if (!writeRaw(KEYS.read, JSON.stringify(next))) return false;
@@ -273,9 +321,40 @@ export interface ExportBundle {
   theme: "light" | "dark" | "auto" | null;
 }
 
-export function exportBundle(): ExportBundle {
-  const pref = getThemePreference();
-  return { version: 1, starred: getStarred(), read: getReadIds(), theme: pref ?? "auto" };
+export function exportBundle(readableOnly = false): ExportBundle {
+  const stars = loadStars(), read = loadRead();
+  if ((stars.issue || read.issue) && !readableOnly) throw new Error("本机记录未能完整读取，请重新读取后再导出。");
+  if (readableOnly && !stars.items.length && !read.items.length) throw new Error("暂无可导出的记录，请重新读取。");
+  return { version: 1, starred: stars.items, read: read.items, theme: getThemePreference() ?? "auto" };
+}
+
+/** Each downloadable part is independently importable in the original v1 format.
+ * Reserve a separate recovery copy if even one legacy record exceeds the limit. */
+export function backupParts(bundle: ExportBundle): { parts: string[]; recovery: string | null } {
+  const { read, theme, starred } = bundle;
+  const parts: string[] = [];
+  const oversized: LocalStarredItem[] = [];
+  const part: ExportBundle = { version: 1, theme, read, starred: [] };
+  const empty = JSON.stringify({ ...part, read: [] }).length;
+  let size = JSON.stringify(part).length;
+  const flush = () => {
+    if (part.read.length || part.starred.length) parts.push(JSON.stringify(part));
+    part.read = [];
+    part.starred = [];
+    size = empty;
+  };
+  for (const item of starred) {
+    const length = JSON.stringify(item).length;
+    if (empty + length > IMPORT_MAX_CHARS) {
+      oversized.push(item);
+      continue;
+    }
+    if (size + length + (part.starred.length ? 1 : 0) > IMPORT_MAX_CHARS) flush();
+    size += length + (part.starred.length ? 1 : 0);
+    part.starred.push(item);
+  }
+  flush();
+  return { parts, recovery: oversized.length ? JSON.stringify({ oversized }) : null };
 }
 
 export interface ImportReport {
@@ -298,7 +377,13 @@ export function importBundle(text: string): ImportReport {
     throw new Error("不是有效的 JSON 文件");
   }
   const d = data as Partial<ExportBundle>;
-  if (!d || typeof d !== "object" || d.version !== 1) throw new Error("文件格式不对（需要 version: 1）");
+  if (!d || typeof d !== "object" || d.version !== 1 ||
+      (d.starred !== undefined && !Array.isArray(d.starred)) ||
+      (d.read !== undefined && !Array.isArray(d.read)) ||
+      (d.theme != null && !["light", "dark", "auto"].includes(d.theme)) ||
+      (!Array.isArray(d.starred) && !Array.isArray(d.read) && !d.theme)) {
+    throw new Error("文件格式不对，请选择本站导出的第 1 版备份文件。");
+  }
   return mergeLocalData({
     starred: Array.isArray(d.starred) ? d.starred : [],
     read: Array.isArray(d.read) ? d.read : [],
@@ -307,7 +392,11 @@ export function importBundle(text: string): ImportReport {
 }
 
 export function mergeLocalData(incoming: { starred: unknown[]; read: unknown[]; theme: unknown }): ImportReport {
-  const current = getStarred();
+  const { items: current, issue: starIssue } = loadStars();
+  const { items: readIds, issue: readIssue } = loadRead();
+  if ((starIssue && incoming.starred.length) || (readIssue && incoming.read.length)) {
+    throw new Error("本机原有记录未能完整读取，这次没有导入任何内容。请先检查浏览器存储。");
+  }
   const have = new Set(current.map((s) => s.id));
   const additions: LocalStarredItem[] = [];
   let starredSkipped = 0;
@@ -320,11 +409,11 @@ export function mergeLocalData(incoming: { starred: unknown[]; read: unknown[]; 
   const room = Math.max(0, STARRED_LIMIT - current.length);
   const accepted = additions.slice(0, room);
   starredSkipped += additions.length - accepted.length;
-  const mergedStarred = [...current, ...accepted].sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt));
-  // An import is reported only after it was written; a failure here leaves the browser as it was.
-  if (!writeRaw(KEYS.starred, JSON.stringify(mergedStarred))) throw new Error("浏览器存储已满或不可用，这次没有导入任何内容。");
+  if (accepted.length) {
+    const merged = [...current, ...accepted].sort((a,b) => Date.parse(b.savedAt) - Date.parse(a.savedAt));
+    if (!writeRaw(KEYS.starred, JSON.stringify(merged))) throw new Error("浏览器存储已满或不可用，这次没有导入任何内容。");
+  }
 
-  const readIds = getReadIds();
   const readHave = new Set(readIds);
   const readAdditions: string[] = [];
   let readSkipped = 0;
@@ -336,7 +425,8 @@ export function mergeLocalData(incoming: { starred: unknown[]; read: unknown[]; 
   }
   const readRoom = Math.max(0, READ_LIMIT - readIds.length);
   readSkipped += Math.max(0, readAdditions.length - readRoom);
-  const readFailed = !writeRaw(KEYS.read, JSON.stringify([...readIds, ...readAdditions.slice(0, readRoom)]));
+  const acceptedRead = readAdditions.slice(0, readRoom);
+  const readFailed = acceptedRead.length > 0 && !writeRaw(KEYS.read, JSON.stringify([...readIds, ...acceptedRead]));
 
   let themeApplied = false;
   if (!getThemePreference() && (incoming.theme === "light" || incoming.theme === "dark")) {
@@ -344,7 +434,7 @@ export function mergeLocalData(incoming: { starred: unknown[]; read: unknown[]; 
   }
   cache.clear();
   emit();
-  return { starredAdded: accepted.length, starredSkipped, readAdded: readFailed ? 0 : Math.min(readAdditions.length, readRoom), readSkipped, themeApplied, readFailed };
+  return { starredAdded: accepted.length, starredSkipped, readAdded: readFailed ? 0 : acceptedRead.length, readSkipped, themeApplied, readFailed };
 }
 
 // --- React hooks ---
