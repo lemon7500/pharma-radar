@@ -103,8 +103,12 @@ async function assertStale(id: string, result: Awaited<ReturnType<typeof analyze
   assert.equal(row.processing_state, "new");
   assert.equal(row.research_profile, null);
   assert.equal(row.research_material_fingerprint, null);
-  const [analysis] = await sql`SELECT input_revision,receipt_ids FROM analyses WHERE id=${result!.analysisId!}`;
+  const [analysis] = await sql`SELECT input_revision,receipt_ids,output FROM analyses WHERE id=${result!.analysisId!}`;
   assert.equal(analysis!.input_revision, 1, "stale output remains in audit history");
+  assert.equal(analysis!.output.stale, true);
+  await publishArticle(id);
+  const [index] = await sql`SELECT analysis_id FROM publications WHERE article_id=${id}`;
+  assert.equal(index.analysis_id, null, "a late same-revision answer cannot drive publication");
   const receipts = await sql`SELECT status FROM receipts WHERE id=ANY(${analysis!.receipt_ids})`;
   assert.equal(receipts.length, 5);
   assert.ok(receipts.every(r => r.status === "completed"), "completed local responses remain reusable");

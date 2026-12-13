@@ -493,7 +493,7 @@ export async function analyzeArticle(articleId: string, opts: StepOpts = {}): Pr
         subjects, title_zh, summary_zh, reason_zh, score, selected, output)
       VALUES (${articleId}, ${input.revision}, 'model', ${w?.model ?? run.prefilter.model}, ${ANALYZE_PROMPT_VERSION}, ${receiptIds},
         ${out.relevance}, ${out.category}, ${out.tags}, ${out.subjects}, ${out.titleZh}, ${out.summaryZh}, ${out.reasonZh},
-        ${out.score}, ${out.selected}, ${tx.json(detail as never)})
+        ${out.score}, ${out.selected}, ${tx.json((stale ? { ...detail, stale: true } : detail) as never)})
       RETURNING id`;
     await completeReceipts(tx, receipts);
     if (!stale) {

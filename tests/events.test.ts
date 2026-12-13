@@ -86,6 +86,23 @@ after(async () => {
   await closeDb();
 });
 
+test("republication skips audit-only answers and grouping never falls back to the older revision", async () => {
+  const id = await report("stale", randomText());
+  const [original] = await sql`SELECT analysis_id FROM publications WHERE article_id=${id}`;
+  assert.ok(original.analysis_id);
+  for (const revision of [1, 2]) {
+    await sql`UPDATE articles SET revision=${revision} WHERE id=${id}`;
+    await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,output)
+      VALUES(${id},${revision},'model','pass','{"stale":true}')`;
+    await publishArticle(id);
+    const [published] = await sql`SELECT analysis_id FROM publications WHERE article_id=${id}`;
+    assert.equal(published.analysis_id, revision === 1 ? original.analysis_id : null);
+  }
+  const hits = provider.hits();
+  assert.equal((await groupArticle(id)).verdict, "standalone");
+  assert.equal(provider.hits(), hits);
+});
+
 test("a detach made while the model is deciding the report's fact stands", async () => {
   const id = await report("race");
   const grouping = groupArticle(id);

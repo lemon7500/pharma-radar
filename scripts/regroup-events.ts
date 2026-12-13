@@ -62,7 +62,8 @@ async function plan() {
   const articles = await sql<{ id: string }[]>`
     SELECT a.id FROM articles a
     JOIN sources s ON s.id = a.source_id
-    JOIN LATERAL (SELECT relevance FROM analyses x WHERE x.article_id = a.id ORDER BY input_revision DESC, id DESC LIMIT 1) an ON true
+    JOIN LATERAL (SELECT relevance FROM analyses x WHERE x.article_id = a.id
+      AND x.input_revision = a.revision AND (x.output->'stale') IS DISTINCT FROM 'true'::jsonb ORDER BY x.id DESC LIMIT 1) an ON true
     WHERE s.participation_mode = 'editorial' AND an.relevance = 'pass' AND a.discovered_at >= ${since}
     ORDER BY a.discovered_at, a.id`;
   const ids = articles.map((r) => r.id);

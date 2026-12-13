@@ -98,19 +98,50 @@ export async function settleNonEditorial(articleId: string): Promise<{ group: bo
   return { group: row.participation_mode === "hot_signal" && !isHistorical(row) };
 }
 
+interface Processing {
+  participation_mode: string;
+  revision: number;
+  processing_state: string;
+  processing_error: string | null;
+  processing_attempts: number;
+  queued: string | null;
+  retry: string | null;
+  analysis_id: number | null;
+  backfill: boolean;
+  published_at: Date | null;
+  discovered_at: Date;
+}
+
+// Capture the job's starting point before any enrichment or provider work. Keep PostgreSQL
+// timestamps exact (a JavaScript Date would discard microseconds). Do not touch the sweep timer.
+async function processingSnapshot(articleId: string, db: Db = sql): Promise<Processing | undefined> {
+  const [row] = await db<Processing[]>`
+    SELECT s.participation_mode, a.processing_state, a.processing_error, a.processing_attempts,
+           a.processing_queued_at::text AS queued, a.processing_retry_at::text AS retry,
+           (SELECT max(id) FROM analyses WHERE article_id = a.id AND input_revision = a.revision
+             AND (output->'stale') IS DISTINCT FROM 'true'::jsonb) AS analysis_id,
+           a.revision, a.backfill, a.published_at, a.discovered_at
+    FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
+  return row;
+}
+
 /** attemptTag makes an explicit re-evaluation a new (paid) request; the same tag reuses its receipt. */
 export async function processArticle(articleId: string, opts: { attemptTag?: string } = {}): Promise<{ state: string }> {
-  const [found] = await sql<{ participation_mode: string; processing_state: string; revision: number; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
-    SELECT s.participation_mode, a.processing_state, a.revision, a.backfill, a.published_at, a.discovered_at FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
+  return runArticle(articleId, opts, false);
+}
+
+async function runArticle(articleId: string, opts: { attemptTag?: string }, managed: boolean): Promise<{ state: string }> {
+  const found = await processingSnapshot(articleId);
   if (!found) return { state: "missing" };
   const row = { ...found, historical: isHistorical(found) };
-  if (row.participation_mode !== "editorial") {
-    // Normally queued straight for grouping (queueProcessing); an explicit re-evaluation lands here.
-    const { group } = await settleNonEditorial(articleId);
-    if (group) await enqueue(QUEUES.group, { articleId, signalOnly: true }, { singletonKey: articleId, priority: PRIORITY.liveSignal });
-    return { state: "skipped" };
-  }
+  let relevance: string | undefined;
   try {
+    if (row.participation_mode !== "editorial") {
+      // Normally queued straight for grouping (queueProcessing); an explicit re-evaluation lands here.
+      const { group } = await settleNonEditorial(articleId);
+      if (group) await enqueue(QUEUES.group, { articleId, signalOnly: true }, { singletonKey: articleId, priority: PRIORITY.liveSignal });
+      return { state: "skipped" };
+    }
     if (process.env.COLLECT_ENABLED === "true") await enrichResearchMaterial(articleId).catch(() => {});
     // Metadata enrichment and DOI reconciliation are free; checked indexes can
     // be read even if the following model request must wait for budget.
@@ -124,46 +155,89 @@ export async function processArticle(articleId: string, opts: { attemptTag?: str
       return { state: "fetching-body" };
     }
     if (result.stale) return { state: "stale" }; // the newer revision has its own job
+    // A publication or grouping failure after our own commit must still be retried.
+    relevance = result.output.relevance;
+    found.processing_state = result.output.relevance === "block" ? "blocked" : "analyzed";
+    found.processing_error = null;
+    found.analysis_id = result.analysisId;
     await publishArticle(articleId);
     if (process.env.COLLECT_ENABLED === "true") for (const alias of await reconcileResearchDoi(articleId)) await publishArticle(alias);
     // History is archived but founds no event (isHistorical).
     if (result.output.relevance === "pass" && !row.historical) await enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: PRIORITY.live });
-    return { state: result.output.relevance };
   } catch (error) {
     if (error instanceof AnalysisInterruptedError || shutdownSignal.signal.aborted) throw error;
+    if (!managed && !(error instanceof ReceiptUnknownError)) throw error;
+    return settleProcessing(articleId, found, { ok: false, error, committed: relevance !== undefined });
+  }
+  // Bookkeeping itself can fail. Propagate that to pg-boss without charging an analysis failure.
+  if (managed) await settleProcessing(articleId, found, { ok: true });
+  return { state: relevance };
+}
+
+// Serialize only bookkeeping, never network calls. Read again AFTER the lock: a concurrent
+// analysis may have committed while we waited even if the article is still "analyzed".
+async function settleProcessing(articleId: string, before: Processing, result: { ok: true } | { ok: false; error: unknown; committed: boolean }) {
+  const error = result.ok ? undefined : result.error;
+  return sql.begin(async (tx) => {
+    // Billing review takes the receipt first, then the article. A released receipt cannot block again.
+    const previous = !result.ok && before.processing_state === "failed"
+      ? /^receipt (\d+) outcome unknown$/.exec(before.processing_error ?? "") : null;
+    const blocking = previous ? Number(previous[1]) : null;
+    const unknown = error instanceof ReceiptUnknownError ? error.receiptId : null;
+    if (blocking || unknown) {
+      const rows = await tx<{ id: number }[]>`
+        SELECT id FROM receipts WHERE id IN (${blocking}, ${unknown}) AND status = 'unknown' ORDER BY id FOR UPDATE`;
+      if (rows.some((r) => r.id === blocking)) return { state: "unknown-receipt" };
+      if (unknown && !rows.length) return { state: "stale" };
+    }
+    await tx`SELECT 1 FROM articles WHERE id = ${articleId} FOR UPDATE`;
+    const current = await processingSnapshot(articleId, tx);
+    if (!current || current.participation_mode !== before.participation_mode) return { state: "stale" };
+    // settleNonEditorial resets the queue metadata before publishing or grouping.
+    if (!result.ok && current.participation_mode !== "editorial" && current.processing_state === "skipped" &&
+        current.revision === before.revision && !current.queued && !current.retry) {
+      return afterFailure(tx, articleId, error, current.processing_attempts + 1);
+    }
+    if (current.processing_state !== before.processing_state || current.processing_error !== before.processing_error ||
+        current.analysis_id !== before.analysis_id) return { state: "stale" };
+    if (current.revision !== before.revision || current.processing_attempts !== before.processing_attempts ||
+        current.retry !== before.retry || current.queued !== before.queued) {
+      // This job successfully analyzed the current input despite a mid-job change. Let pg-boss
+      // replay its failed publication/grouping without replacing someone else's retry schedule.
+      if (!result.ok && result.committed && current.analysis_id !== null) throw error;
+      return { state: "stale" };
+    }
+    if (result.ok) {
+      await tx`UPDATE articles SET processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL WHERE id = ${articleId}`;
+      return { state: "done" };
+    }
     if (error instanceof ReceiptUnknownError) {
-      // The provider may have billed this request: wait for explicit billing review in the admin runs page.
-      await sql`UPDATE articles SET processing_state = 'failed', processing_error = ${`receipt ${error.receiptId} outcome unknown`} WHERE id = ${articleId}`;
+      await tx`UPDATE articles SET processing_state = 'failed', processing_error = ${`receipt ${error.receiptId} outcome unknown`} WHERE id = ${articleId}`;
       return { state: "unknown-receipt" };
     }
-    throw error;
-  }
+    return afterFailure(tx, articleId, error, current.processing_attempts + 1);
+  });
 }
 
 /** Waits and retries for passing trouble; marks "failed" for refusals and exhausted retries. */
-async function afterFailure(articleId: string, error: unknown): Promise<{ state: string; retryAt?: Date }> {
-  // Let pg-boss retry this job after restart, reusing settled receipts. A deploy is not an article
-  // failure and must neither consume processing_attempts nor turn an incomplete chain terminal.
-  if (error instanceof AnalysisInterruptedError || shutdownSignal.signal.aborted) throw error;
+async function afterFailure(tx: Db, articleId: string, error: unknown, attempts: number): Promise<{ state: string; retryAt?: Date }> {
   const message = String(error instanceof Error ? error.message : error).slice(0, 500);
   if (error instanceof ReceiptBusyError || error instanceof BudgetExceededError) {
     // Not the article's fault: the same request is in flight, or the budget window is full.
     const seconds = error instanceof BudgetExceededError ? error.retryAfterSeconds : 60;
     const retryAt = new Date(Date.now() + seconds * 1000);
-    await sql`UPDATE articles SET processing_state = 'new', processing_error = ${message}, processing_retry_at = ${retryAt}, processing_queued_at = NULL WHERE id = ${articleId}`;
+    await tx`UPDATE articles SET processing_state = 'new', processing_error = ${message}, processing_retry_at = ${retryAt}, processing_queued_at = NULL WHERE id = ${articleId}`;
     return { state: "waiting", retryAt };
   }
-  const [a] = await sql<{ processing_attempts: number }[]>`SELECT processing_attempts FROM articles WHERE id = ${articleId}`;
-  const attempts = (a?.processing_attempts ?? 0) + 1;
   const refused = error instanceof ProviderRejectedError && !error.retryable;
   const exhausted = attempts > RETRY_MINUTES.length || (error instanceof ModelOutputError && attempts >= MAX_OUTPUT_FAILURES);
   if (refused || exhausted) {
-    await sql`UPDATE articles SET processing_state = 'failed', processing_error = ${message}, processing_attempts = ${attempts},
+    await tx`UPDATE articles SET processing_state = 'failed', processing_error = ${message}, processing_attempts = ${attempts},
                 processing_retry_at = NULL, processing_queued_at = NULL WHERE id = ${articleId}`;
     return { state: "failed" };
   }
   const retryAt = new Date(Date.now() + RETRY_MINUTES[attempts - 1]! * 60_000);
-  await sql`UPDATE articles SET processing_state = 'new', processing_error = ${message}, processing_attempts = ${attempts},
+  await tx`UPDATE articles SET processing_state = 'new', processing_error = ${message}, processing_attempts = ${attempts},
               processing_retry_at = ${retryAt}, processing_queued_at = NULL WHERE id = ${articleId}`;
   return { state: "retrying", retryAt };
 }
@@ -173,15 +247,7 @@ export async function registerContentJobs(boss: PgBoss, concurrency = Number(pro
   await boss.work<{ articleId: string; attemptTag?: string }>(QUEUES.analyze, { localConcurrency: concurrency, pollingIntervalSeconds: 2 }, async ([job]) => {
     if (!job) return;
     const { articleId, attemptTag } = job.data;
-    try {
-      const result = await processArticle(articleId, { attemptTag });
-      if (result.state !== "unknown-receipt") {
-        await sql`UPDATE articles SET processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL WHERE id = ${articleId}`;
-      }
-      return result;
-    } catch (error) {
-      return afterFailure(articleId, error);
-    }
+    return runArticle(articleId, { attemptTag }, true);
   });
 }
 
