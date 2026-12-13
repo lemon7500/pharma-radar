@@ -1,12 +1,13 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import type { Bibliography, ResearchProfile } from "@aihot/contracts/research";
 import { FACET_GROUPS, researchBasisLabel, RESEARCH_CLAIMS } from "@aihot/contracts/research";
 import { useAdminAction } from "./action";
+import { researchChanges, type ResearchDraft } from "./research-edit";
 import { Badge, Button, Card, Field, Input, Json, ReasonDialog, Textarea } from "./ui";
 type Row = Record<string,any>;
 const emptyBibliography:Bibliography = {doi:null,pmid:null,authors:[],journal:null,publishedDate:null,publicationTypes:[],isPreprint:null};
 function paired(profile:ResearchProfile|null, support:Record<string,string>) {
-  if (!profile) return {areas:[],foci:[],evidenceStages:[],documentType:null,origin:null,clinicalPhase:null,claims:{}};
+  if (!profile) return {areas:[],foci:[],evidenceStages:[],documentType:null,origin:null,clinicalPhase:null,claims:Object.fromEntries(RESEARCH_CLAIMS.map(c => [c.key,null]))};
   const entry = (key:string,value:string|null) => value && support[key] ? {value,quote:support[key]} : null;
   return {
     areas:profile.areas.map(v => entry(`areas.${v}`,v)).filter(Boolean), foci:profile.foci.map(v => entry(`foci.${v}`,v)).filter(Boolean),
@@ -19,15 +20,22 @@ export function AdminResearchPanel({ article,publication,override,base }: {artic
   const profile:ResearchProfile|null = publication?.research || article.research_profile || null;
   const support = override?.fields?.researchSupport || article.research_support || {};
   const {run,pending} = useAdminAction(); const [open,setOpen] = useState(false); const [retry,setRetry] = useState(false);
-  const [metadata,setMetadata] = useState<Bibliography>(profile?.bibliography || article.bibliography || emptyBibliography);
+  // ReasonDialog resets the audit reason and moves focus when its close handler changes.
+  const closeEdit = useCallback(() => setOpen(false), []);
+  const [initial,setInitial] = useState<(ResearchDraft & {version:number}) | null>(null);
+  const [metadata,setMetadata] = useState<Bibliography>(emptyBibliography);
   const [structure,setStructure] = useState(""); const [error,setError] = useState("");
   const [useMaterial,setUseMaterial] = useState(false);
   const [materialKind,setMaterialKind] = useState<"fulltext"|"abstract-supplement"|"publisher-summary">("abstract-supplement");
   const [materialText,setMaterialText] = useState(""); const [materialSources,setMaterialSources] = useState("[]");
   const edit = () => {
-    setMetadata(profile?.bibliography || article.bibliography || emptyBibliography);setStructure(JSON.stringify(paired(profile,support),null,2));
+    const metadata:Bibliography = { ...emptyBibliography, ...(profile?.bibliography ?? article.bibliography), ...override?.fields?.researchBibliography };
+    const structure = JSON.stringify(paired(profile,support),null,2);
     const material = override?.fields?.researchMaterial;
-    setUseMaterial(!!material);setMaterialKind(material?.kind || "abstract-supplement");setMaterialText(material?.text || "");setMaterialSources(JSON.stringify(material?.sources || [],null,2));
+    const sources = JSON.stringify(material?.sources || [],null,2);
+    setInitial({metadata,structure,version:override?.version ?? 0,material:material ? {kind:material.kind,text:material.text,sources} : null});
+    setMetadata(metadata);setStructure(structure);
+    setUseMaterial(!!material);setMaterialKind(material?.kind || "abstract-supplement");setMaterialText(material?.text || "");setMaterialSources(sources);
     setError("");setOpen(true);
   };
   return <div className="mb-5"><Card title="文献与研究结构" right={<div className="flex gap-2"><Button size="sm" onClick={edit}>修正文献与导读</Button><Button size="sm" onClick={() => setRetry(true)}>重试研究整理</Button></div>}>
@@ -37,13 +45,17 @@ export function AdminResearchPanel({ article,publication,override,base }: {artic
     {override?.fields?.researchMaterial && <details className="mt-3 text-[12px]"><summary className="cursor-pointer py-2 text-accent">查看人工补核材料（仅后台）</summary><pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap rounded-control bg-bg-sunk p-3 leading-relaxed">{override.fields.researchMaterial.text}</pre></details>}
     <p className="mt-3 text-[12px] leading-relaxed text-ink-3">元数据请核对来源原文；研究阶段与结论必须附已获取材料中的逐字片段。人工修正记录原因、版本和来源依据，重新评估不会覆盖。</p>
   </Card>
-  <ReasonDialog open={open} title="修正文献与研究导读" description="文献元数据来自原文核对。下方研究结构使用 value／quote 或 text／quote 配对，quote 必须出现在已获取材料或本次补核材料中；没有依据的字段留空。" confirmLabel="验证并发布" busy={pending === "research-edit"} onClose={() => setOpen(false)} onSubmit={async reason => {
+  <ReasonDialog open={open} title="修正文献与研究导读" description="请保留研究结构的字段名。使用 value／quote 或 text／quote 配对，quote 必须出自已获取材料或本次补核材料。没有依据的单项填 null，列表填 []。" confirmLabel="验证并发布" busy={pending === "research-edit"} onClose={closeEdit} onSubmit={async reason => {
+    if (!initial || pending) return false;
+    let fields;
     try {
-      const parsed = JSON.parse(structure);setError("");
-      const researchMaterial = useMaterial ? {kind:materialKind,text:materialText,sources:JSON.parse(materialSources)} : null;
-      return (await run("POST",`${base}/override`,{fields:{research:parsed,researchBibliography:metadata,researchMaterial},version:override?.version || 0,reason},{label:"research-edit",success:"文献与研究结构已验证、审计并重新发布"})) !== null;
-    } catch {setError("研究结构或来源链接 JSON 格式无效，请检查引号与逗号。");return false;}
+      fields = researchChanges(initial,{metadata,structure,material:useMaterial ? {kind:materialKind,text:materialText,sources:materialSources} : null});
+    } catch {setError("请检查研究结构与来源链接的 JSON 格式，保留全部字段名并核对引用配对。");return false;}
+    if (!Object.keys(fields).length) {setError("没有检测到修改。请修改后再发布，或取消返回。");return false;}
+    setError("");
+    return (await run("POST",`${base}/override`,{fields,version:initial.version,reason},{label:"research-edit",success:"修改已验证、审计并重新发布"})) !== null;
   }}>
+    <p className="text-[12px] leading-relaxed text-ink-3">只改书目时，系统会重新核验导读，自动生成的内容仍可更新。请以出版方的发表记录为准，留意录用日和入库日的区别。</p>
     <Field label="DOI"><Input value={metadata.doi || ""} onChange={e => setMetadata({...metadata,doi:e.target.value.trim().toLowerCase() || null})} /></Field>
     <Field label="PMID"><Input value={metadata.pmid || ""} onChange={e => setMetadata({...metadata,pmid:e.target.value.trim() || null})} /></Field>
     <Field label="作者（每行一位，保持来源顺序）"><Textarea rows={3} value={metadata.authors.join("\n")} onChange={e => setMetadata({...metadata,authors:e.target.value.split("\n").map(v=>v.trim()).filter(Boolean)})} /></Field>
@@ -59,7 +71,8 @@ export function AdminResearchPanel({ article,publication,override,base }: {artic
     </div>}
     {!useMaterial && override?.fields?.researchMaterial && <p className="text-[12px] text-hot">保存将移除补核材料，并按原始采集材料重新验证；请同时移除已失去依据的研究字段。</p>}
     <div className="rounded-control bg-bg-sunk p-3 text-[11px] leading-relaxed text-ink-3">{FACET_GROUPS.map(g => <p key={g.param}>{g.label}：{g.values.map(v => `${v.key}（${v.label}）`).join("；")}</p>)}<p>研究字段：areas、foci、documentType、evidenceStages、origin、clinicalPhase；claims 包含 object、question、methods、results、limitations。</p></div>
-    <Field label="研究结构与来源依据 JSON"><Textarea rows={14} className="font-mono text-[12px]" value={structure} onChange={e => setStructure(e.target.value)} /></Field>{error && <p role="alert" className="text-hot">{error}</p>}
+    <Field label="研究结构与来源依据 JSON"><Textarea rows={14} className="font-mono text-[12px]" value={structure} onChange={e => setStructure(e.target.value)} /></Field>
+    {error && <p role="alert" className="text-hot">{error}</p>}
   </ReasonDialog>
   <ReasonDialog open={retry} title="重试研究整理" description="由下次定时批处理执行，继续受每日最多 20 篇旧稿及当前模型调用预算限制。材料不足时保留索引，正常采集与阅读不受影响。" busy={pending === "research-retry"} onClose={() => setRetry(false)} confirmLabel="安排重试" requireReason={false} onSubmit={async () => (await run("POST",`${base}/rerun`,{step:"research"},{label:"research-retry",success:"已安排下一次研究整理"})) !== null} />
   </div>;

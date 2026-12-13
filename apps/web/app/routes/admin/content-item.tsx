@@ -114,7 +114,7 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
       </div>
       {a.processing_error && <div className="mb-5 rounded-card bg-hot-soft px-4 py-3 text-[13px] text-hot ring-1 ring-hot/20">{a.processing_error}</div>}
 
-      <AdminResearchPanel article={a} publication={p} override={c.override} base={base} />
+      <AdminResearchPanel key={a.id} article={a} publication={p} override={c.override} base={base} />
 
       <div className="grid gap-5 xl:grid-cols-[1fr_360px]">
         <Card title="处理链路">
