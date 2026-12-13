@@ -108,3 +108,56 @@ test("explicit source scope, missing material and non-report research are preser
   }
   assert.equal(toItemSummary({ ...row, research: null }).research, null);
 });
+
+const ownDoi = "10.1038/d41573-026-00123-4";
+const partialBrief = { ...profile, bibliography: normalizeBibliography({ doi: ownDoi, authors: ["Author"] }) };
+
+test("an untyped NRDD secondary report with its own DOI is still publisher material", () => {
+  for (const fields of [
+    { doi: ownDoi },
+    { doi: ownDoi, authors: ["Author"] },
+    { doi: ownDoi, journal: "Nature Reviews Drug Discovery", publishedDate: "2026-11-11" },
+  ]) {
+    const research = { ...profile, bibliography: normalizeBibliography(fields) };
+    const original = structuredClone(research);
+    for (const convert of [toItemSummary, toFeedItemSummary]) {
+      const result = convert({ ...row, research });
+      assert.deepEqual(result.research, { ...original, materialKind: "publisher-summary" });
+      assert.equal(researchBasisLabel(result.research!), "基于出版商报道与公开资料");
+      assert.equal(result.links?.original, row.url);
+    }
+    assert.deepEqual(research, original);
+  }
+});
+
+test("an untyped brief must agree with its exact DOI, journal and canonical source", () => {
+  for (const fields of [
+    { doi: ownDoi + "x" }, { doi: ownDoi.replace("4", "5") }, { doi: ownDoi.replace("10.1038", "10.1234") },
+    { pmid: "123" }, { journal: "Another Journal" }, { isPreprint: true },
+    { publicationTypes: ["Journal Article"] }, { publicationTypes: ["News", "Review"] },
+  ]) {
+    const research = { ...partialBrief, bibliography: normalizeBibliography({ ...partialBrief.bibliography, ...fields }) };
+    assert.deepEqual(toItemSummary({ ...row, research }).research, research);
+  }
+  for (const patch of [
+    { source_id: "other" }, { source_kind: "json_list" }, { channel: "x" },
+    { url: row.url.replace("123", "124") }, { url: row.url + "?other" },
+    { url: row.url.replace("d41573", "s41573") }, { url: row.url.replace("www.nature.com", "www.nature.com.example.org") },
+  ] satisfies Partial<ItemRow>[]) {
+    assert.deepEqual(toFeedItemSummary({ ...row, ...patch, research: partialBrief }).research, partialBrief);
+  }
+});
+
+test("matching byline and DOI cannot supersede explicit scope or reading restrictions", () => {
+  for (const patch of [
+    { origin: "primary" }, { documentType: "review" }, { basis: "title" },
+    { materialKind: "abstract-supplement" }, { materialKind: "fulltext" },
+    { materialSources: [{ label: "已核对来源", url: "https://example.org/source" }] },
+  ] satisfies Partial<ResearchProfile>[]) {
+    const research = { ...partialBrief, ...patch };
+    assert.deepEqual(toItemSummary({ ...row, research }).research, research);
+  }
+  for (const visibility of ["summary-only", "withdrawn"]) {
+    assert.equal(toItemSummary({ ...row, visibility, research: partialBrief }).research, null);
+  }
+});
