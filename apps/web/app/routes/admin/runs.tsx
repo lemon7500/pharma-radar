@@ -5,6 +5,7 @@ import { useEffect } from "react";
 import type { Route } from "./+types/runs";
 import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
+import { budgetClock, budgetTiming, type ModelBudget } from "../../features/admin/budget";
 import { ago, bj, duration, num } from "../../features/admin/format";
 import { AdminPage, Badge, Button, Card, DataTable, Dot, Empty, Field, Json, ReasonDialog, Select, Stat, Time } from "../../features/admin/ui";
 
@@ -16,10 +17,7 @@ interface Runs {
     indexOnly:{count:number;recentCount:number;historicalOrUnknownCount:number;oldestFirstPublicAt:string|null;oldestAgeMinutes:number|null;untrackedCount:number};
   };
   deferredEvents:Array<{queue:string;reason:string;service:string|null;n:number;next:string;oldest:string}>;
-  modelBudget:{available:boolean;blockedWindow:string|null;retryAt:string|null;remaining:{minute:number;hour:number;day:number}|null;
-    blockedReason?:'budget'|'background-reserve'|null;
-    reserve?:{reserved:{minute:number;hour:number;day:number};backgroundCaps:{minute:number;hour:number;day:number};remainingBackground:{minute:number;hour:number;day:number};blockedWindow:'hour'|'day'|null;retryAt:string|null;recentHours:number};
-  };
+  modelBudget: ModelBudget;
   research:{rejected:number;rejectedFields:Array<{reason:string;count:number}>;processingVersion:string;total:number;ready:number;insufficient:number;waiting:number;retrying:number;attempted:number;database_bytes:string;requests:number;cost:string|null;paused:boolean;pauseReason:string|null};
   checkedAt: string;
   processes: Array<{ role: string; pid: number; host: string; release: string; startedAt: string; at: string; alive: boolean; mode?:string; status?:string }>;
@@ -58,6 +56,7 @@ function attemptTime(value?: string | null) {
 export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
   const refresh = useFetcher<typeof loader>();
   const r = refresh.data ?? loaderData;
+  const timing = budgetTiming(r.modelBudget);
   const { run, pending } = useAdminAction();
   const [receipt, setReceipt] = useState<Row | null>(null);
   const [billed, setBilled] = useState("");
@@ -122,16 +121,25 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
       <ReasonDialog open={researchPause} title={r.research.paused?'恢复渐进回填':'暂停渐进回填'} description="只改变旧稿研究整理的运行状态，正常采集与阅读继续运行；恢复后仍遵守每日 20 篇上限。" confirmLabel="应用" busy={pending==='research-pause'} onClose={()=>setResearchPause(false)} onSubmit={async reason=>(await run('POST','/api/admin/research/backfill',{paused:!r.research.paused,reason},{label:'research-pause',success:'回填状态已更新'}))!==null} />
       <div className="mb-5"><Card title="研究整理与资源用量" right={<Button size="sm" onClick={()=>setResearchPause(true)}>{r.research.paused?'恢复渐进回填':'暂停渐进回填'}</Button>}>
         {r.research.paused && <p className="mb-4 text-[13px] text-hot">已暂停：{r.research.pauseReason || '管理员暂停'}</p>}
-        <div className="grid grid-cols-2 gap-4 text-[13px]"><p>导读已整理 <strong>{r.research.ready}</strong> / {r.research.total}</p><p>材料不足 <strong>{r.research.insufficient}</strong></p><p>未整理或版本待更新 <strong>{r.research.waiting}</strong></p><p>字段有拒收 <strong>{r.research.rejected}</strong></p><p>待重试 <strong>{r.research.retrying}</strong></p><p>24 小时旧稿 <strong>{r.research.attempted}</strong> / 20</p><p>数据库 <strong>{(Number(r.research.database_bytes)/1048576).toFixed(1)}</strong> MB</p><p>回填模型请求 <strong>{r.research.requests}</strong> 次</p><p>已记录费用 <strong>{r.research.cost === null ? "服务商未提供" : Number(r.research.cost).toFixed(4)}</strong></p></div><p className="mt-4 text-[12px] text-ink-3">处理版本：{r.research.processingVersion}。各项统计可重叠；“未整理或版本待更新”不包含周期性的来源复查，也不等于本轮可执行数量，重试仍受时间与每日上限限制。用量仅统计研究回填的实际请求，包含重试；模型用量及最终账单请在服务商核对。暂停后保留正常采集与阅读。</p><Json value={r.research.rejectedFields} label="字段拒收原因统计" />
+        <div className="grid grid-cols-2 gap-4 text-[13px]"><p>导读已整理 <strong>{r.research.ready}</strong> / {r.research.total}</p><p>材料不足 <strong>{r.research.insufficient}</strong></p><p>未整理或版本待更新 <strong>{r.research.waiting}</strong></p><p>字段有拒收 <strong>{r.research.rejected}</strong></p><p>待重试 <strong>{r.research.retrying}</strong></p><p>24 小时旧稿 <strong>{r.research.attempted}</strong> / 20</p><p>数据库 <strong>{(Number(r.research.database_bytes)/1048576).toFixed(1)}</strong> MiB</p><p>24 小时回填模型请求 <strong>{r.research.requests}</strong> 次</p><p>已记录费用 <strong>{r.research.cost === null ? "服务商未提供" : Number(r.research.cost).toFixed(4)}</strong></p></div><p className="mt-4 text-[12px] text-ink-3">处理版本：{r.research.processingVersion}。各项统计可重叠；“未整理或版本待更新”不包含周期性的来源复查，也不等于本轮可执行数量，重试仍受时间与每日上限限制。请求次数和费用只统计近 24 小时的研究回填，包含重试。完整用量和账单请在服务商核对。暂停后保留正常采集与阅读。</p><Json value={r.research.rejectedFields} label="字段拒收原因统计" />
       </Card></div>
       <div className="mb-5"><Card title="等待额度与回执的事件任务">
-        <p className="mb-4 text-[13px] text-ink-3">新资料先处理，之后恢复事件摘要、简报和旧稿。额度按滚动时间窗口释放；这里的等待不计为模型失败，也不会提高调用上限。</p>
-        {r.modelBudget.remaining && <p className="mb-4 text-[13px]">默认模型总剩余请求：每分钟 {r.modelBudget.remaining.minute} · 每小时 {r.modelBudget.remaining.hour} · 24 小时 {r.modelBudget.remaining.day}{!r.modelBudget.available && <> · {r.modelBudget.blockedWindow==='stopped'?'已停止调用':<>{r.modelBudget.blockedReason==='background-reserve'?'事件与旧稿等待预留额度释放，预计':'预计可恢复'} <Time at={r.modelBudget.retryAt} /></>}</>}</p>}
-        {r.modelBudget.reserve && <div className="mb-4 rounded-lg border border-line p-3 text-[13px] leading-6">
-          <p>近 {r.modelBudget.reserve.recentHours} 小时新资料预留：每小时 <strong>{num(r.modelBudget.reserve.reserved.hour)}</strong> · 24 小时 <strong>{num(r.modelBudget.reserve.reserved.day)}</strong> 次请求。</p>
-          <p>事件与旧稿当前可用：每分钟 <strong>{num(r.modelBudget.reserve.remainingBackground.minute)}</strong> · 每小时 <strong>{num(r.modelBudget.reserve.remainingBackground.hour)}</strong> · 24 小时 <strong>{num(r.modelBudget.reserve.remainingBackground.day)}</strong> 次请求。</p>
-          <p className="text-[12px] text-ink-3">预留包含在总额度内，不增加调用上限；已收到的结果可继续复用。</p>
+        <p className="mb-3 text-[13px] text-ink-3">额度按实际模型请求次数滚动计算。同一篇资料可能用到多次请求，复用已有结果不扣额度。</p>
+        {r.modelBudget.remaining && <p className="mb-3 text-[13px]">默认模型各窗口总余额（次） · 1 分钟 {num(r.modelBudget.remaining.minute)} · 1 小时 {num(r.modelBudget.remaining.hour)} · 24 小时 {num(r.modelBudget.remaining.day)}</p>}
+        {r.modelBudget.reserve && <div className="mb-3 rounded-lg border border-line p-3 text-[13px] leading-6">
+          <p>后台任务各窗口余额（次） · 1 分钟 <strong>{num(r.modelBudget.reserve.remainingBackground.minute)}</strong> · 1 小时 <strong>{num(r.modelBudget.reserve.remainingBackground.hour)}</strong> · 24 小时 <strong>{num(r.modelBudget.reserve.remainingBackground.day)}</strong></p>
+          <p>近 {r.modelBudget.reserve.recentHours} 小时内发表的资料自动分析预留每小时 {num(r.modelBudget.reserve.reserved.hour)} 次、每 24 小时 {num(r.modelBudget.reserve.reserved.day)} 次。预留计入总额度，新稿还可使用其他剩余额度。</p>
         </div>}
+        <div className="mb-4 text-[13px] leading-6">
+          {timing.state === "unreported" && <p>未提供模型额度数据。</p>}
+          {timing.state === "stopped" && <p>已停止调用默认模型。</p>}
+          {timing.state === "waiting" && <>
+            <p>{timing.sharedBlocked
+              ? <>总额度已用尽。{timing.sharedAt ? <>预计 <time dateTime={timing.sharedAt}>{budgetClock(timing.sharedAt)}</time> 有额度释放。</> : "释放时间待确认。"}</>
+              : "新稿仍有可用额度，后台任务已达到预留策略下的上限。"}</p>
+            <p>事件摘要、简报和旧稿等后台任务{timing.backgroundAt ? <>预计 <time dateTime={timing.backgroundAt}>{budgetClock(timing.backgroundAt)}</time> 有可用额度。</> : "的可用时间待确认。"}时间均为北京时间。实际处理还需等待调度和额度复核。</p>
+          </>}
+        </div>
         <DataTable dense rows={r.deferredEvents} rowKey={d=>`${d.queue}-${d.reason}-${d.service}`} empty="没有等待恢复的事件任务" columns={[
           {key:'queue',label:'任务',render:d=>d.queue==='events.digest'?'事件摘要':'资料归组'},
           {key:'reason',label:'等待原因',render:d=><Badge tone="warn">{d.reason==='budget'?'等待额度':'等待已有请求完成'}</Badge>},
