@@ -4,7 +4,7 @@
 import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import sharp from "sharp";
@@ -14,7 +14,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { forwardFeedbackToFeishu } from "@aihot/backend/notify/feishu";
 import { forwardPendingFeedback, submitFeedback } from "@aihot/backend/operations/feedback";
 import { pendingFeedbackUploadCleanup, reserveFeedback } from "@aihot/backend/operations/feedback-abuse";
-import { eraseFeedback } from "@aihot/backend/admin/feedback";
+import { eraseFeedback, feedbackScreenshot } from "@aihot/backend/admin/feedback";
 
 const T = tag();
 config.dataDir = mkdtempSync(path.join(tmpdir(), "aihot-feedback-"));
@@ -112,11 +112,11 @@ test("imported feedback that was never forwarded is not sent now", async () => {
 });
 
 /** Deletion is mocked at fetch: no real Supabase or Feishu request can leave these tests. */
-async function deletionFixture(run: (storage: { fails: boolean; present: boolean; deletes: number; configure(): void }) => Promise<void>) {
+async function deletionFixture(run: (storage: { fails: boolean; present: boolean; deletes: number; download?: () => Promise<Response>; configure(): void }) => Promise<void>) {
   const names = ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_UPLOADS_BUCKET", "FEEDBACK_STORAGE_MAX_BYTES", "FEISHU_INTERNAL_ENABLED"];
   const before = new Map(names.map(name => [name, process.env[name]]));
   const previousFetch = globalThis.fetch;
-  const storage = { fails: true, present: true, deletes: 0 };
+  const storage = { fails: true, present: true, deletes: 0, download: undefined as (() => Promise<Response>) | undefined };
   const configure = () => {
     process.env.SUPABASE_URL = "https://fixture-storage.invalid";
     process.env.SUPABASE_SERVICE_ROLE_KEY = "fixture-storage-secret";
@@ -125,7 +125,8 @@ async function deletionFixture(run: (storage: { fails: boolean; present: boolean
   globalThis.fetch = (async (input, init) => {
     const url = String(input instanceof Request ? input.url : input);
     if (url.startsWith("https://fixture-storage.invalid/")) {
-      assert.equal(init?.method, "DELETE", "the cache already contains the screenshot; only deletion reaches the fake store");
+      if (init?.method === "GET" && storage.download) return storage.download();
+      assert.equal(init?.method, "DELETE");
       assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-storage-secret");
       storage.deletes += 1;
       if (storage.fails) return Response.json({ error: "unavailable", message: "fixture deletion failed" }, { status: 503 });
@@ -264,5 +265,99 @@ test("administrator erasure retries a forwarded screenshot's pending durable ori
     assert.equal(done.screenshot_cleanup_key, null);
     assert.equal(done.screenshot_key, null);
     assert.ok(!existsSync(file) && !storage.present);
+  });
+});
+
+test("an admin can read the same screenshot locally and from storage without restoring a private disk cache", async () => {
+  await deletionFixture(async storage => {
+    const { id, file } = await submit();
+    const bytes = readFileSync(file);
+    const local = await feedbackScreenshot(id);
+    assert.deepEqual(local?.data, bytes);
+    assert.equal(local?.ext, path.extname(file).slice(1));
+    unlinkSync(file);
+    storage.configure();
+    storage.fails = false;
+    storage.download = async () => new Response(new Uint8Array(bytes));
+    assert.deepEqual(await feedbackScreenshot(id), local);
+    assert.equal(existsSync(file), false);
+    await eraseFeedback(id, "fixture erasure", "test");
+    assert.equal(await feedbackScreenshot(id), null);
+    assert.equal(await forwardFeedbackToFeishu(id), "disabled");
+    assert.equal(storage.present, false);
+  });
+});
+
+for (const viewer of ["admin", "forwarder"] as const) {
+  test(`an old ${viewer} download cannot restore an erased screenshot`, { timeout: 10_000 }, async () => {
+    await deletionFixture(async storage => {
+      const { id, file } = await submit();
+      const bytes = readFileSync(file);
+      unlinkSync(file);
+      storage.configure();
+      storage.fails = false;
+      const uploads = feishu.uploads;
+      let erased = false;
+      storage.download = async () => {
+        await eraseFeedback(id, "during download", "test");
+        erased = true;
+        return new Response(new Uint8Array(bytes));
+      };
+      if (viewer === "admin") assert.equal(await feedbackScreenshot(id), null);
+      else assert.equal(await forwardFeedbackToFeishu(id), "disabled");
+      assert.ok(erased && !storage.present && !existsSync(file));
+      assert.equal(feishu.uploads, uploads);
+      assert.equal(sentFor(id), undefined);
+      assert.deepEqual({ ...(await cleanupState(id)) }, {
+        screenshot_key: null, screenshot_cleanup_key: null, screenshot_bytes: 0, forwarded: false, forward_error: null,
+      });
+    });
+  });
+}
+
+for (const step of ["upload", "expired upload", "message failure"] as const) {
+  test(`an in-flight ${step} cannot reactivate forwarding after erasure`, { timeout: 10_000 }, async () => {
+    await deletionFixture(async () => {
+      const { id, file } = await submit();
+      if (step === "expired upload") await olderBy(id, "25 hours");
+      const previous = globalThis.fetch;
+      let erased = false;
+      globalThis.fetch = async (input, init) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (step === "message failure" ? url.includes("/im/v1/messages") : url.endsWith("/im/v1/images")) {
+          await eraseFeedback(id, "during forwarding", "test");
+          erased = true;
+          if (step !== "upload") return Response.json({ code: 99, msg: "fixture failure" });
+        }
+        return previous(input, init);
+      };
+      try {
+        if (step === "message failure") await assert.rejects(forwardFeedbackToFeishu(id), /fixture failure/);
+        else assert.equal(await forwardFeedbackToFeishu(id), "disabled");
+      } finally {
+        globalThis.fetch = previous;
+      }
+      assert.ok(erased && !existsSync(file));
+      assert.equal(await forwardFeedbackToFeishu(id), "disabled");
+      assert.equal(sentFor(id), undefined);
+      assert.deepEqual({ ...(await cleanupState(id)) }, {
+        screenshot_key: null, screenshot_cleanup_key: null, screenshot_bytes: 0, forwarded: false, forward_error: null,
+      });
+    });
+  });
+}
+
+test("legacy erasures with a stale retry marker cannot forward an internal note or crowd out pending feedback", async () => {
+  await deletionFixture(async () => {
+    const old = await sql<{ id: number }[]>`
+      INSERT INTO feedback (content, source_hash, note, forward_error, created_at)
+      SELECT '（已按要求删除）', ${`legacy:${T}`}, 'fixture note', 'pending', now() - interval '1 hour'
+      FROM generate_series(1, 20) RETURNING id`;
+    assert.equal(await forwardFeedbackToFeishu(old[0]!.id), "disabled");
+    const { id } = await submit();
+    await olderBy(id, "10 minutes");
+    await forwardPendingFeedback();
+    assert.ok(sentFor(id));
+    assert.equal(old.some(row => sentFor(row.id)), false);
   });
 });

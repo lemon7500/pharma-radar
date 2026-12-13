@@ -5,7 +5,7 @@ import { config } from "../config.ts";
 import { sql } from "../db.ts";
 import { audit } from "./auth.ts";
 import { Conflict } from "./sources.ts";
-import { removeDurableFile, restoreDurableFile } from "../operations/durable-files.ts";
+import { readFeedbackScreenshot, removeDurableFile } from "../operations/durable-files.ts";
 
 export const FEEDBACK_STATUSES = ["new", "triaged", "replied", "resolved", "spam"] as const;
 export type FeedbackStatus = (typeof FEEDBACK_STATUSES)[number];
@@ -59,11 +59,16 @@ function screenshotPath(key: string | null): string | null {
   return /^[\w.-]+$/.test(name) ? path.join(config.dataDir, "feedback-screenshots", name) : null;
 }
 
-export async function feedbackScreenshot(id: number): Promise<string | null> {
+export async function feedbackScreenshot(id: number): Promise<{ data: Buffer; ext: string } | null> {
   const [row] = await sql<{ screenshot_key: string | null }[]>`SELECT screenshot_key FROM feedback WHERE id = ${id}`;
-  const file = screenshotPath(row?.screenshot_key ?? null);
-  if (file) await restoreDurableFile(`feedback-screenshots/${path.basename(file)}`);
-  return file;
+  if (!row) return null;
+  const file = screenshotPath(row.screenshot_key);
+  if (!file) return null;
+  const data = await readFeedbackScreenshot(path.basename(file));
+  if (!data) return null;
+  // Erasure or forwarding can invalidate the original during local or remote I/O.
+  const [current] = await sql`SELECT 1 FROM feedback WHERE id = ${id} AND screenshot_key = ${row.screenshot_key}`;
+  return current ? { data, ext: path.extname(file).slice(1) } : null;
 }
 
 /** Removes the sender's material (text, email, page, screenshot) and keeps only the handling record. */
@@ -75,7 +80,7 @@ export async function eraseFeedback(id: number, reason: string, actor: string) {
   const storageKey = row.screenshot_cleanup_key ?? (file ? `feedback-screenshots/${path.basename(file)}` : null);
   if (storageKey) await removeDurableFile(storageKey, { requireRemote: row.screenshot_remote ?? config.environmentName === "production" });
   await sql.begin(async (tx) => {
-    await tx`UPDATE feedback SET content = '（已按要求删除）', email = NULL, page_url = NULL, screenshot_key = NULL, screenshot_cleanup_key = NULL, screenshot_bytes = 0, updated_at = now() WHERE id = ${id}`;
+    await tx`UPDATE feedback SET content = '（已按要求删除）', email = NULL, page_url = NULL, screenshot_key = NULL, screenshot_cleanup_key = NULL, screenshot_bytes = 0, forward_error = NULL, updated_at = now() WHERE id = ${id}`;
     await tx`DELETE FROM feedback_submission_receipts WHERE feedback_id = ${id}`;
   });
   await audit(actor, "feedback.erase", `feedback:${id}`, reason, null, null);
