@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 import { fetchJsonData, jsonListCandidates } from "./json-list.ts";
+import { materialBasis } from "../research/profile.ts";
 
 interface Window { from: string; to: string; query: string; cursor: string; read: number; hitCount: number; recentCursorHashes?: string[]; }
 const cursorHash = (cursor: string) => createHash("sha256").update(cursor).digest("hex");
@@ -37,6 +38,64 @@ function pageUrl(source: SourceRow, query: string, cursor: string): string {
   url.searchParams.delete("sort_date");
   for (const [key, value] of Object.entries({ query, cursorMark: cursor, pageSize: "15", format: "json", resultType: "core" })) url.searchParams.set(key, value);
   return url.toString();
+}
+
+/** The newest page and a fixed window can overlap. Fill gaps only within
+ * one unambiguous Europe PMC record. Check the entire group before filling
+ * anything: a sparse row must not bridge two conflicting identifiers. */
+function consolidatePages(candidates: Candidate[]): Candidate[] {
+  const byUrl = new Map<string, Candidate[]>();
+  const owners = new Map<string, Set<string>>();
+  for (const row of candidates) {
+    const group = byUrl.get(row.url) ?? [];
+    group.push(row);
+    byUrl.set(row.url, group);
+    const doi = row.bibliography?.doi;
+    if (doi) {
+      const urls = owners.get(doi) ?? new Set<string>();
+      urls.add(row.url);
+      owners.set(doi, urls);
+    }
+  }
+  const resolved = new Map<string, Candidate>();
+  for (const [url, rows] of byUrl) {
+    if (rows.length < 2) continue;
+    const record = /^https:\/\/europepmc\.org\/article\/(?:MED\/([1-9]\d{0,11})|PMC\/PMC[1-9]\d*|PPR\/PPR[1-9]\d*)$/.exec(url);
+    if (!record) continue;
+    const first = rows[0];
+    if (!first.title || rows.some(r => r.title !== first.title || !r.bibliography)) continue;
+    const bibs = rows.map(r => r.bibliography!);
+    if (record[1] && bibs.some(b => b.pmid !== record[1])) continue;
+    const doi = bibs.find(b => b.doi)?.doi ?? null;
+    const pmid = bibs.find(b => b.pmid)?.pmid ?? null;
+    if (doi && owners.get(doi)!.size > 1) continue;
+    if (bibs.some(b => (b.doi && b.doi !== doi) || (b.pmid && b.pmid !== pmid))) continue;
+    // Never splice two abstracts or combine a date with another row's precision.
+    // For competing nonempty values prefer the newest page, read first.
+    const dated = rows.find(r => r.publishedAt) ?? rows.find(r => r.bibliography!.publishedDate) ?? first;
+    const material = rows.find(r => materialBasis(r) === "abstract")
+      ?? rows.find(r => r.bodyText?.trim() || r.excerpt?.trim()) ?? first;
+    const authored = rows.find(r => r.bibliography!.authors.length) ?? first;
+    resolved.set(url, {
+      ...first,
+      publishedAt: dated.publishedAt, raw: dated.raw,
+      bodyText: material.bodyText, bodyStatus: material.bodyStatus, excerpt: material.excerpt,
+      author: authored.author,
+      bibliography: {
+        doi, pmid, authors: authored.bibliography!.authors, publishedDate: dated.bibliography!.publishedDate,
+        journal: bibs.find(b => b.journal)?.journal ?? null,
+        publicationTypes: bibs.find(b => b.publicationTypes.length)?.publicationTypes ?? [],
+        isPreprint: bibs.some(b => b.isPreprint),
+      },
+    });
+  }
+  // Preserve existing DOI ownership, ordering and conflict handling across URLs.
+  const unique = new Map<string, Candidate>();
+  for (const row of candidates) {
+    const record = resolved.get(row.url) ?? row;
+    unique.set(record.bibliography?.doi ?? record.url, record);
+  }
+  return [...unique.values()];
 }
 
 /** Three requests at most: newest page first, then saved fixed-date windows. The caller
@@ -102,7 +161,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     const window = state.windows[0]!;
     advance(window, await fetchPage(window.query, window.cursor, window.read));
   }
-  const unique = [...new Map(candidates.map(c => [c.bibliography?.doi ?? c.url, c])).values()];
+  const unique = consolidatePages(candidates);
   return { candidates: unique, cursor: state, detail: {
     provider: "europe-pmc", pages, pageSize: 15, read: seen, duplicates: candidates.length - unique.length,
     latestHitCount: latest.hitCount, truncated: state.windows.length > 0,

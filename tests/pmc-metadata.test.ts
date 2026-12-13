@@ -4,6 +4,8 @@ import { after, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { collectSource } from "@aihot/backend/sources/collect";
+import { fetchEuropePmc } from "@aihot/backend/sources/europe-pmc";
+import type { SourceRow } from "@aihot/backend/sources/types";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { loadItemDetail, exportMarkdown } from "@aihot/backend/publication/detail";
 import { loadPool } from "@aihot/backend/publication/pool";
@@ -12,13 +14,13 @@ import { overrideFields, setVisibility } from "@aihot/backend/admin/content";
 after(async () => { await stopBoss(); await closeDb(); });
 
 const original = "2025-01-21", corrected = "2025-01-05";
+const config = {
+  url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=drug%20AND%20FIRST_PDATE:[NOW-7DAYS%20TO%20NOW]",
+  itemsPath: "resultList.result", titlePaths: ["title"], urlTemplate: "https://europepmc.org/article/{source}/{id}",
+  summaryPaths: ["abstractText"], summaryIsBody: true, publishedAtPath: "firstPublicationDate",
+};
 async function source() {
   const sid = "pmc-" + tag();
-  const config = {
-    url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=drug%20AND%20FIRST_PDATE:[NOW-7DAYS%20TO%20NOW]",
-    itemsPath: "resultList.result", titlePaths: ["title"], urlTemplate: "https://europepmc.org/article/{source}/{id}",
-    summaryPaths: ["abstractText"], summaryIsBody: true, publishedAtPath: "firstPublicationDate",
-  };
   await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor)
     VALUES (${sid},${sid},'json_list','T1_5','editorial',${sql.json(config)},'{"initializedAt":"2025-01-01"}')`;
   return sid;
@@ -215,4 +217,126 @@ test("late responses cannot overwrite a newer successful refresh before cursor c
   const [s] = await sql`SELECT health,fail_count FROM sources WHERE id=${sid}`;
   assert.equal(s!.health, "ok");
   assert.equal(s!.fail_count, 0);
+});
+
+const listing: SourceRow = {
+  id: "pmc-pages", name: "PMC", kind: "json_list", tier: "T1_5", participation_mode: "editorial",
+  first_party: false, interval_minutes: 180, enabled: true, cursor: null, fail_count: 0, config,
+};
+const index = { source: "MED", id: "37105", doi: "10.1234/overlap", title: "Drug discovery in a synthetic study" };
+const paper = {
+  ...index, firstPublicationDate: original, authorString: "First Author", pubTypeList: { pubType: ["Preprint"] },
+  journalInfo: { journal: { title: "Fixture journal" } },
+  abstractText: "We examined drug discovery in a synthetic example. Results showed differences across the two computational methods tested in the study.",
+};
+function pages(...items: Record<string, unknown>[]) {
+  let n = 0;
+  return async () => {
+    assert.ok(n < items.length);
+    return { hitCount: items.length, resultList: { result: [items[n++]] }, nextCursorMark: n < items.length ? "p" + n : null };
+  };
+}
+const fetchPages = (...items: Record<string, unknown>[]) => fetchEuropePmc(listing, { read: pages(...items) });
+
+test("a sparse repeat cannot erase the abstract, date evidence or preprint status, in either order", async () => {
+  const expected = (await fetchPages(paper)).candidates;
+  for (const pair of [[paper, index], [index, paper]]) {
+    const result = await fetchPages(...pair);
+    assert.deepEqual(result.candidates, expected);
+    assert.equal(result.detail.duplicates, 1);
+    assert.equal(result.detail.read, 2);
+    assert.deepEqual(result.cursor.windows, []);
+  }
+});
+
+test("same record with an omitted DOI keeps one candidate and the available DOI", async () => {
+  const sparse = { ...index, doi: null };
+  for (const pair of [[paper, sparse], [sparse, paper]]) {
+    const result = await fetchPages(...pair);
+    assert.deepEqual(result.candidates, (await fetchPages(paper)).candidates);
+    assert.equal(result.detail.duplicates, 1);
+  }
+});
+
+test("complementary pages retain date provenance and one intact abstract, with conservative preprint status", async () => {
+  const text = { ...index, abstractText: paper.abstractText, pubTypeList: { pubType: ["Journal Article"] } };
+  const metadata = { ...paper, abstractText: "References: " + "10.1234/ref ".repeat(12) };
+  const [result] = (await fetchPages(text, metadata)).candidates;
+  const [reference] = (await fetchPages(paper)).candidates;
+  assert.deepEqual(result.raw, reference.raw);
+  assert.deepEqual(result.publishedAt, reference.publishedAt);
+  assert.equal(result.bodyText, text.abstractText);
+  assert.equal(result.excerpt, text.abstractText);
+  assert.equal(result.bibliography?.isPreprint, true);
+  assert.deepEqual(result.bibliography?.authors, ["First Author"]);
+  assert.equal(result.bibliography?.publishedDate, original);
+  assert.equal(result.bibliography?.journal, "Fixture journal");
+  const other = { ...paper, firstPublicationDate: corrected, abstractText: paper.abstractText + " Another rendering." };
+  assert.deepEqual((await fetchPages(paper, other)).candidates, [reference]);
+});
+
+test("no fields cross conflicting titles, record URLs or identifiers even through a sparse third row", async () => {
+  for (const other of [{ ...index, title: "Another study" }, { ...index, id: "37106" }, { ...index, pmid: "37106" }]) {
+    assert.deepEqual((await fetchPages(paper, other)).candidates, (await fetchPages(other)).candidates);
+  }
+  for (const other of [{ ...index, doi: "10.1234/other" }, { ...index, pmid: "37106" }]) {
+    const overlap = await fetchPages(paper, { ...index, doi: null, pmid: null }, other);
+    const middle = overlap.candidates.find(c => !c.bibliography?.doi)!;
+    assert.equal(middle.bodyText, null);
+    assert.equal(middle.bibliography?.isPreprint, false);
+    assert.equal(middle.publishedAt, null);
+  }
+  const mixed = await fetchPages(paper, { ...index, id: "37106" }, index);
+  assert.deepEqual(mixed.candidates, (await fetchPages(index)).candidates);
+});
+
+test("gap filling requires a canonical record URL and a consistent MED identifier", async () => {
+  for (const identity of [{ id: ".." }, { id: "a" }, { pmid: "991" }, { id: "PMC42", source: "OTHER" }]) {
+    const result = await fetchPages({ ...paper, ...identity }, { ...index, ...identity });
+    assert.deepEqual(result.candidates, (await fetchPages({ ...index, ...identity })).candidates);
+  }
+  for (const source of ["PMC", "PPR"]) {
+    const identity = { source, id: source + "42", doi: null };
+    const full = { ...paper, ...identity, pubTypeList: null };
+    const result = await fetchPages(full, { ...index, ...identity });
+    assert.deepEqual(result.candidates, (await fetchPages(full)).candidates);
+    assert.equal(result.candidates[0].bibliography?.isPreprint, source === "PPR");
+  }
+});
+
+test("latest and saved-window overlap keeps cursor progress in raw rows even for a single record", async () => {
+  const now = Date.parse("2026-01-08");
+  const saved = await fetchEuropePmc(listing, { now, read: pages(index, index, index, index, index, index) });
+  const before = structuredClone(saved.cursor);
+  const calls: string[] = [];
+  const result = await fetchEuropePmc({ ...listing, cursor: { europePmc: saved.cursor } }, {
+    now: now + 86_400_000, read: async url => {
+      const cursor = new URL(url).searchParams.get("cursorMark")!;
+      calls.push(cursor);
+      return { hitCount: 6, nextCursorMark: "p" + (3 + calls.length), resultList: { result: [cursor === "*" ? paper : index] } };
+    },
+  });
+  assert.deepEqual(calls, ["*", "p3", "p5"]);
+  assert.deepEqual(result.candidates, (await fetchPages(paper)).candidates);
+  assert.deepEqual([result.detail.duplicates, result.detail.read, result.detail.truncated], [2, 3, true]);
+  assert.equal(result.cursor.windows[0].read, 5);
+  assert.equal(result.cursor.windows[0].cursor, "p6");
+  assert.deepEqual(saved.cursor, before);
+});
+
+test("an overlapping page cannot suppress a supported correction or trigger new model work", async () => {
+  const { sid, id, update } = await fixture();
+  const before = await snapshot(id);
+  const sparse = { id: update.id, doi: update.doi, source: update.source, title: update.title };
+  const correctedPage = { ...update, pubTypeList: { pubType: ["Preprint"] } };
+  const result = await collectSource(sid, { europePmcRead: pages(correctedPage, sparse) });
+  assert.deepEqual([result.status, result.found, result.created, result.revised], ["ok", 1, 0, 0]);
+  const current = await snapshot(id);
+  assert.equal(current.shown.publishedDate, corrected);
+  assert.equal(current.shown.isPreprint, true);
+  for (const key of ["revision", "analysis_id", "processing_state", "first_public_at", "jobs", "receipts"]) {
+    assert.deepEqual(current[key], before[key], key);
+  }
+  assert.equal((await collectSource(sid, { europePmcRead: pages(sparse, correctedPage) })).status, "ok");
+  assert.deepEqual(await snapshot(id), current);
 });
