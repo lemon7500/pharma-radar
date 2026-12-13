@@ -345,13 +345,33 @@ test("share images keep detail metadata and access rules while conditional reads
     assert.ok(queries.every((q) => !/body_html|body_text|translations|fact_articles/.test(q)), "cards only load their public metadata");
   } finally { sql.options.debug = previous; }
   await sql`UPDATE publications SET visibility = 'summary-only' WHERE article_id = ${id}`;
-  assert.equal((await get(paths[0]![0]!, { "if-none-match": paths[0]![1]! })).status, 304, "summary-only pages keep the same allowed share summary");
+  const limited = JSON.parse((await get(`/api/site/items/${id}`)).body);
+  assert.equal(limited.readingMode, "summary-only");
+  assert.equal(limited.research, null);
+  assert.equal(limited.summary, d.summary);
+  assert.equal(limited.category, d.category);
+  const fallback = limited.category ? CATEGORY_LABELS[limited.category as keyof typeof CATEGORY_LABELS] : "AI 动态";
+  const limitedEtags = [
+    `"og-${ogEtag({ ...card, kicker: fallback, subtitle: limited.summary })}"`,
+    `"poster-${posterEtag({ ...poster, kicker: fallback, summary: limited.summary })}"`,
+  ];
+  assert.ok(paths.some(([, etag], i) => etag !== limitedEtags[i]), "the fixture exercises a changed share representation");
+  for (const [i, [path, old]] of paths.entries()) {
+    const expected = limitedEtags[i]!;
+    const prior = await get(path!, { "if-none-match": old! });
+    assert.equal(prior.status, old === expected ? 304 : 200);
+    assert.equal(prior.etag, expected);
+    const current = await get(path!, { "if-none-match": expected });
+    assert.equal(current.status, 304);
+    assert.equal(current.etag, expected);
+  }
+  const allEtags = [...paths, ...paths.map(([path], i) => [path, limitedEtags[i]])];
   try {
     await changeSourcePermission({ participation_mode: "isolated" });
-    for (const [path, etag] of paths) assert.equal((await get(path!, { "if-none-match": etag! })).status, 404, "cached share images cannot bypass current source isolation");
+    for (const [path, etag] of allEtags) assert.equal((await get(path!, { "if-none-match": etag! })).status, 404, "cached share images cannot bypass current source isolation");
   } finally { await changeSourcePermission({ participation_mode: "editorial" }); }
   await sql`UPDATE publications SET visibility = 'withdrawn' WHERE article_id = ${id}`;
-  for (const [path, etag] of paths) assert.equal((await get(path!, { "if-none-match": etag! })).status, 404, "cached ETags never bypass current visibility");
+  for (const [path, etag] of allEtags) assert.equal((await get(path!, { "if-none-match": etag! })).status, 404, "cached ETags never bypass current visibility");
 });
 
 test("minimal sync projection preserves snapshot fields, pagination bindings and ordered changes", async () => {

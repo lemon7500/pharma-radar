@@ -101,7 +101,8 @@ export function focusSupported(focus: string, quote: string, material: ResearchM
 export function outsidePharmacy(text: string): boolean {
   return nonPharmacyUse.test(text) && !explicitPharmacyTask(text);
 }
-const isSecondary = (b: Bibliography) => b.publicationTypes.some(t => /^(?:News|News In Brief|Research Highlight|News and Views|News & Views)$/i.test(t));
+export const isPublisherBriefType = (type: string) => /^(?:News|News In Brief|Research Highlight|News and Views|News & Views)$/i.test(type);
+const isSecondary = (b: Bibliography) => b.publicationTypes.some(isPublisherBriefType);
 export function baselineResearch(material: ResearchMaterial): ResearchProfile {
   const bibliography = normalizeBibliography(material.bibliography);
   const basis = materialBasis(material);
