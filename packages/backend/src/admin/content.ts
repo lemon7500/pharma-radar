@@ -102,7 +102,9 @@ async function overrideRow(id: string) {
  * search index through the one publication projection; ETags change with the content.
  */
 export async function setVisibility(id: string, input: { visibility: "public" | "summary-only" | "withdrawn"; reason: string; version: number }, actor: string) {
-  if (!input.reason?.trim()) throw new Error("reason is required");
+  if (typeof input?.reason !== "string" || !input.reason.trim()) throw Object.assign(new Error("reason is required"), { statusCode: 400 });
+  if (!["public", "summary-only", "withdrawn"].includes(input.visibility)) throw Object.assign(new Error("invalid visibility"), { statusCode: 400 });
+  if (!Number.isSafeInteger(input.version) || input.version < 0) throw Object.assign(new Error("version is required"), { statusCode: 400 });
   const before = await overrideRow(id);
   if (before.version !== input.version) throw new Conflict(STALE);
   // The version check and the write are one statement: of two tabs saving the same version, one wins.
@@ -123,7 +125,8 @@ export async function setVisibility(id: string, input: { visibility: "public" | 
 
 /** Marks a detail page for search indexing (sitemap, IndexNow, robots) or removes the mark. */
 export async function setSeoIndexed(id: string, input: { indexed: boolean; reason: string }, actor: string) {
-  if (!input.reason?.trim()) throw new Error("reason is required");
+  if (typeof input?.reason !== "string" || !input.reason.trim()) throw Object.assign(new Error("reason is required"), { statusCode: 400 });
+  if (typeof input.indexed !== "boolean") throw Object.assign(new Error("indexed must be boolean"), { statusCode: 400 });
   const [before] = await sql<{ seo_indexed_at: Date | null; indexable: boolean }[]>`SELECT seo_indexed_at, indexable FROM publications WHERE article_id = ${id}`;
   if (!before) return null;
   // Marking indexes the page; unmarking excludes it, so a selected page is not indexed again automatically.
