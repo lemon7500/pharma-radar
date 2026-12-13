@@ -97,6 +97,28 @@ test("publication date filters keep rows, totals and pages together immediately 
   await counts(41,0);
 });
 
+test("publication browsing keeps totals, today and an empty page current after visibility changes", async () => {
+  const token = "pool-browse-" + T;
+  const query = { channel: "all" as const, category: null, tag: token, timeBasis: "publication" as const };
+  const dated = await record(510, "2026-10-01", null, now);
+  const undated = await record(511, null, null, now);
+  await sql`UPDATE publications SET tags=ARRAY[${token}]::text[] WHERE article_id IN (${dated}, ${undated})`;
+  const first = await loadPool(query);
+  assert.equal(first.total, 2);
+  const empty = await loadPool({ ...query, now, page: 2 });
+  assert.deepEqual([empty.total, empty.todayCount, empty.items.length, empty.pageCount], [2, 1, 0, 1]);
+  assert.equal(empty.freshness, first.freshness);
+  await sql`UPDATE publications SET visibility='withdrawn' WHERE article_id=${dated}`;
+  const next = await loadPool(query);
+  assert.deepEqual(next.items.map(item => item.id), [undated]);
+  assert.equal(next.total, 1);
+  const hidden = await loadPool({ ...query, now });
+  assert.deepEqual([hidden.total, hidden.todayCount], [1, 0]);
+  await sql`UPDATE publications SET eligible=false WHERE article_id=${undated}`;
+  const none = await loadPool(query);
+  assert.deepEqual([none.total, none.todayCount, none.pageCount, none.items.length], [0, 0, 1, 0]);
+});
+
 test("bounded date scans cap after sorting, keeping both ends reachable in their own direction", async () => {
   const prefix = `pool-cap-${T}-`;
   const range = {channel:"all" as const, category:null, tag:prefix, timeBasis:"publication" as const,
@@ -120,6 +142,11 @@ test("bounded date scans cap after sorting, keeping both ends reachable in their
       assert.equal(last.items.length,40);
       assert.equal(first.items[0]!.id, prefix + (sort === "newest" ? "2001" : "0001"));
       assert.equal(last.items.at(-1)!.id, prefix + (sort === "newest" ? "0002" : "2000"));
+      const unbounded = await loadPool({ channel: "all", tag: prefix, category: null, timeBasis: "publication",
+        sort, page: 50, now: new Date("2017-01-07T18:00:00+08:00") });
+      assert.equal(unbounded.total, 2000);
+      assert.equal(unbounded.todayCount, 2001);
+      assert.deepEqual(unbounded.items.map(item => item.id), last.items.map(item => item.id));
     }
   } finally {
     await sql`DELETE FROM articles WHERE source_id=${S} AND starts_with(id,${prefix})`;
