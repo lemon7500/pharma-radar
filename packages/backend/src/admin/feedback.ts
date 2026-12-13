@@ -16,6 +16,7 @@ export async function listFeedback(f: { status?: string; q?: string; page?: numb
   const rows = await sql`
     SELECT fb.id, fb.content, fb.email, fb.page_url, split_part(fb.screenshot_key, ':', 1) AS screenshot, fb.source_hash, fb.status, fb.note,
            fb.forwarded_at, fb.forward_error, fb.created_at, fb.updated_at,
+           EXISTS (SELECT 1 FROM audit_log a WHERE a.subject = 'feedback:' || fb.id::text AND a.action = 'feedback.erase') AS erased,
            EXISTS (SELECT 1 FROM feedback_bans b WHERE b.source_hash = fb.source_hash) AS banned,
            (SELECT count(*)::int FROM feedback o WHERE o.source_hash = fb.source_hash) AS from_source
     FROM feedback fb
@@ -80,9 +81,14 @@ export async function eraseFeedback(id: number, reason: string, actor: string) {
   const storageKey = row.screenshot_cleanup_key ?? (file ? `feedback-screenshots/${path.basename(file)}` : null);
   if (storageKey) await removeDurableFile(storageKey, { requireRemote: row.screenshot_remote ?? config.environmentName === "production" });
   await sql.begin(async (tx) => {
+    // Serialize the final transition only. Never hold a row lock during object storage I/O.
+    await tx`SELECT id FROM feedback WHERE id = ${id} FOR UPDATE`;
+    const subject = `feedback:${id}`;
+    const [already] = await tx`SELECT 1 FROM audit_log WHERE subject = ${subject} AND action = 'feedback.erase' LIMIT 1`;
+    if (already) return;
     await tx`UPDATE feedback SET content = '（已按要求删除）', email = NULL, page_url = NULL, screenshot_key = NULL, screenshot_cleanup_key = NULL, screenshot_bytes = 0, forward_error = NULL, updated_at = now() WHERE id = ${id}`;
     await tx`DELETE FROM feedback_submission_receipts WHERE feedback_id = ${id}`;
+    await audit(actor, "feedback.erase", subject, reason, null, null, undefined, tx);
   });
-  await audit(actor, "feedback.erase", `feedback:${id}`, reason, null, null);
   return { erased: true };
 }
