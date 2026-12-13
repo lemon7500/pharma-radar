@@ -60,6 +60,9 @@ export interface MaterialResult {
   created: boolean;
   revised: boolean;
   backfill: boolean;
+  /** Refresh the public record even when the text has not changed. */
+  bibliographyChanged?: true;
+  bibliographyConflict?: true;
 }
 
 // Material first discovered more than this long after its source time is archived by source time,
@@ -137,13 +140,27 @@ export async function upsertMaterial(m: MaterialInput, db: Db = sql): Promise<Ma
 async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   let identityKey = identityKeyFor(m);
   const bibliography = normalizeBibliography(m.bibliography);
-  const hasBibliography = bibliographyPresent(bibliography);
+  const hasBibliography = bibliographyPresent(bibliography) || bibliography.isPreprint === true || bibliography.publicationTypes.length > 0;
+  let conflict = false;
+  // A PMC record initially keyed by DOI can be returned later without it. Match
+  // its exact owning URL before considering another DOI or inserting a new row.
+  if (m.bibliography && !m.identityKey) {
+    await db`SELECT pg_advisory_xact_lock(hashtext(${"research-url:" + m.url}))`;
+    const owners = await db<{ identity_key: string }[]>`SELECT identity_key FROM articles
+      WHERE url = ${m.url} ORDER BY (source_id = ${m.sourceId}) DESC, discovered_at, id LIMIT 2`;
+    if (owners[0]) identityKey = owners[0].identity_key;
+    conflict = owners.length > 1;
+  }
   if (bibliography.doi) {
     await db`SELECT pg_advisory_xact_lock(hashtext(${'research-doi:' + bibliography.doi}))`;
-    const [same] = await db<{ identity_key: string }[]>`SELECT identity_key FROM articles
-      WHERE identity_key = ${identityKey} OR bibliography->>'doi' = ${bibliography.doi}
-      ORDER BY discovered_at, id LIMIT 1`;
-    identityKey = same?.identity_key ?? `doi:${bibliography.doi}`;
+    const doiKey = `doi:${bibliography.doi}`;
+    const matches = await db<{ identity_key: string }[]>`SELECT identity_key FROM articles
+      WHERE identity_key IN (${identityKey}, ${doiKey}) OR bibliography->>'doi' = ${bibliography.doi}
+      ORDER BY (identity_key = ${identityKey}) DESC, discovered_at, id LIMIT 2`;
+    // Never attach a newly reported DOI to a second article or silently merge
+    // old links when the URL and the DOI already identify different records.
+    conflict ||= matches.length > 1;
+    identityKey = matches[0]?.identity_key ?? doiKey;
   }
   const discoveredAt = m.discoveredAt ?? new Date();
   const title = collapseWhitespace(m.title).slice(0, 1000) || m.url;
@@ -176,17 +193,37 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
     return { articleId: newId, created: true, revised: false, backfill: t.backfill };
   }
 
-  const [existing] = await db<{ id: string; source_id: string; revision: number; content_hash: string | null; backfill: boolean; title: string; body_text: string | null; excerpt: string | null; published_at:Date|null; raw:Record<string,unknown>|null }[]>`
-    SELECT id, source_id, revision, content_hash, backfill, title, body_text, excerpt, published_at, raw FROM articles WHERE identity_key = ${identityKey} FOR UPDATE`;
+  const [existing] = await db<{ id: string; source_id: string; revision: number; content_hash: string | null; backfill: boolean; title: string; body_text: string | null; excerpt: string | null; published_at:Date|null; raw:Record<string,unknown>|null; bibliography: Bibliography | null; url: string }[]>`
+    SELECT id, source_id, revision, content_hash, backfill, title, body_text, excerpt, published_at, raw, bibliography, url FROM articles WHERE identity_key = ${identityKey} FOR UPDATE`;
+  const unchanged: MaterialResult = { articleId: existing!.id, created: false, revised: false, backfill: existing!.backfill };
+  const prior = normalizeBibliography(existing!.bibliography);
+  if (conflict || (prior.pmid && bibliography.pmid && prior.pmid !== bibliography.pmid)
+      || (prior.doi && bibliography.doi && prior.doi !== bibliography.doi)
+      || (bibliography.doi && identityKey.startsWith("doi:") && identityKey !== "doi:" + bibliography.doi)) {
+    return { ...unchanged, bibliographyConflict: true };
+  }
   await db`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at, source_url)
            VALUES (${existing!.id}, ${m.sourceId}, ${m.via}, ${discoveredAt}, ${m.url}) ON CONFLICT (article_id, source_id, via) DO UPDATE SET source_url = coalesce(article_discoveries.source_url, EXCLUDED.source_url)`;
-  if (hasBibliography) await db`UPDATE articles SET bibliography = ${db.json(bibliography as never)}, research_enriched_at = NULL
-    WHERE id = ${existing!.id} AND bibliography IS DISTINCT FROM ${db.json(bibliography as never)}`;
-  const unchanged: MaterialResult = { articleId: existing!.id, created: false, revised: false, backfill: existing!.backfill };
   // Another source listing the same material (an aggregator, a translated mirror, a hot signal) is a
   // discovery only: its title and summary are its own rendering, and taking them made the article flip
   // between the two sources' versions on every fetch. Only the article's own source revises it.
   if (existing!.source_id !== m.sourceId) return unchanged;
+  if (m.bibliography && existing!.url !== m.url) return unchanged;
+  if (hasBibliography) {
+    const merged: Bibliography = {
+      doi: bibliography.doi ?? prior.doi,
+      pmid: bibliography.pmid ?? prior.pmid,
+      authors: bibliography.authors.length ? bibliography.authors : prior.authors,
+      journal: bibliography.journal ?? prior.journal,
+      publishedDate: bibliography.publishedDate ?? prior.publishedDate,
+      publicationTypes: bibliography.publicationTypes.length ? bibliography.publicationTypes : prior.publicationTypes,
+      isPreprint: prior.isPreprint === true || (bibliography.isPreprint ?? prior.isPreprint),
+    };
+    const value = db.json(merged as never);
+    const refreshed = await db`UPDATE articles SET bibliography = ${value}, research_enriched_at = NULL
+      WHERE id = ${existing!.id} AND bibliography IS DISTINCT FROM ${value}`;
+    if (refreshed.count) unchanged.bibliographyChanged = true;
+  }
   const sourceTime = storedSourcePublicationTime(rawRecord?.publicationTime, t.publishedAt);
   const existingTime = storedSourcePublicationTime(existing!.raw?.publicationTime, existing!.published_at);
   if (sourceTime && !(existingTime?.precision === "time" && sourceTime.precision === "day")) await db`UPDATE articles SET raw = jsonb_set(

@@ -198,8 +198,12 @@ export async function publishArticleTx(tx: Tx, articleId: string, options: Publi
 
   const f = override?.fields ?? {};
   const editorial = editorialResearchMaterial(f.researchMaterial);
+  const bibliography = normalizeBibliography(f.researchBibliography ?? article.bibliography);
+  // An older author correction can predate the source's preprint warning.
+  // Preserve the editorial fields and surface the warning even after manual selection.
+  if (article.bibliography?.isPreprint === true) bibliography.isPreprint = true;
   const material = effectiveResearchMaterial({ title: article.title, bodyText: article.body_text, excerpt: article.excerpt,
-    bibliography: normalizeBibliography(f.researchBibliography ?? article.bibliography), materialKind: article.research_material_kind ?? undefined }, editorial);
+    bibliography, materialKind: article.research_material_kind ?? undefined }, editorial);
   let research = withResearchMaterialSources(supportedStoredResearch(
     f.research ?? (article.research_revision === article.revision ? article.research_profile : null),
     f.research ? f.researchSupport : article.research_support,
