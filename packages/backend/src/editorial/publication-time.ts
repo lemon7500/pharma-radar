@@ -1,3 +1,4 @@
+import { parsePublicationInstant } from "@aihot/contracts/publication-time";
 import { beijingDate, isValidDate } from "@aihot/contracts/time";
 import type { Bibliography } from "@aihot/contracts/research";
 
@@ -24,10 +25,7 @@ export function parseSourcePublishedAt(value: unknown, unit?: string): Date | nu
     const day = `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}`;
     return isValidDate(day) ? new Date(day) : null;
   }
-  const calendar = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:$|[T\s])/.exec(text);
-  if (calendar && !isValidDate(`${calendar[1]}-${calendar[2]!.padStart(2, "0")}-${calendar[3]!.padStart(2, "0")}`)) return null;
-  const at = new Date(text);
-  return Number.isFinite(at.getTime()) ? at : null;
+  return parsePublicationInstant(text);
 }
 
 export function sourcePublicationTime(value: unknown, accepted: Date | null | undefined, unit?: string): SourcePublicationTime | null {

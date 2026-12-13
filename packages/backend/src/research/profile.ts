@@ -1,3 +1,4 @@
+import { parsePublicationInstant } from "@aihot/contracts/publication-time";
 import type { Bibliography, ResearchProfile, ResearchClaim } from "@aihot/contracts/research";
 import { RESEARCH_AREAS, RESEARCH_FOCI, DOCUMENT_TYPES, EVIDENCE_STAGES, SOURCE_ORIGINS, RESEARCH_CLAIMS } from "@aihot/contracts/research";
 import { collapseWhitespace } from "../lib/text.ts";
@@ -15,11 +16,11 @@ export function normalizeDoi(value: unknown): string | null {
 }
 export function normalizeBibliography(value: unknown): Bibliography {
   const v = record(value);
-  const date = string(v.publishedDate, 10);
-  const validDate = date && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) && new Date(date).toISOString().startsWith(date);
+  const rawDate = typeof v.publishedDate === "string" ? v.publishedDate.trim() : "";
+  const date = /^\d{4}-\d{2}-\d{2}(?:$|[Tt ])/.test(rawDate) && parsePublicationInstant(rawDate) ? rawDate.slice(0, 10) : null;
   return {
     doi: normalizeDoi(v.doi), pmid: typeof v.pmid === "string" && /^\d{1,12}$/.test(v.pmid) ? v.pmid : null,
-    authors: authorNames(v.authors), journal: string(v.journal, 300), publishedDate: validDate ? date : null,
+    authors: authorNames(v.authors), journal: string(v.journal, 300), publishedDate: date,
     publicationTypes: strings(v.publicationTypes, 10), isPreprint: typeof v.isPreprint === "boolean" ? v.isPreprint : null,
   };
 }
