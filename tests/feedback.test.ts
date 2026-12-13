@@ -14,7 +14,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { forwardFeedbackToFeishu } from "@aihot/backend/notify/feishu";
 import { forwardPendingFeedback, submitFeedback } from "@aihot/backend/operations/feedback";
 import { pendingFeedbackUploadCleanup, reserveFeedback } from "@aihot/backend/operations/feedback-abuse";
-import { eraseFeedback, feedbackScreenshot } from "@aihot/backend/admin/feedback";
+import { eraseFeedback, feedbackScreenshot, listFeedback } from "@aihot/backend/admin/feedback";
 
 const T = tag();
 config.dataDir = mkdtempSync(path.join(tmpdir(), "aihot-feedback-"));
@@ -359,5 +359,20 @@ test("legacy erasures with a stale retry marker cannot forward an internal note 
     await forwardPendingFeedback();
     assert.ok(sentFor(id));
     assert.equal(old.some(row => sentFor(row.id)), false);
+  });
+});
+
+test("only audited erasures show as erased and simultaneous deletes share one audit record", async () => {
+  await deletionFixture(async () => {
+    const marker = "（已按要求删除）";
+    const [entry] = await sql<{ id: number }[]>`
+      INSERT INTO feedback (content, source_hash) VALUES (${marker}, ${`literal:${T}`}) RETURNING id`;
+    const id = entry!.id;
+    const listed = async () => (await listFeedback({ q: marker })).rows.find(row => String(row.id) === String(id));
+    assert.equal((await listed())?.erased, false);
+    await Promise.all([eraseFeedback(id, "first", "test"), eraseFeedback(id, "second", "test")]);
+    assert.equal((await listed())?.erased, true);
+    const audits = await sql`SELECT 1 FROM audit_log WHERE subject = ${`feedback:${id}`} AND action = 'feedback.erase'`;
+    assert.equal(audits.length, 1);
   });
 });
