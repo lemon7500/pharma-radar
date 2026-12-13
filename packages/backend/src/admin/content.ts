@@ -2,8 +2,8 @@
 // chain: source → discoveries → revisions → model receipts → decisions → publication and sync
 // ledger → grouping → deliveries. Visibility changes and manual corrections go through editorial
 // overrides with a version check, are re-projected to every public exit, and are audited.
-import { z } from "zod";
-import { ARTICLE_ID_PATTERN, CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
+import { parseOverrideInput } from "./override-input.ts";
+import { ARTICLE_ID_PATTERN } from "@aihot/contracts/taxonomy";
 import { sql } from "../db.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { queueProcessing } from "../jobs/content.ts";
@@ -16,7 +16,7 @@ import { latestHotRanking } from "../events/hot-read.ts";
 import { audit } from "./auth.ts";
 import { Conflict } from "./sources.ts";
 import { normalizeBibliography, validateAdminResearch, validateStoredResearch } from "../research/profile.ts";
-import { EditorialResearchMaterialSchema, editorialResearchMaterial, effectiveResearchMaterial, withResearchMaterialSources } from "../research/editorial-material.ts";
+import { editorialResearchMaterial, effectiveResearchMaterial, withResearchMaterialSources } from "../research/editorial-material.ts";
 import { reconcileResearchDoi } from "../research/enrich.ts";
 
 async function republishResearchFamily(id:string) {
@@ -134,32 +134,13 @@ export async function setSeoIndexed(id: string, input: { indexed: boolean; reaso
   return published;
 }
 
-const FieldsSchema = z
-  .object({
-    title: z.string().min(1).max(300),
-    summary: z.string().max(2000),
-    reason: z.string().max(1000),
-    category: z.enum(CATEGORY_KEYS as unknown as [string, ...string[]]),
-    tags: z.array(z.string().max(60)).max(20),
-    relevance: z.enum(["pass", "block"]),
-    selected: z.boolean(),
-    silent: z.boolean(),
-    research: z.unknown(),
-    researchMaterial: EditorialResearchMaterialSchema.nullable(),
-    researchBibliography: z.object({
-      doi:z.string().nullable(), pmid:z.string().nullable(), authors:z.array(z.string().max(200)).max(50), journal:z.string().max(300).nullable(),
-      publishedDate:z.string().nullable(), publicationTypes:z.array(z.string().max(200)).max(10), isPreprint:z.boolean().nullable(),
-    }).strict(),
-  })
-  .partial()
-  .strict();
-
 /** Manual corrections win over model output; null clears a correction. */
 export async function overrideFields(id: string, input: { fields: unknown; clear?: string[]; reason: string; version: number }, actor: string) {
-  if (!input.reason?.trim()) throw new Error("reason is required");
-  const fields = FieldsSchema.parse(input.fields ?? {});
+  if (typeof input?.reason !== "string" || !input.reason.trim()) throw Object.assign(new Error("reason is required"), { statusCode: 400 });
+  if (!Number.isSafeInteger(input.version) || input.version < 0) throw Object.assign(new Error("version is required"), { statusCode: 400 });
   const before = await overrideRow(id);
   if (before.version !== input.version) throw new Conflict(STALE);
+  const fields = parseOverrideInput(input.fields, input.clear);
   const next: Record<string, unknown> = { ...before.fields, ...fields };
   if (fields.researchBibliography !== undefined) {
     const normalized = normalizeBibliography(fields.researchBibliography);
