@@ -116,6 +116,53 @@ test("processed pending and insufficient research keep their own material scope,
   assert.ok(!html.includes(INDEX_CONTENT_SUMMARY));
 });
 
+function renderOverview(summary: string, overrides: Partial<ResearchProfile> = {}) {
+  return render(createElement(ResearchDetail, { item: {
+    ...detail, contentStage: "processed", summary, body: null, research: { ...research, ...overrides },
+  } }));
+}
+
+test("a repeated overview stays accessible without hiding findings, limitations or navigation", () => {
+  const summary = "Old study results\n   Old study limitations";
+  const html = renderOverview(summary);
+  assert.match(html, /<details class="research-abstract [^"]*"><summary[^>]*>阅读概要<\/summary>/);
+  assert.ok(html.includes(`<p>${summary}</p></details>`));
+  const outside = html.replace(/<details class="research-abstract [\s\S]*?<\/details>/, "");
+  for (const key of ["results", "limitations"] as const) {
+    assert.ok(outside.includes(`id="research-${key}"`));
+    assert.ok(outside.includes(`href="#research-${key}"`));
+    assert.ok(outside.includes(`<p>${research.claims[key]}</p>`));
+  }
+  assert.ok(outside.includes("Old recommendation"));
+  assert.ok(outside.includes("导出笔记"));
+});
+
+test("a review can repeat its findings alone when limitations are absent", () => {
+  const claims = { ...research.claims, limitations: null };
+  const html = renderOverview("Old study results", { documentType: "review", clinicalPhase: null, claims });
+  assert.match(html, /<details class="research-abstract /);
+  assert.ok(html.includes('href="#research-results">综述要点</a>'));
+  assert.ok(html.includes('id="research-missing"'));
+  assert.ok(!html.includes('href="#research-limitations"'));
+});
+
+test("even small differences and separate editorial context keep the overview visible", () => {
+  const claims = { ...research.claims, results: "结果 10%", limitations: "尚待确认" };
+  for (const summary of ["结果 10%", "结果 11% 尚待确认", "结果 10% 尚待确认。", "结果 10% 已确认", "结果 10% 尚待确认 另有说明"]) {
+    const html = renderOverview(summary, { claims });
+    assert.ok(html.includes(`<section class="research-abstract"><h2>阅读概要</h2><p>${summary}</p>`));
+  }
+});
+
+test("unfinished and empty overviews never create a disclosure", () => {
+  for (const status of ["pending", "insufficient"] as const) {
+    assert.ok(!renderOverview("Old study results Old study limitations", { status }).includes("阅读概要"));
+  }
+  assert.ok(!renderOverview("").includes("阅读概要"));
+  assert.ok(renderOverview("Old study limitations", { claims: { ...research.claims, results: null } })
+    .includes('<section class="research-abstract">'));
+});
+
 test("review results use the same label in the note, the reading navigation and missing information", () => {
   for (const results of ["Review findings", null]) {
     const profile: ResearchProfile = { ...research, documentType: "review", clinicalPhase: null, claims: { ...research.claims, results } };
