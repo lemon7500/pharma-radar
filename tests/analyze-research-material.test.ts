@@ -450,3 +450,43 @@ test("backfill reads corrections committed while waiting for its article commit 
     } finally { await clearBackfillClaim(id); }
   }
 });
+
+test("backfill keeps the daily claim if the response is superseded in flight or before commit", async () => {
+  for (const phase of ["in-flight", "commit"]) {
+    const { id, marker } = await backfillFixture();
+    const [used] = await sql`SELECT count(*)::int AS n FROM articles WHERE research_backfill_attempted_at >= now()-interval '24 hours'`;
+    const hits = provider.hits();
+    const hold = holdStructure(marker), pending = runBackfill(id);
+    try {
+      await hold.entered.promise;
+      const { id: receiptId } = await backfillReceipt(id);
+      await sql.begin(async tx => {
+        await tx`SELECT 1 FROM articles WHERE id=${id} FOR UPDATE`;
+        if (phase === "commit") {
+          hold.release.open();
+          await waitFor(async () => (await backfillReceipt(id)).status === "received", "received before backfill commit");
+        }
+        // Simulate a replacement while the first consumer waits on the provider or the article.
+        const changed = await tx`UPDATE receipts SET attempts=2,status='received',response='{"new":true}'::jsonb
+          WHERE id=${receiptId} AND attempts=1 AND status=${phase === "commit" ? "received" : "pending"}`;
+        assert.equal(changed.count, 1);
+        await tx`INSERT INTO receipt_attempts (receipt_id,attempt,service,model,status)
+          SELECT receipt_id,2,service,model,'received' FROM receipt_attempts WHERE receipt_id=${receiptId} AND attempt=1`;
+      });
+      hold.release.open();
+      const result = await pending;
+      assert.deepEqual([result.processed, result.failed, result.deferred, result.remainingDailyCapacity], [0, 0, 1, 19 - used!.n]);
+      const row = await stored(id);
+      assert.ok(row.research_backfill_attempted_at);
+      assert.equal(row.research_profile, null);
+      assert.equal(row.research_enriched_at, null);
+      assert.equal((await backfillReceipt(id)).status, "received");
+      assert.equal((await runBackfill(id)).processed, 0);
+      assert.equal(provider.hits(), hits + 1);
+    } finally {
+      hold.release.open();
+      await pending.catch(() => {});
+      await clearBackfillClaim(id);
+    }
+  }
+});

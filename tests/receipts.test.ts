@@ -9,7 +9,7 @@ import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { chatJson, ModelOutputError } from "@aihot/backend/providers/llm";
 import { embeddingsAvailable } from "@aihot/backend/providers/embeddings";
-import { BudgetExceededError, completeReceipt, markStalePendingReceipts, paidRequest, ProviderRejectedError, ReceiptBusyError, ReceiptUnknownError, rejectReceivedResponse } from "@aihot/backend/providers/receipts";
+import { BudgetExceededError, completeReceipt, completeReceipts, markStalePendingReceipts, paidRequest, ProviderRejectedError, ReceiptBusyError, ReceiptSupersededError, ReceiptUnknownError, rejectReceivedResponse } from "@aihot/backend/providers/receipts";
 import { releaseReceipt, runsOverview } from "@aihot/backend/admin/runs";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss, getBoss } from "@aihot/backend/jobs/queue";
@@ -58,6 +58,11 @@ test("an answer already received is reused instead of bought again", async () =>
   assert.equal(first.reused, false);
   assert.equal(second.reused, true);
   assert.equal(second.receiptId, first.receiptId);
+  assert.equal(first.attempt, 1);
+  assert.equal(second.attempt, first.attempt);
+  await completeReceipt(sql, second);
+  assert.equal((await ask(subject)).reused, true);
+  assert.equal(provider.hits() - before, 1);
 });
 
 test("a missing outer brace is recovered and reused only after a normal provider finish", async () => {
@@ -146,7 +151,7 @@ test("long-lived unknown requests stay blocked through repeated recovery without
     await assert.rejects(releaseReceipt(id, invalid as never, "admin:1"), { statusCode: 400 });
   }
   await rejectReceivedResponse(id, "late validation", 1);
-  await completeReceipt(sql, id);
+  await assert.rejects(completeReceipt(sql, { receiptId: id, attempt: 1 }), ReceiptBusyError);
   const attempts = await sql`SELECT status, attempt FROM receipt_attempts WHERE receipt_id = ${id}`;
   assert.deepEqual([...attempts], [{ status: "unknown", attempt: 1 }]);
   assert.equal(sent, 1);
@@ -201,10 +206,10 @@ test("a superseded late success keeps attempt usage without replacing or deliver
     await markStalePendingReceipts();
     await releaseReceipt(row!.id, { billed: true, note: "reviewed", attempt: 1 }, "admin:1");
     const next = await paidRequest(req, async () => ({ response: { version: 2 }, requestId: "next" }));
-    await completeReceipt(sql, next.receiptId);
+    await completeReceipt(sql, next);
     return { response: { version: 1 }, requestId: "old", usage };
   });
-  await assert.rejects(old, ReceiptBusyError);
+  await assert.rejects(old, ReceiptSupersededError);
   const reused = await paidRequest(req, async () => assert.fail());
   assert.equal(reused.reused, true);
   assert.deepEqual(reused.response, { version: 2 });
@@ -224,6 +229,53 @@ test("a rejected old parse cannot discard a newer received answer", async () => 
   assert.equal(next.attempt, 2);
   await rejectReceivedResponse(reused.receiptId, "old validation", reused.attempt);
   assert.deepEqual(await paidRequest(req, async () => assert.fail()), { ...next, reused: true });
+});
+
+test("stale completion rolls back business writes and cannot complete a newer answer", async () => {
+  const req = { service: "invariant-unbudgeted", purpose: "invariant_test", identity: { key: tag() } };
+  const sibling = await paidRequest({ ...req, identity: { key: tag() } }, async () => ({ response: {} }));
+  const old = await paidRequest(req, async () => ({ response: { version: 1 } }));
+  const delayed = await paidRequest(req, async () => assert.fail());
+  await rejectReceivedResponse(old.receiptId, "unusable answer", old.attempt);
+  await assert.rejects(completeReceipt(sql, delayed), ReceiptSupersededError);
+  const next = await paidRequest(req, async () => ({ response: { version: 2 } }));
+  const sourceId = `stale-completion-${tag()}`;
+  await assert.rejects(sql.begin(async (tx) => {
+    await tx`INSERT INTO sources (id, name, kind) VALUES (${sourceId}, 'QA', 'rss')`;
+    await completeReceipts(tx, [delayed, sibling]);
+  }), ReceiptBusyError);
+  assert.equal((await sql`SELECT 1 FROM sources WHERE id = ${sourceId}`).length, 0);
+  const receipts = await sql`SELECT status, attempts, completed_at FROM receipts
+    WHERE id IN (${sibling.receiptId}, ${next.receiptId}) ORDER BY id`;
+  assert.deepEqual([...receipts], [
+    { status: "received", attempts: 1, completed_at: null },
+    { status: "received", attempts: 2, completed_at: null },
+  ]);
+  assert.deepEqual(await paidRequest(req, async () => assert.fail()), { ...next, reused: true });
+  await completeReceipt(sql, next);
+  await assert.rejects(completeReceipt(sql, delayed), ReceiptBusyError);
+  assert.deepEqual(await paidRequest(req, async () => assert.fail()), { ...next, reused: true });
+});
+
+test("independent consumers complete the same attempts idempotently in either order", async () => {
+  const make = () => ({ service: "invariant-unbudgeted", purpose: "invariant_test", identity: { key: tag() } });
+  const req = make();
+  const a = await paidRequest(req, async () => ({ response: { ok: true } }));
+  const b = await paidRequest(make(), async () => ({ response: {} }));
+  const copy = await paidRequest(req, async () => assert.fail());
+  await Promise.all([
+    sql.begin(tx => completeReceipts(tx, [a, b])),
+    sql.begin(tx => completeReceipts(tx, [b, copy])),
+  ]);
+  const check = async () => sql`SELECT status, attempts, completed_at, updated_at FROM receipts
+    WHERE id IN (${a.receiptId}, ${b.receiptId}) ORDER BY id`;
+  const done = await check();
+  assert.equal(done.length, 2);
+  assert.ok(done.every(r => r.status === "completed" && r.attempts === 1 && r.completed_at));
+  await completeReceipt(sql, copy);
+  assert.deepEqual([...(await check())], [...done]);
+  assert.deepEqual(await paidRequest(req, async () => assert.fail()), copy);
+  assert.equal((await sql`SELECT 1 FROM receipt_attempts WHERE receipt_id IN (${a.receiptId}, ${b.receiptId})`).length, 2);
 });
 
 async function stoppedArticle(purpose: string, needsBody = false) {

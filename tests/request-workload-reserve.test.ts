@@ -122,7 +122,7 @@ test("simultaneous classes remain under the original total cap as well as the ba
 
 test("completed and received responses replay before budget/classification checks and record no new attempts", async () => {
   const name = await service(4), fresh = await article(), first = request(name, fresh), second = request(name, fresh);
-  const a = await spend(first), b = await spend(second); await completeReceipt(sql, a.receiptId);
+  const a = await spend(first), b = await spend(second); await completeReceipt(sql, a);
   await sql`UPDATE articles SET published_at = now() - interval '1 year', revision = 2 WHERE id = ${fresh}`;
   await sql`UPDATE budgets SET per_day = 0 WHERE service = ${name}`;
   let callbacks = 0;

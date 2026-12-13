@@ -4,7 +4,7 @@
 import type { z } from "zod";
 import { config, credential } from "../config.ts";
 import { sha256 } from "../lib/ids.ts";
-import { completeReceipt, paidRequest, ProviderRejectedError, rejectReceivedResponse } from "./receipts.ts";
+import { type ReceiptRef, completeReceipts, paidRequest, ProviderRejectedError, rejectReceivedResponse } from "./receipts.ts";
 import { sql } from "../db.ts";
 
 export interface ModelSpec {
@@ -101,9 +101,8 @@ export interface ChatJsonOptions<S extends z.ZodType> {
   parse?: (content: string) => unknown;
 }
 
-export interface ChatJsonResult<T> {
+export interface ChatJsonResult<T> extends ReceiptRef {
   data: T;
-  receiptId: number;
   reused: boolean;
   model: string;
   usage: Record<string, unknown> | null;
@@ -258,9 +257,9 @@ export async function chatJson<S extends z.ZodType>(opts: ChatJsonOptions<S>): P
     await rejectReceivedResponse(receipt.receiptId, `unusable output: ${String(error).slice(0, 500)}`, receipt.attempt);
     throw new ModelOutputError(`Model ${opts.model} returned unusable output for ${opts.subject}: ${String(error).slice(0, 300)}`, receipt.receiptId);
   }
-  return { data: parsed, receiptId: receipt.receiptId, reused: receipt.reused, model: spec.key, usage: response.usage ?? null };
+  return { data: parsed, receiptId: receipt.receiptId, attempt: receipt.attempt, reused: receipt.reused, model: spec.key, usage: response.usage ?? null };
 }
 
-export async function markReceiptsCompleted(ids: number[]): Promise<void> {
-  for (const id of ids) await completeReceipt(sql, id);
+export async function markReceiptsCompleted(receipts: readonly ReceiptRef[]): Promise<void> {
+  await sql.begin((tx) => completeReceipts(tx, receipts));
 }
