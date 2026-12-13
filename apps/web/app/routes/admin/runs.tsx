@@ -28,7 +28,7 @@ interface Runs {
   queues: Array<{ name: string; state: string; n: number; oldest: string }>;
   failedJobs: Row[];
   lagging: Row[];
-  receipts: { counts: Record<string, number>; issues: Row[] };
+  receipts: { counts: Record<string, number>; unknownTotal?: number; issues: Row[] };
   deliveries: Row[];
   errors: Row[];
   retrying: { count: number; next: string | null };
@@ -44,6 +44,16 @@ export async function loader({ request }: Route.LoaderArgs) {
 export const meta: Route.MetaFunction = () => [{ title: `运行 · ${SITE.name} 后台` }];
 
 const STATE_LABEL: Record<string, string> = { created: "排队", retry: "等待重试", active: "执行中" };
+
+function attemptLabel(row: Row) {
+  return row.attempts > 0 ? `第 ${row.attempts} 次` : "次数未记录";
+}
+
+function attemptTime(value?: string | null) {
+  const time = value ? Date.parse(value) : NaN;
+  if (!Number.isFinite(time)) return "未记录";
+  return new Date(time + 8 * 3600_000).toISOString().slice(0, 23).replace("T", " ");
+}
 
 export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
   const refresh = useFetcher<typeof loader>();
@@ -72,6 +82,9 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
   const workerTone = batchState === 'finished' ? 'muted' : batchState === 'failed' ? 'bad' : worker?.alive ? 'ok' : 'bad';
   const workerLabel = batchState === 'finished' ? '上轮已结束' : batchState === 'failed' ? '上轮运行失败' : worker ? (worker.alive ? '运行中' : '心跳中断') : '无心跳';
   const failing = r.jobs.filter((j) => j.status === "failed");
+  const unknownInList = r.receipts.issues.filter((x) => x.status === "unknown").length;
+  const unknownTotal = r.receipts.unknownTotal ?? unknownInList;
+  const recentReceipts = Object.values(r.receipts.counts).reduce((a, b) => a + b, 0);
 
   return (
     <AdminPage title="运行" subtitle={<>任务、队列、信源延迟与需要人工核对的回执和投递。每 20 秒自动刷新 · 最近检查 {bj(r.checkedAt)}</>}>
@@ -83,7 +96,7 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
         />
         <Stat label="队列积压" value={num(queued)} tone={queued > 500 ? "warn" : undefined} hint="排队与等待重试" />
         <Stat label="失败的定时任务" value={num(failing.length)} tone={failing.length ? "bad" : "ok"} hint="最近一次运行失败" />
-        <Stat label="回执结果未知" value={num(r.receipts.issues.filter((x) => x.status === "unknown").length)} tone={r.receipts.issues.some((x) => x.status === "unknown") ? "bad" : "ok"} hint={`7 天 ${num(Object.values(r.receipts.counts).reduce((a, b) => a + b, 0))} 次付费请求`} />
+        <Stat label={r.receipts.unknownTotal == null ? "列表中结果未知" : "回执结果未知（全部）"} value={num(unknownTotal)} tone={unknownTotal ? "bad" : "ok"} hint={`近 7 天新建 ${num(recentReceipts)} 条回执`} />
         <Stat label="投递待核实" value={num(r.deliveries.filter((d) => d.status === "unknown").length)} tone={r.deliveries.some((d) => d.status === "unknown") ? "bad" : "ok"} />
       </div>
 
@@ -179,14 +192,19 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
       )}
 
       <div className="mt-5 grid gap-5 xl:grid-cols-2">
-        <Card title="需要核对的付费回执" right={<span>{Object.entries(r.receipts.counts).map(([k, v]) => `${k} ${v}`).join(" · ")}</span>} pad={false}>
+        <Card title="需要核对的付费回执" right={<span>最多显示 40 条，结果未知优先</span>} pad={false}>
+          <div className="px-4 py-2 text-xs leading-relaxed text-ink-3">
+            近 7 天新建的回执按当前状态统计 · {Object.entries(r.receipts.counts).map(([k, v]) => `${k} ${num(v)}`).join(" · ") || "无"}
+            <p>下表包括所有时段的未知回执、近 3 天更新的失败回执和等待超过 15 分钟的回执。</p>
+            {unknownTotal > unknownInList && <p className="text-amber">还有 {num(unknownTotal - unknownInList)} 条未知回执未显示。</p>}
+          </div>
           <DataTable
             dense
             rows={r.receipts.issues}
             rowKey={(x) => x.id}
             empty="没有待处理的回执"
             columns={[
-              { key: "id", label: "回执", render: (x) => <span className="num">#{x.id}</span> },
+              { key: "id", label: "回执", render: (x) => <span className="num whitespace-nowrap">#{x.id}<br />{attemptLabel(x)}</span> },
               { key: "s", label: "状态", render: (x) => <Badge tone={x.status === "unknown" ? "bad" : "warn"}>{x.status}</Badge> },
               { key: "w", label: "服务", render: (x) => <span className="whitespace-nowrap">{x.service}{x.model ? ` · ${x.model}` : ""}</span> },
               { key: "p", label: "用途", render: (x) => (x.subject && /^[\w-]{10,}$/.test(x.subject) && x.purpose.includes("analy") ? <Link className="text-accent" to={`/admin/content/${x.subject}`}>{x.purpose}</Link> : x.purpose) },
@@ -331,12 +349,19 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
       <ReasonDialog
         open={!!receipt}
         title={`核对回执 #${receipt?.id ?? ""}`}
-        description="结果未知的请求不会自动重发。请核对供应商账单，明确选择是否计费并填写说明。放行后重试可能再次计费。"
+        description="结果未知的请求不会自动重发。请核对供应商账单，无法确认时请取消并保持阻断。放行后重试可能再次计费。"
         confirmLabel="记录并放行"
         busy={pending === "release"}
         onClose={closeReceipt}
         onSubmit={async (note) => (billed === "true" || billed === "false") && (await run("POST", `/api/admin/receipts/${receipt!.id}/release`, { billed: billed === "true", note, attempt: receipt!.attempts }, { label: "release", success: "已放行" })) !== null}
       >
+        {receipt && (
+          <div className="break-words rounded-panel bg-bg-sunk p-3 text-[13px] leading-relaxed text-ink-2">
+            <p>{receipt.service}{receipt.model ? ` · ${receipt.model}` : ""} · {receipt.purpose}</p>
+            <p className="num">{attemptLabel(receipt)} · 本站记录时间（北京时间） {attemptTime(receipt.attempt_started_at)}</p>
+            <p>{receipt.has_request_id == null ? "供应商请求编号状态未知" : receipt.has_request_id ? "已记录供应商请求编号" : "未见供应商请求编号"}。历史补录的时间或编号可能来自更早的请求，不能据此判定计费。</p>
+          </div>
+        )}
         <Field label="供应商是否计费">
           <Select required value={billed} onChange={(e) => setBilled(e.target.value)}>
             <option value="" disabled>请选择核对结果</option>
