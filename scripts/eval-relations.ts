@@ -111,7 +111,7 @@ async function main() {
               temperature: 0,
               maxTokens: 400,
             });
-            await completeReceipt(sql, res.receiptId);
+            await completeReceipt(sql, res);
             return res;
           })();
           requests.set(user, request);

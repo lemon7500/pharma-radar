@@ -70,7 +70,7 @@ export async function composeStoryDigest(storyId: number, opts: { afterCorrectio
                title = CASE WHEN origin = 'manual' OR ${res.data.title} = '' THEN title ELSE ${res.data.title} END,
                version = ${version}, updated_at = now()
              WHERE id = ${storyId}`;
-    await completeReceipt(tx, res.receiptId);
+    await completeReceipt(tx, res);
   });
   return { updated: true, version };
 }

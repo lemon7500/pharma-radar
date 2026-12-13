@@ -9,7 +9,7 @@ import { modelFor } from "../editorial/models.ts";
 import { addDays, beijingDate, beijingMidnight, isoWeekLabel, isoWeekRange } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
 import { chatJson } from "../providers/llm.ts";
-import { completeReceipt } from "../providers/receipts.ts";
+import { completeReceipt, type ReceiptRef } from "../providers/receipts.ts";
 import { shutdownSignal } from "../jobs/queue.ts";
 
 export const REPORT_VERSION = promptVersion("report-daily-lead", "report-period");
@@ -117,10 +117,10 @@ async function writeLead(kind: string, key: string, entries: ReportEntry[], mode
     .map((h) => entries[Number(h) - 1])
     .filter((e): e is ReportEntry => !!e)
     .map((e) => e.itemId);
-  return { lead: { title: res.data.title, leadParagraph: res.data.leadParagraph }, highlights, receiptId: res.receiptId };
+  return { lead: { title: res.data.title, leadParagraph: res.data.leadParagraph }, highlights, receiptId: res.receiptId, attempt: res.attempt };
 }
 
-async function saveReport(kind: "daily" | "weekly" | "monthly", key: string, start: Date, end: Date, content: Record<string, unknown>, reason: string, model: string) {
+async function saveReport(kind: "daily" | "weekly" | "monthly", key: string, start: Date, end: Date, content: Record<string, unknown>, reason: string, model: string, receipt: ReceiptRef | null) {
   await sql.begin(async (tx) => {
     const [existing] = await tx<{ id: number; revision: number; content: unknown; generated_at: Date }[]>`
       SELECT id, revision, content, generated_at FROM reports WHERE kind = ${kind} AND key = ${key} FOR UPDATE`;
@@ -133,6 +133,7 @@ async function saveReport(kind: "daily" | "weekly" | "monthly", key: string, sta
       await tx`INSERT INTO reports (kind, key, window_start, window_end, content, generated_at, model, origin)
                VALUES (${kind}, ${key}, ${start}, ${end}, ${tx.json(content as never)}, now(), ${model}, 'model')`;
     }
+    if (receipt) await completeReceipt(tx, receipt);
   });
 }
 
@@ -175,8 +176,7 @@ export async function composeDaily(date: string, reason = "scheduled"): Promise<
     windowEnd: end.toISOString(),
     generator: { version: REPORT_VERSION, model, repeatsSuppressed: all.length - fresh.length },
   };
-  await saveReport("daily", date, start, end, content, reason, model);
-  if (lead) await completeReceipt(sql, lead.receiptId);
+  await saveReport("daily", date, start, end, content, reason, model, lead);
   return { key: date, entries: ordered.length };
 }
 
@@ -209,14 +209,14 @@ async function composePeriod(kind: "weekly" | "monthly", key: string, startDate:
   let themes: Array<{ heading: string; summary: string; storyRefs: ReportEntry[] }> = [];
   let headline = "";
   let overview = "";
-  let receiptId: number | null = null;
+  let receipt: ReceiptRef | null = null;
   const model = await modelFor("report");
   if (top.length) {
     const res = await chatJson({
       model, purpose: `report_${kind}`, subject: `report:${kind}:${key}`, promptVersion: REPORT_VERSION,
       ...periodPrompt(kind, startDate, endDateInclusive, top), schema: PeriodSchema, temperature: 0.3, maxTokens: 2500,
     });
-    receiptId = res.receiptId;
+    receipt = res;
     headline = res.data.headline.trim();
     overview = res.data.overview;
     // Stable research-stage sections; the model's overview does not choose navigation labels.
@@ -235,8 +235,7 @@ async function composePeriod(kind: "weekly" | "monthly", key: string, startDate:
     metrics: { totalStories: themes.reduce((n, t) => n + t.storyRefs.length, 0), selectedCount: all.length, reportsCovered: Number(dailyCount) },
     generator: { version: REPORT_VERSION, model },
   };
-  await saveReport(kind, key, start, end, content, reason, model);
-  if (receiptId) await completeReceipt(sql, receiptId);
+  await saveReport(kind, key, start, end, content, reason, model, receipt);
   return { key, entries: top.length };
 }
 

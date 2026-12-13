@@ -18,7 +18,7 @@ import { modelFor } from "../editorial/models.ts";
 import { sql, type Db } from "../db.ts";
 import { newShortId, newUuid, sha256 } from "../lib/ids.ts";
 import { chatJson } from "../providers/llm.ts";
-import { BudgetExceededError, ReceiptBusyError, completeReceipt } from "../providers/receipts.ts";
+import { BudgetExceededError, ReceiptBusyError, type ReceiptRef, completeReceipt, completeReceipts } from "../providers/receipts.ts";
 import { embeddingsAvailable, ensureEmbeddings } from "../providers/embeddings.ts";
 import { isHistorical, STALE_ON_DISCOVERY_MS } from "../content/materials.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
@@ -276,29 +276,29 @@ async function candidateViews(recalled: Recalled[]): Promise<CandidateView[]> {
 // Judgement
 // ---------------------------------------------------------------------------
 
-async function judgeBatch(articleId: string, query: ReportView, cands: CandidateView[]): Promise<{ verdicts: Map<number, Verdict>; receiptId: number }> {
+async function judgeBatch(articleId: string, query: ReportView, cands: CandidateView[]): Promise<{ verdicts: Map<number, Verdict> } & ReceiptRef> {
   const res = await chatJson({
     model: await modelFor("group"), purpose: "group_article", subject: `article:${articleId}`, promptVersion: RELATE_PROMPT_VERSION,
     system: BATCH_SYSTEM, user: batchUser(query, cands), schema: BatchSchema, temperature: 0, maxTokens: 200 + 90 * cands.length,
   });
-  return { verdicts: verdictsByFact(res.data.decisions, cands), receiptId: res.receiptId };
+  return { verdicts: verdictsByFact(res.data.decisions, cands), receiptId: res.receiptId, attempt: res.attempt };
 }
 
 /** The review model reads both reports on their own; a merge stands only when it agrees. */
-async function confirmMerge(articleId: string, query: ReportView, cand: CandidateView): Promise<{ relation: Relation; receiptId: number }> {
+async function confirmMerge(articleId: string, query: ReportView, cand: CandidateView): Promise<{ relation: Relation } & ReceiptRef> {
   const res = await chatJson({
     model: await modelFor("groupReview"), purpose: "group_review", subject: `article:${articleId}:fact:${cand.factId}`, promptVersion: RELATE_PROMPT_VERSION,
     system: PAIR_SYSTEM, user: pairUser(query, cand.report), schema: PairSchema, temperature: 0, maxTokens: 400,
   });
-  return { relation: res.data.relation, receiptId: res.receiptId };
+  return { relation: res.data.relation, receiptId: res.receiptId, attempt: res.attempt };
 }
 
-async function judgeSignal(articleId: string, query: ReportView, cands: CandidateView[]): Promise<{ verdicts: Map<number, Verdict>; receiptId: number }> {
+async function judgeSignal(articleId: string, query: ReportView, cands: CandidateView[]): Promise<{ verdicts: Map<number, Verdict> } & ReceiptRef> {
   const res = await chatJson({
     model: await modelFor("group"), purpose: "group_signal", subject: `article:${articleId}`, promptVersion: RELATE_PROMPT_VERSION,
     system: SIGNAL_SYSTEM, user: batchUser(query, cands, "帖子"), schema: SignalSchema, temperature: 0, maxTokens: 150 + 60 * cands.length,
   });
-  return { verdicts: verdictsByFact(res.data.decisions, cands), receiptId: res.receiptId };
+  return { verdicts: verdictsByFact(res.data.decisions, cands), receiptId: res.receiptId, attempt: res.attempt };
 }
 
 // ---------------------------------------------------------------------------
@@ -450,12 +450,12 @@ async function storyRoot(storyId: number): Promise<StoryRoot | null> {
   };
 }
 
-async function judgeStories(capability: "group" | "groupReview", a: StoryRoot, b: StoryRoot): Promise<{ relation: Relation; confidence: number; difference: string; receiptId: number }> {
+async function judgeStories(capability: "group" | "groupReview", a: StoryRoot, b: StoryRoot): Promise<{ relation: Relation; confidence: number; difference: string } & ReceiptRef> {
   const res = await chatJson({
     model: await modelFor(capability), purpose: capability === "group" ? "group_story" : "group_story_review", subject: `story:${a.storyId}:${b.storyId}`,
     promptVersion: RELATE_PROMPT_VERSION, system: PAIR_SYSTEM, user: pairUser(a.report, b.report), schema: PairSchema, temperature: 0, maxTokens: 400,
   });
-  return { relation: res.data.relation, confidence: res.data.confidence, difference: res.data.difference, receiptId: res.receiptId };
+  return { relation: res.data.relation, confidence: res.data.confidence, difference: res.data.difference, receiptId: res.receiptId, attempt: res.attempt };
 }
 
 async function liveStory(id: number): Promise<number | null> {
@@ -502,14 +502,14 @@ export async function consolidate(storyIds: number[], opts: { dryRun?: boolean }
   for (const other of others) {
     const base = { from: other.storyId, into: anchor.storyId, fromTitle: other.report.title, intoTitle: anchor.report.title };
     const first = await judgeStories("group", anchor, other);
-    await completeReceipt(sql, first.receiptId);
+    await completeReceipt(sql, first);
     if (!firmlyTied(first.relation, first.confidence)) {
       out.push({ ...base, merge: false, first: first.relation, second: null, difference: first.difference });
       continue;
     }
     // The review model reads the pair the other way round.
     const second = await judgeStories("groupReview", other, anchor);
-    await completeReceipt(sql, second.receiptId);
+    await completeReceipt(sql, second);
     const merge = firmlyTied(second.relation, second.confidence, STORY_REVIEW_MIN_CONFIDENCE);
     if (merge && !opts.dryRun) {
       await mergeStoryInto(other.storyId, anchor.storyId, `同一事件（${first.relation}，复核 ${second.relation}）：${other.report.title}｜${anchor.report.title}`, "grouping");
@@ -658,7 +658,7 @@ async function decide(articleId: string, opts: GroupOptions): Promise<GroupResul
   let storyId: number | null = null;
   let cands: CandidateView[] = [];
   let verdicts = new Map<number, Verdict>();
-  const receipts: number[] = [];
+  const receipts: ReceiptRef[] = [];
 
   if (sameUrl) {
     verdict = "same-url";
@@ -670,14 +670,14 @@ async function decide(articleId: string, opts: GroupOptions): Promise<GroupResul
       if (cands.length) {
         const judged = await judgeBatch(articleId, query, cands);
         verdicts = judged.verdicts;
-        receipts.push(judged.receiptId);
+        receipts.push(judged);
         for (const pick of sameOccurrence(cands, verdicts)) {
           if (pick.score >= CONFIRM_BELOW_COSINE) {
             factId = pick.factId;
             break;
           }
           const review = await confirmMerge(articleId, query, pick);
-          receipts.push(review.receiptId);
+          receipts.push(review);
           if (review.relation === "SAME_OCCURRENCE") {
             factId = pick.factId;
             break;
@@ -720,6 +720,7 @@ async function decide(articleId: string, opts: GroupOptions): Promise<GroupResul
     const late = await manualDecision(tx, articleId);
     if (late) {
       await tx`UPDATE articles SET grouped_at = coalesce(grouped_at, now()) WHERE id = ${articleId}`;
+      await completeReceipts(tx, receipts);
       return { manual: late, factId: null, storyId: null };
     }
     const story = storyId ?? (await createStory(tx, newTitle, observedAt));
@@ -728,11 +729,11 @@ async function decide(articleId: string, opts: GroupOptions): Promise<GroupResul
     const role = a.first_party && Number(hasPrimary?.n ?? 0) === 0 ? "primary" : "report";
     await tx`INSERT INTO fact_articles (fact_id, article_id, role, created_at) VALUES (${fact}, ${articleId}, ${role}, ${observedAt}) ON CONFLICT (fact_id, article_id) DO NOTHING`;
     await recordSignal(tx, story, articleId, source, "editorial", observedAt);
-    await recordDecision(tx, articleId, fact, story, verdict, decisionCandidates, receipts[0] ?? null);
+    await recordDecision(tx, articleId, fact, story, verdict, decisionCandidates, receipts[0]?.receiptId ?? null);
     await tx`UPDATE articles SET grouped_at = coalesce(grouped_at, now()) WHERE id = ${articleId}`;
+    await completeReceipts(tx, receipts);
     return { manual: null, factId: fact, storyId: story };
   });
-  for (const id of receipts) await completeReceipt(sql, id);
   await publishArticle(articleId);
   if (written.manual) return { verdict: "manual", factId: written.manual.factId };
   const result: GroupResult = { verdict, factId: written.factId!, storyId: written.storyId! };
@@ -855,10 +856,12 @@ async function groupSignal(a: ArticleRow, source: { id: string; signal_group_id:
   const cands = await candidateViews(recalled);
   if (cands.length === 0) return { verdict: "signal-unmatched" };
   const query: ReportView = { title: a.title, source: a.source_name, firstParty: false, at: observedAt, summary: a.body_text?.slice(0, 300) ?? null };
-  const { verdicts, receiptId } = await judgeSignal(a.id, query, cands);
-  const target = signalTarget(cands, verdicts);
-  if (target) await recordSignal(sql, target.storyId, a.id, source, "signal", observedAt);
-  await recordDecision(sql, a.id, target?.factId ?? null, target?.storyId ?? null, target ? "signal" : "signal-unmatched", asCandidates(verdicts), receiptId);
-  await completeReceipt(sql, receiptId);
+  const judged = await judgeSignal(a.id, query, cands);
+  const target = signalTarget(cands, judged.verdicts);
+  await sql.begin(async (tx) => {
+    if (target) await recordSignal(tx, target.storyId, a.id, source, "signal", observedAt);
+    await recordDecision(tx, a.id, target?.factId ?? null, target?.storyId ?? null, target ? "signal" : "signal-unmatched", asCandidates(judged.verdicts), judged.receiptId);
+    await completeReceipt(tx, judged);
+  });
   return target ? { verdict: "signal", storyId: target.storyId } : { verdict: "signal-unmatched" };
 }

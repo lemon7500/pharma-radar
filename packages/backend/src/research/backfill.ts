@@ -4,8 +4,7 @@ import { loadAnalyzeInput, buildMaterial } from "../editorial/input.ts";
 import { modelFor } from "../editorial/models.ts";
 import { promptText, promptVersion } from "../editorial/prompts.ts";
 import { chatJson } from "../providers/llm.ts";
-import { completeReceipt } from "../providers/receipts.ts";
-import { BudgetExceededError, ReceiptBusyError } from "../providers/receipts.ts";
+import { BudgetExceededError, completeReceipt, ReceiptBusyError, ReceiptSupersededError, type ReceiptRef } from "../providers/receipts.ts";
 import { readServiceBudget } from "../providers/budget.ts";
 import { audit } from "../admin/auth.ts";
 import { publishArticle } from "../publication/publish.ts";
@@ -51,14 +50,15 @@ export async function backfillResearch(options: { limit?: number; deadline?: num
       // Free material refresh does not reserve a daily model-processing slot.
       claimedAt = await claimResearchBackfillAt(row.id);
       if (!claimedAt) continue;
-      let profile = unchanged ? previous.research_profile : baseline.profile, support = unchanged ? previous.research_support || {} : baseline.support, rejections = unchanged ? previous.research_validation || {} : baseline.rejections, receiptId: number | null = null;
+      let profile = unchanged ? previous.research_profile : baseline.profile, support = unchanged ? previous.research_support || {} : baseline.support, rejections = unchanged ? previous.research_validation || {} : baseline.rejections;
+      let receipt: ReceiptRef | null = null;
       if (!unchanged && profile.status !== "insufficient" && process.env.MODEL_CALLS_ENABLED === "true") {
         const res = await chatJson({ model: await modelFor("structure"), purpose: "research_backfill", subject: `article:${row.id}@${input.revision}`,
           promptVersion: promptVersion("research-profile"), system: `${promptText("safety")}\n${promptText("rules-pharma")}\n${promptText("research-profile")}\n只返回 JSON 对象 {"research":研究结构对象}。`,
           user: buildMaterial(input), schema: z.object({ research: z.object({ areas:z.array(z.unknown()).max(8),foci:z.array(z.unknown()).max(8),evidenceStages:z.array(z.unknown()).max(8),claims:z.record(z.string(),z.unknown()) }).passthrough() }), temperature: 0.1, maxTokens: 3600,
         });
         ({ profile, support, rejections } = validateResearchExtraction(res.data.research, input));
-        receiptId = res.receiptId;
+        receipt = res;
       }
       await sql.begin(async tx => {
         const [current] = await tx`SELECT title,coalesce(research_abstract,body_text) AS "bodyText",excerpt,bibliography,research_material_kind AS "materialKind",revision FROM articles WHERE id=${row.id} FOR UPDATE`;
@@ -75,7 +75,7 @@ export async function backfillResearch(options: { limit?: number; deadline?: num
           research_validation=${tx.json(rejections)},research_checked_at=now()
           WHERE id = ${row.id} AND revision = ${input.revision} RETURNING id`;
         if (!stored.count) throw new Error("research material changed");
-        if (receiptId !== null) await completeReceipt(tx, receiptId);
+        if (receipt) await completeReceipt(tx, receipt);
       });
       const aliases = await reconcileResearchDoi(row.id);
       for (const id of new Set([row.id, ...aliases])) await publishArticle(id);
@@ -83,10 +83,13 @@ export async function backfillResearch(options: { limit?: number; deadline?: num
       consecutiveFailures = 0;
     } catch (error) {
       if (error instanceof BudgetExceededError || error instanceof ReceiptBusyError) {
-        const retryAt = error instanceof BudgetExceededError
-          ? (await readServiceBudget(error.service)).retryAt ?? new Date(Date.now()+3_600_000)
-          : new Date(Date.now()+60_000);
-        if (claimedAt) await releaseResearchBackfillClaim(row.id, claimedAt, retryAt);
+        // Only pre-admission deferrals are free. A superseded request still counts for 24 hours.
+        if (claimedAt && !(error instanceof ReceiptSupersededError)) {
+          const retryAt = error instanceof BudgetExceededError
+            ? (await readServiceBudget(error.service)).retryAt ?? new Date(Date.now()+3_600_000)
+            : new Date(Date.now()+60_000);
+          await releaseResearchBackfillClaim(row.id, claimedAt, retryAt);
+        }
         await publishArticle(row.id);
         waiting++;
         break;

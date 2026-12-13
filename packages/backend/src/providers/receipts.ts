@@ -5,7 +5,7 @@
 // 3. The raw response is saved before any business write; recovery reuses a received response.
 // 4. A request whose outcome is unknown (timeout after sending, crash mid-flight) is not re-sent by the
 //    caller. It stays blocked until an administrator checks billing and explicitly authorizes a retry.
-import { sql, type Db } from "../db.ts";
+import { sql, type Db, type Tx } from "../db.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { classifyRequestWorkload, readRequestReserve, readServiceBudget, type WorkloadClass } from "./budget.ts";
 
@@ -30,6 +30,8 @@ export class BackgroundReserveExceededError extends BudgetExceededError {
 }
 
 export class ReceiptBusyError extends Error {}
+/** The answer cannot be used but the request has already been made. */
+export class ReceiptSupersededError extends ReceiptBusyError {}
 
 export class ReceiptUnknownError extends Error {
   readonly receiptId: number;
@@ -75,9 +77,12 @@ export interface ReceiptRequest {
   attemptTag?: string;
 }
 
-export interface ReceiptResult {
+export interface ReceiptRef {
   receiptId: number;
   attempt: number;
+}
+
+export interface ReceiptResult extends ReceiptRef {
   response: unknown;
   reused: boolean;
 }
@@ -210,7 +215,7 @@ export async function paidRequest(req: ReceiptRequest, call: (context: ProviderC
       WHERE id = ${attemptId}`;
     return changed.count === 1;
   });
-  if (!accepted) throw new ReceiptBusyError(`Receipt ${receiptId} attempt superseded`);
+  if (!accepted) throw new ReceiptSupersededError(`Receipt ${receiptId} attempt superseded`);
   return { receiptId, attempt: claimed.attempt, response: outcome.response, reused: false };
 }
 
@@ -249,8 +254,19 @@ export async function markStalePendingReceipts(): Promise<number> {
   return marked;
 }
 
-export async function completeReceipt(db: Db, receiptId: number): Promise<void> {
-  await db`UPDATE receipts SET status = 'completed', completed_at = coalesce(completed_at, now()), updated_at = now() WHERE id = ${receiptId} AND status = 'received'`;
+/** Consume only the exact answer used by this business write. Completed answers remain reusable. */
+export async function completeReceipt(db: Db, { receiptId, attempt }: ReceiptRef): Promise<void> {
+  const changed = await db`UPDATE receipts SET status = 'completed', completed_at = coalesce(completed_at, now()), updated_at = now()
+    WHERE id = ${receiptId} AND attempts = ${attempt} AND status = 'received'`;
+  if (changed.count) return;
+  // A concurrent consumer may have completed the same answer while our UPDATE waited.
+  const [done] = await db`SELECT 1 FROM receipts WHERE id = ${receiptId} AND attempts = ${attempt} AND status = 'completed'`;
+  if (!done) throw new ReceiptSupersededError(`Receipt ${receiptId} answer no longer current`);
+}
+
+/** Keep a common lock order across consumers without changing the stored business order. */
+export async function completeReceipts(tx: Tx, receipts: readonly ReceiptRef[]): Promise<void> {
+  for (const receipt of [...receipts].sort((a, b) => a.receiptId - b.receiptId)) await completeReceipt(tx, receipt);
 }
 
 /** Marks a received response that could not be used (e.g. unparsable) so a fresh attempt can be made. */
