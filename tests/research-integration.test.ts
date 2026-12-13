@@ -111,6 +111,22 @@ test('preprints are never automatically selected; audited manual approval and cl
  await overrideFields(id,{fields:{selected:true},version:0,reason:'人工核对预印本研究与学习价值'},'test-editor');[p]=await sql`SELECT selected FROM publications WHERE article_id=${id}`;assert.equal(p!.selected,true);
  await overrideFields(id,{fields:{},clear:['selected'],version:1,reason:'取消人工精选'},'test-editor');[p]=await sql`SELECT selected FROM publications WHERE article_id=${id}`;assert.equal(p!.selected,false);
 });
+test('a source preprint flag blocks automated selection even after an older author correction',async()=>{
+ const id=await record(18);
+ await sql`UPDATE analyses SET selected=true WHERE article_id=${id}`;
+ await overrideFields(id,{fields:{researchBibliography:{...bib,doi:`10.1234/${T}-18`,authors:['Corrected Author'],isPreprint:false}},version:0,reason:'核对拼写'},'test-editor');
+ const selection=async()=> {
+  const [p]=await sql`SELECT selected, research FROM publications WHERE article_id=${id}`;
+  assert.deepEqual(p!.research.bibliography.authors,['Corrected Author']);
+  return [p!.selected,p!.research.bibliography.isPreprint];
+ };
+ assert.deepEqual(await selection(),[true,false]);
+ await sql`UPDATE articles SET bibliography=jsonb_set(bibliography,'{isPreprint}','true') WHERE id=${id}`;
+ await publishArticle(id);
+ assert.deepEqual(await selection(),[false,true]);
+ await overrideFields(id,{fields:{selected:true},version:1,reason:'已复核预印本'},'test-editor');
+ assert.deepEqual(await selection(),[true,true]);
+});
 test('Europe PMC cursor is committed after storage, including duplicate replay after a partial insert failure',async()=>{
  const sid=`pmc-${T}`,fn=`reject_pmc_${T}`,trigger=`reject_pmc_${T}`;
  const cursor={initializedAt:'2026-10-01',lastOkAt:'2026-10-01'};
@@ -123,6 +139,8 @@ test('Europe PMC cursor is committed after storage, including duplicate replay a
  await sql.unsafe(`CREATE TRIGGER ${trigger} BEFORE INSERT ON articles FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
  try {
   const failed=await collectSource(sid,{europePmcRead:read});assert.equal(failed.status,'failed');
+  assert.equal(failed.created,1);
+  assert.equal((await sql`SELECT new_count FROM fetch_runs WHERE source_id=${sid}`)[0]!.new_count,1);
   assert.equal(failed.error,'Europe PMC · 入库与排队失败');
   const [unchanged]=await sql`SELECT cursor FROM sources WHERE id=${sid}`;assert.deepEqual(unchanged!.cursor,cursor);
   const [partial]=await sql`SELECT count(*)::int AS n FROM articles WHERE source_id=${sid}`;assert.equal(partial!.n,1);

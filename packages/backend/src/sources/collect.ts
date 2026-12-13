@@ -4,7 +4,7 @@ import { sql, type Tx } from "../db.ts";
 import { identityKeyFor, upsertMaterial } from "../content/materials.ts";
 import { enqueue, ensureQueue, QUEUES } from "../jobs/queue.ts";
 import { queueProcessing } from "../jobs/content.ts";
-import { publishArticle } from "../publication/publish.ts";
+import { publishArticle, publishArticleTx } from "../publication/publish.ts";
 import { BudgetExceededError } from "../providers/receipts.ts";
 import { fetchRss } from "./rss.ts";
 import { allowed, fetchDetail, fetchWebList, type DetailNeed } from "./web-list.ts";
@@ -107,9 +107,27 @@ const DAY_MS = 86_400_000;
 /** A listing title that is no headline: a label that swallowed its summary, or a call to action. */
 const needsTitle = (title: string) => title.length > 100 || /^(read more|learn more|continue reading|more|阅读全文|阅读更多|查看详情|了解更多)$/i.test(title.trim());
 
-async function store(sourceId: string, candidates: Candidate[], backfill: string | null): Promise<{ created: number; revised: number }> {
-  let created = 0;
-  let revised = 0;
+interface PmcProgress {
+  runId: number;
+  cursor: SourceRow["cursor"];
+  conflicts: number;
+  created: number;
+  revised: number;
+}
+
+// Validate ownership after the response arrives. Lock only during a single
+// local write, never while waiting for Europe PMC. An older response cannot
+// replace a newer run's results before the final cursor comparison.
+async function checkProgress(tx: Tx, sourceId: string, progress: PmcProgress) {
+  const [owner] = await tx`SELECT 1 FROM sources
+    WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${progress.cursor ? tx.json(progress.cursor as never) : null}
+    FOR NO KEY UPDATE`;
+  if (!owner || (await tx`SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId}
+      AND id > ${progress.runId} LIMIT 1`).length) throw new FetchError("source collection superseded");
+}
+
+async function store(sourceId: string, candidates: Candidate[], backfill: string | null, pmc?: PmcProgress): Promise<{ created: number; revised: number }> {
+  const totals = pmc ?? { created: 0, revised: 0 };
   const seen = new Set<string>();
   for (const c of candidates) {
     const material = { ...c, sourceId, via: "fetch" as const, backfill };
@@ -118,18 +136,28 @@ async function store(sourceId: string, candidates: Candidate[], backfill: string
     const key = identityKeyFor(material);
     if (seen.has(key)) continue;
     seen.add(key);
-    const res = await upsertMaterial(material);
-    if (res.created) created += 1;
-    if (res.revised) revised += 1;
+    // Commit each bibliographic correction with its public projection. A
+    // failed projection must not turn the next cursor replay into a no-op.
+    const res = pmc ? await sql.begin(async tx => {
+      await checkProgress(tx, sourceId, pmc);
+      const result = await upsertMaterial(material, tx);
+      if (result.created || result.revised || result.bibliographyChanged) {
+        await publishArticleTx(tx, result.articleId);
+      }
+      return result;
+    }) : await upsertMaterial(material);
+    if (pmc && res.bibliographyConflict) pmc.conflicts++;
+    if (res.created) totals.created++;
+    if (res.revised) totals.revised++;
     // Extraction first when the source wants full text and none came with the listing, else analysis.
     if (res.created || res.revised) {
       // Free projection first: verified bibliographic indexes do not wait for a
       // paid analysis request. Other sources retain their existing admission gate.
-      await publishArticle(res.articleId);
+      if (!pmc) await publishArticle(res.articleId);
       await queueProcessing(res.articleId);
     }
   }
-  return { created, revised };
+  return { created: totals.created, revised: totals.revised };
 }
 
 export async function collectSource(sourceId: string, opts: { force?: boolean; europePmcRead?: (url: string) => Promise<Record<string, any>> } = {}): Promise<CollectResult> {
@@ -147,6 +175,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
   let revised = 0;
   let found = 0;
   let pmc = false;
+  let progress: PmcProgress | undefined;
   let phase: PmcPhase = "配置检查";
   let ordinal = 0;
   try {
@@ -249,13 +278,16 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     }
 
     phase = "入库与排队";
-    ({ created, revised } = await store(sourceId, candidates, firstImport ? "first-import" : null));
+    if (pmc) progress = { runId: run!.id, cursor: source.cursor, conflicts: 0, created: 0, revised: 0 };
+    ({ created, revised } = await store(sourceId, candidates, firstImport ? "first-import" : null, progress));
+    if (progress?.conflicts) detail = { ...detail, bibliographyConflicts: progress.conflicts };
     phase = "保存采集进度";
 
     if (firstImport) nextCursor.initializedAt = new Date().toISOString();
     nextCursor.lastOkAt = new Date().toISOString();
     // Store and queue outside the transaction. Only advance alongside the successful run receipt.
     await sql.begin(async tx => {
+      if (progress) await checkProgress(tx, sourceId, progress);
       const advanced = await tx`
         UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
           health = 'ok', cursor = ${tx.json(nextCursor as never)}, updated_at = now(),
@@ -270,6 +302,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     });
     return { sourceId, status: "ok", found, created, revised };
   } catch (error) {
+    if (progress) ({ created, revised } = progress);
     const budget = error instanceof BudgetExceededError;
     const message = pmc ? pmcFailure(error, phase, ordinal) : String(error instanceof Error ? error.message : error).slice(0, 1000);
     await sql`
@@ -279,8 +312,12 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
         health = CASE WHEN ${budget} THEN health WHEN fail_count + 1 >= 5 THEN 'failing' ELSE 'degraded' END,
         next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 ELSE LEAST(interval_minutes * (fail_count + 2), 360) END),
         updated_at = now()
-      WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}`;
-    await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created}, error = ${message} WHERE id = ${run!.id} AND status <> 'ok'`;
+      WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}
+        AND (NOT ${pmc} OR NOT EXISTS (SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId} AND id > ${run!.id}))`;
+    const conflictCount = progress?.conflicts;
+    await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created},
+      detail = coalesce(${conflictCount ? sql.json({ bibliographyConflicts: conflictCount }) : null}::jsonb, detail),
+      error = ${message} WHERE id = ${run!.id} AND status <> 'ok'`;
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
 }
