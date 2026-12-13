@@ -155,6 +155,34 @@ export async function loadPool(query: PoolQuery): Promise<PoolResponse> {
   const like = (col: ReturnType<typeof sql>, t: string) => sql`${col} LIKE ${"%" + t + "%"}`;
   const run = async (db: Db) => {
     if (!q) {
+      if (query.timeBasis === "publication" && !from && !to) {
+        // Publication dates require validating the original source clock. Do it
+        // once per eligible item and reuse the narrow result for paging and
+        // today's count. Keep the latter uncapped and hydrate only this page.
+        type LibraryRow = Omit<ItemRow, "id"> & {
+          id: string | null; total: number; today_count: number; updated_at: Date | null;
+        };
+        const result = await db<LibraryRow[]>`
+          WITH matches AS MATERIALIZED (
+            SELECT p.article_id, (${at}) AS order_at
+            FROM publications p WHERE ${listedCondition(now)} AND p.eligible ${filters}
+          ), page AS (
+            SELECT article_id, order_at FROM matches
+            ORDER BY order_at ${direction} NULLS LAST, article_id ${direction}
+            LIMIT ${POOL_PAGE_SIZE} OFFSET ${offset}
+          ), totals AS (
+            SELECT least(count(*), ${cap})::int AS total,
+              count(*) FILTER (WHERE order_at >= ${beijingMidnight(beijingDate(now))})::int AS today_count,
+              (SELECT max(p.updated_at) FROM publications p WHERE p.eligible) AS updated_at
+            FROM matches
+          )
+          SELECT hydrated.*, totals.* FROM totals LEFT JOIN LATERAL (
+            SELECT ${ITEM_COLUMNS}, page.order_at ${ITEM_FROM} JOIN page ON page.article_id = p.article_id
+          ) hydrated ON true ORDER BY hydrated.order_at ${direction} NULLS LAST, hydrated.id ${direction}`;
+        const rows = result.filter((r): r is LibraryRow & ItemRow => r.id !== null);
+        const { total, today_count, updated_at } = result[0]!;
+        return { rows, total, meta: { today_count, updated_at } };
+      }
       if (from || to) {
         // An editorial date correction can move an item between two warm ranges. Keep the
         // page and capped total in one snapshot, including when the requested page is empty.
@@ -237,9 +265,9 @@ export async function loadPool(query: PoolQuery): Promise<PoolResponse> {
     return { rows, total: Number(n) };
   };
 
-  const { rows, total } = q ? await withSearchCapacity(run) : await run(sql);
+  const { rows, total, meta: pageMeta } = q ? await withSearchCapacity(run) : await run(sql);
   const today = beijingDate(now);
-  const meta = one(await sql<{ today_count: number; updated_at: Date | null }[]>`
+  const meta = pageMeta ?? one(await sql<{ today_count: number; updated_at: Date | null }[]>`
     SELECT (SELECT count(*) FROM publications p
       WHERE ${listedCondition(now)} AND p.eligible AND (${at}) >= ${beijingMidnight(today)} ${filters}) AS today_count,
       (SELECT max(p.updated_at) FROM publications p WHERE p.eligible) AS updated_at`);
