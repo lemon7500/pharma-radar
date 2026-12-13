@@ -7,7 +7,7 @@ import type { SiteItemDetail } from "@aihot/contracts/site";
 import { loadOr404 } from "../lib/api.server";
 import { breadcrumbLd, pageMeta, siteUrl, titled } from "../lib/seo";
 import { fullDateTime, relativeTime } from "../lib/format";
-import { markRead } from "../lib/local-state";
+import { recordRead } from "../lib/local-state";
 import { SelectedBadge } from "../components/ui/Badge";
 import { ScoreLabel } from "../components/ui/Score";
 import { PillTabs } from "../components/ui/Tabs";
@@ -117,7 +117,7 @@ export default function ItemPage() {
     const frame = requestAnimationFrame(() => restoreRetryAnchor());
     return () => cancelAnimationFrame(frame);
   }, [item.id]);
-  return item.channel === "x" ? <LegacyItemPage /> : <ResearchDetail item={item} />;
+  return item.channel === "x" ? <LegacyItemPage key={item.id} /> : <ResearchDetail key={item.id} item={item} />;
 }
 
 function LegacyItemPage() {
@@ -128,7 +128,11 @@ function LegacyItemPage() {
   const [posterRequested, setPosterRequested] = useState(false);
   const [posterOpen, setPosterOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  useEffect(() => { if (!markRead(item.id)) setToast("浏览器存储已满或不可用，已读状态未能保存。"); }, [item.id]);
+  useEffect(() => {
+    let active = true;
+    void recordRead(item.id).then(saved => { if (active && !saved) setToast("已读状态暂未保存。"); });
+    return () => { active = false; };
+  }, [item.id]);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 1600);

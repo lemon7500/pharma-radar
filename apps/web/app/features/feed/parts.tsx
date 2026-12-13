@@ -5,7 +5,7 @@ import type { FeedItemSummary, MediaView } from "@aihot/contracts/site";
 import { IconBookmark } from "../../components/icons";
 import { SourceAvatar } from "../../components/ui/SourceAvatar";
 import { Lightbox } from "../../components/ui/Lightbox";
-import { STARRED_LIMIT, toggleStar, useIsStarred } from "../../lib/local-state";
+import { STARRED_LIMIT, saveStar, useIsStarred } from "../../lib/local-state";
 
 /** "IT之家（RSS）" or, for X, avatar + display name + @handle. */
 export function SourceLine({ item, avatarSize = 16, className = "" }: { item: Pick<FeedItemSummary, "source" | "x" | "channel">; avatarSize?: number; className?: string }) {
@@ -57,22 +57,28 @@ export function StarButton({ item, size = 26, className = "" }: { item: Pick<Fee
   const starred = useIsStarred(item.id);
   const [pulse, setPulse] = useState(0);
   const [saveError, setSaveError] = useState<"limit" | "storage" | null>(null);
+  const [saving, setSaving] = useState(false);
   const on = starred;
   return (
     <><button
       type="button"
       aria-pressed={on}
+      aria-busy={saving}
+      aria-disabled={saving}
       aria-label={on ? "取消收藏" : "收藏"}
       title={on ? "取消收藏" : "收藏"}
-      onClick={(e) => {
+      onClick={async (e) => {
         e.preventDefault();
         e.stopPropagation();
-        const added = toggleStar({
+        if (saving) return;
+        setSaving(true);
+        const added = await saveStar({
           id: item.id, title: item.title, summary: item.summary, sourceName: item.source.name,
           publishedAt: item.publishedAt, score: item.score, aiSelected: item.selected,
           ...(item.publicationTime?.precision === "day" ? {publishedDate:item.publicationTime.date} : {}),
           ...(item.publicationTime ? {publicationTime:item.publicationTime} : {}),
         }, !on);
+        setSaving(false);
         setSaveError(added === "limit" ? "limit" : added === null ? "storage" : null);
         if (added === true) setPulse((p) => p + 1);
       }}
