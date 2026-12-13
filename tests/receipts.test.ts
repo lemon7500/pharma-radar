@@ -1,5 +1,5 @@
 // Paid requests: an answer already received is reused, every request actually sent counts against the
-// budget (retries of one logical request included), a lost answer is bought again at most once, and the
+// budget (retries of one logical request included), unknown outcomes wait for explicit billing review, and the
 // valve stops calls before they are sent.
 import { stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
@@ -9,8 +9,8 @@ import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { chatJson, ModelOutputError } from "@aihot/backend/providers/llm";
 import { embeddingsAvailable } from "@aihot/backend/providers/embeddings";
-import { BudgetExceededError, paidRequest, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
-import { autoReleaseUnknownReceipts, releaseReceipt, runsOverview } from "@aihot/backend/admin/runs";
+import { BudgetExceededError, completeReceipt, markStalePendingReceipts, paidRequest, ProviderRejectedError, ReceiptBusyError, ReceiptUnknownError, rejectReceivedResponse } from "@aihot/backend/providers/receipts";
+import { releaseReceipt, runsOverview } from "@aihot/backend/admin/runs";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss, getBoss } from "@aihot/backend/jobs/queue";
 
@@ -130,33 +130,87 @@ test("with the valve off nothing is sent", async () => {
   }
 });
 
-test("an unknown outcome is released automatically once, so a lost answer costs at most one repeat", async () => {
-  // A service without a budget row: the budget tests above may have used up deepseek's.
+test("long-lived unknown requests stay blocked through repeated recovery without consuming budget", async () => {
   const req = { service: "invariant-unbudgeted", purpose: "invariant_test", subject: `lost-${tag()}`, identity: { lost: tag() } };
   let sent = 0;
-  const lost = () => {
-    sent += 1;
-    return Promise.reject(new Error("socket hang up after sending"));
-  };
-  const status = async () => (await sql<{ status: string }[]>`SELECT status FROM receipts WHERE subject = ${req.subject}`)[0]!.status;
-  const age = () => sql`UPDATE receipts SET updated_at = now() - interval '31 minutes' WHERE subject = ${req.subject}`;
-
-  await assert.rejects(paidRequest(req, lost));
-  assert.equal(await status(), "unknown");
-  await autoReleaseUnknownReceipts();
-  assert.equal(await status(), "unknown", "not within half an hour");
-
-  await age();
-  await autoReleaseUnknownReceipts();
-  assert.equal(await status(), "failed");
-  await assert.rejects(paidRequest(req, lost));
-  assert.equal(sent, 2, "one repeat after the release");
-
-  await age();
-  await autoReleaseUnknownReceipts();
-  assert.equal(await status(), "unknown", "a second loss waits for the admin");
+  const lost = async () => { sent++; throw new Error("lost after sending"); };
+  await assert.rejects(paidRequest(req, lost), /lost after sending/);
+  const [row] = await sql<{ id: number }[]>`SELECT id FROM receipts WHERE subject = ${req.subject}`;
+  const id = row!.id;
+  await sql`UPDATE receipts SET updated_at = now() - interval '90 days' WHERE id = ${id}`;
+  for (let i = 0; i < 3; i++) {
+    await markStalePendingReceipts();
+    await assert.rejects(paidRequest(req, lost), ReceiptUnknownError);
+  }
+  for (const invalid of [{ note: "bill" }, { billed: "false", note: "bill" }, { billed: true, note: "   " }, { billed: false, note: 1 }]) {
+    await assert.rejects(releaseReceipt(id, invalid as never, "admin:1"), { statusCode: 400 });
+  }
+  await rejectReceivedResponse(id, "late validation");
+  await completeReceipt(sql, id);
+  const attempts = await sql`SELECT status, attempt FROM receipt_attempts WHERE receipt_id = ${id}`;
+  assert.deepEqual([...attempts], [{ status: "unknown", attempt: 1 }]);
+  assert.equal(sent, 1);
+  assert.equal((await sql`SELECT id FROM audit_log WHERE subject = ${`receipt:${id}`}`).length, 0);
+  await releaseReceipt(id, { billed: true, note: "provider checked", attempt: 1 }, "admin:1");
+  await assert.rejects(paidRequest(req, lost), /lost after sending/);
+  await assert.rejects(releaseReceipt(id, { billed: true, note: "old review", attempt: 1 }, "admin:1"), /刷新/);
   await assert.rejects(paidRequest(req, lost), ReceiptUnknownError);
   assert.equal(sent, 2);
+  const [log] = await sql`SELECT reason, after FROM audit_log WHERE subject = ${`receipt:${id}`} AND action='receipt.release'`;
+  assert.equal(log!.reason, "provider checked");
+  assert.deepEqual(log!.after, { status: "failed", billed: true, requeued: false });
+});
+
+test("stale in-flight work remains blocked after a late rejection, while known failures still retry", async () => {
+  const req = { service: "invariant-unbudgeted", purpose: "invariant_test", subject: `stale-${tag()}`, identity: { key: tag() } };
+  const reject = async () => { throw new ProviderRejectedError("known rejection", 503, true); };
+  let stale = 0;
+  await assert.rejects(paidRequest(req, async () => {
+    await sql`UPDATE receipts SET updated_at = now() - interval '1 hour' WHERE subject = ${req.subject}`;
+    stale = await markStalePendingReceipts();
+    return reject();
+  }), ProviderRejectedError);
+  assert.ok(stale >= 1);
+  await markStalePendingReceipts();
+  await assert.rejects(paidRequest(req, reject), ReceiptUnknownError);
+  const other = { ...req, identity: { key: tag() } };
+  await assert.rejects(paidRequest(other, reject), ProviderRejectedError);
+  assert.equal((await paidRequest(other, async () => ({ response: {} }))).reused, false);
+});
+
+test("concurrent recovery marks one attempt once and a same-attempt late success is reused", async () => {
+  const req = { service: "invariant-unbudgeted", purpose: "invariant_test", subject: `late-${tag()}`, identity: { key: tag() } };
+  const result = await paidRequest(req, async () => {
+    await sql`UPDATE receipts SET updated_at = now() - interval '1 hour' WHERE subject = ${req.subject}`;
+    const counts = await Promise.all([markStalePendingReceipts(), markStalePendingReceipts()]);
+    assert.equal(counts[0] + counts[1], 1);
+    await assert.rejects(paidRequest(req, async () => assert.fail()), ReceiptUnknownError);
+    return { response: { ok: true } };
+  });
+  const reused = await paidRequest(req, async () => assert.fail());
+  assert.deepEqual(reused, { ...result, reused: true });
+  const [row] = await sql`SELECT status, attempts, error FROM receipts WHERE id = ${result.receiptId}`;
+  assert.deepEqual(row, { status: "received", attempts: 1, error: null });
+});
+
+test("a superseded late success keeps attempt usage without replacing or delivering the newer answer", async () => {
+  const req = { service: "invariant-unbudgeted", purpose: "invariant_test", subject: `late-${tag()}`, identity: { key: tag() } };
+  const old = paidRequest(req, async () => {
+    const [row] = await sql`UPDATE receipts SET updated_at = now() - interval '1 hour' WHERE subject = ${req.subject} RETURNING id`;
+    await markStalePendingReceipts();
+    await releaseReceipt(row!.id, { billed: true, note: "reviewed", attempt: 1 }, "admin:1");
+    const next = await paidRequest(req, async () => ({ response: { version: 2 }, requestId: "next" }));
+    await completeReceipt(sql, next.receiptId);
+    return { response: { version: 1 }, requestId: "old", usage };
+  });
+  await assert.rejects(old, ReceiptBusyError);
+  const reused = await paidRequest(req, async () => assert.fail());
+  assert.equal(reused.reused, true);
+  assert.deepEqual(reused.response, { version: 2 });
+  const [row] = await sql`SELECT status, attempts, request_id FROM receipts WHERE id = ${reused.receiptId}`;
+  assert.deepEqual(row, { status: "completed", attempts: 2, request_id: "next" });
+  const [first] = await sql`SELECT request_id, usage FROM receipt_attempts WHERE receipt_id = ${reused.receiptId} AND attempt = 1`;
+  assert.deepEqual(first, { request_id: "old", usage });
 });
 
 async function stoppedArticle(purpose: string, needsBody = false) {
@@ -174,14 +228,22 @@ async function stoppedArticle(purpose: string, needsBody = false) {
   return { articleId, receiptId: receipt!.id };
 }
 
-test("automatic release requeues the failed articles of all five analysis steps", async () => {
+test("only audited manual release requeues the failed articles of all five analysis steps", async () => {
   const ids: string[] = [];
   for (const purpose of ["prefilter_article", "score_article", "understand_article", "summarize_article", "structure_article"]) {
     const { articleId, receiptId } = await stoppedArticle(purpose);
     ids.push(articleId);
     await sql`UPDATE receipts SET updated_at = now() - interval '31 minutes' WHERE id = ${receiptId}`;
+    await markStalePendingReceipts();
+    assert.equal((await sql`SELECT id FROM pgboss.job WHERE data->>'articleId' = ${articleId}`).length, 0);
+    const review = { billed: false, note: "provider checked" };
+    assert.equal((await releaseReceipt(receiptId, review, "admin:1"))?.requeued, true);
+    await assert.rejects(releaseReceipt(receiptId, review, "admin:1"), /刷新/);
+    const logs = await sql`SELECT actor, after FROM audit_log WHERE action='receipt.release' AND subject=${`receipt:${receiptId}`}`;
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0]!.actor, "admin:1");
+    assert.deepEqual(logs[0]!.after, { status: "failed", billed: false, requeued: true });
   }
-  assert.deepEqual(await autoReleaseUnknownReceipts(), { released: 5, requeued: 5 });
   const rows = await sql<{ state: string; attempts: number; retry: Date | null; error: string | null }[]>`
     SELECT processing_state AS state, processing_attempts AS attempts, processing_retry_at AS retry, processing_error AS error
     FROM articles WHERE id = ANY(${ids}::text[])`;
@@ -189,7 +251,6 @@ test("automatic release requeues the failed articles of all five analysis steps"
   for (const row of rows) assert.deepEqual(row, { state: "new", attempts: 0, retry: null, error: null });
   const jobs = await sql`SELECT id FROM pgboss.job WHERE name = 'content.analyze' AND data->>'articleId' = ANY(${ids}::text[])`;
   assert.equal(jobs.length, ids.length, "each article has a real processing job");
-  assert.deepEqual(await autoReleaseUnknownReceipts(), { released: 0, requeued: 0 }, "a released receipt is not queued twice");
 });
 
 test("manual release resumes pending body reads and leaves unrelated article work alone", async () => {

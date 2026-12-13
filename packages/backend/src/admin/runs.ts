@@ -119,59 +119,33 @@ const ARTICLE_STEPS = new Set([
   "body_fallback", "x_article",
 ]);
 
-/**
- * A receipt whose outcome is unknown is not re-sent by the request that lost it. Releasing it marks it
- * failed, so the next attempt calls again; an article that stopped on it goes straight back to
- * processing (one action, not two). Only an unknown receipt is released, once.
- */
-async function release(id: number, error: string, actor: string, note: string, billed: boolean | null) {
-  const [before] = await sql<{ subject: string | null; purpose: string }[]>`
-    UPDATE receipts SET status = 'failed', error = ${error}, updated_at = now() WHERE id = ${id} AND status = 'unknown' RETURNING subject, purpose`;
-  if (!before) return null;
-  await sql`UPDATE receipt_attempts SET status = 'failed', error = ${error} WHERE receipt_id = ${id} AND status = 'unknown'`;
-  const article = ARTICLE_STEPS.has(before.purpose) ? /^article:([^@:#]+)/.exec(before.subject ?? "")?.[1] : undefined;
-  let requeued = false;
-  if (article) {
-    const [a] = await sql`UPDATE articles SET processing_state = 'new', processing_attempts = 0, processing_retry_at = NULL, processing_error = NULL
-                          WHERE id = ${article} AND processing_state = 'failed' RETURNING id`;
-    if (a) requeued = !!(await queueProcessing(article));
+/** Only the authenticated runs action may release an unknown payment after checking the bill. */
+export async function releaseReceipt(id: number, input: { billed: boolean; note: string; attempt?: number }, actor: string) {
+  if (typeof input?.billed !== "boolean" || typeof input.note !== "string" || !input.note.trim()) {
+    throw Object.assign(new Error("请先核对供应商账单，选择是否计费并填写说明"), { statusCode: 400 });
   }
-  await audit(actor, "receipt.release", `receipt:${id}`, note, { status: "unknown" }, { status: "failed", billed, requeued });
-  return { id, status: "failed", subject: before.subject, purpose: before.purpose, requeued };
-}
-
-/** Admin, after checking the provider's console: records whether it was billed and releases it. */
-export async function releaseReceipt(id: number, input: { billed: boolean; note: string }, actor: string) {
-  if (!input.note?.trim()) throw new Error("note is required");
-  const [row] = await sql<{ status: string }[]>`SELECT status FROM receipts WHERE id = ${id}`;
-  if (!row) return null;
-  if (row.status !== "unknown") throw new Conflict("只有结果未知的回执需要人工核对");
-  const error = `人工核对：${input.billed ? "供应商已计费但结果未取回" : "供应商未计费"}。${input.note}`;
-  return release(id, error, actor, input.note, input.billed);
-}
-
-const AUTO_RELEASE_AFTER_MS = 30 * 60_000;
-const AUTO_RELEASE_NOTE = "自动放行：结果未知超过 30 分钟，未核对是否计费";
-
-/**
- * Every 10 minutes (ops.recover): unknown receipts older than half an hour are released
- * without checking the provider's bill. A lost answer costs at most one repeat: a request released this
- * way once and unknown again stays for the admin (the daily ops digest lists it).
- */
-export async function autoReleaseUnknownReceipts(now = Date.now()) {
-  const rows = await sql<{ id: number }[]>`
-    SELECT r.id FROM receipts r
-    WHERE r.status = 'unknown' AND r.updated_at < ${new Date(now - AUTO_RELEASE_AFTER_MS)}
-      AND NOT EXISTS (SELECT 1 FROM receipt_attempts a WHERE a.receipt_id = r.id AND a.error LIKE ${AUTO_RELEASE_NOTE + "%"})
-    ORDER BY r.id LIMIT 200`;
-  let released = 0;
-  let requeued = 0;
-  for (const r of rows) {
-    const done = await release(r.id, AUTO_RELEASE_NOTE, "ops.recover", "结果未知，自动放行一次", null);
-    if (done) released += 1;
-    if (done?.requeued) requeued += 1;
-  }
-  return { released, requeued };
+  const note = input.note.trim();
+  const error = `人工核对：${input.billed ? "供应商已计费但结果未取回" : "供应商未计费"}。${note}`;
+  return sql.begin(async (tx) => {
+    const [before] = await tx<{ status: string; attempts: number; subject: string | null; purpose: string }[]>`
+      SELECT status, attempts, subject, purpose FROM receipts WHERE id = ${id} FOR UPDATE`;
+    if (!before) return null;
+    if (before.status !== "unknown" || (input.attempt !== undefined && input.attempt !== before.attempts)) {
+      throw new Conflict("回执状态或请求次数已变更，请刷新后重新核对");
+    }
+    await tx`UPDATE receipts SET status = 'failed', error = ${error}, updated_at = now() WHERE id = ${id}`;
+    await tx`UPDATE receipt_attempts SET status = 'failed', error = ${error} WHERE receipt_id = ${id} AND status = 'unknown' AND attempt = ${before.attempts}`;
+    const article = ARTICLE_STEPS.has(before.purpose) ? /^article:([^@:#]+)/.exec(before.subject ?? "")?.[1] : undefined;
+    let requeued = false;
+    if (article) {
+      const [a] = await tx`UPDATE articles SET processing_state = 'new', processing_attempts = 0, processing_retry_at = NULL, processing_error = NULL
+                            WHERE id = ${article} AND processing_state = 'failed' RETURNING id`;
+      if (a) requeued = !!(await queueProcessing(article, { db: tx }));
+    }
+    await audit(actor, "receipt.release", `receipt:${id}`, note, { status: "unknown", attempt: before.attempts },
+      { status: "failed", billed: input.billed, requeued }, undefined, tx);
+    return { id, status: "failed", subject: before.subject, purpose: before.purpose, requeued };
+  });
 }
 
 /** Failed articles (one failure group, or all of the last 30 days) back into processing. */

@@ -16,7 +16,6 @@ import { catchUpReports } from "@aihot/backend/reports/compose";
 import { beat, startHeartbeat } from "@aihot/backend/operations/heartbeat";
 import { dailyRetention } from "@aihot/backend/operations/retention";
 import { cleanupFeedbackUploads, pendingFeedbackUploadCleanup } from "@aihot/backend/operations/feedback-abuse";
-import { autoReleaseUnknownReceipts } from "@aihot/backend/admin/runs";
 import { markStalePendingReceipts } from "@aihot/backend/providers/receipts";
 import { backfillResearch } from "@aihot/backend/research/backfill";
 import { readServiceBudget } from "@aihot/backend/providers/budget";
@@ -80,7 +79,7 @@ try {
     await cleanupFeedbackUploads();
     return { checked: true, cleanupPending: await pendingFeedbackUploadCleanup() };
   });
-  await recordRun("batch.recover", async()=>({stale:await markStalePendingReceipts(),released:await autoReleaseUnknownReceipts()}));
+  await recordRun("batch.recover", async()=>({stale:await markStalePendingReceipts()}));
   if (process.env.COLLECT_ENABLED !== "false") await recordRun("sources.schedule",scheduleDueSources);
   await recordRun("content.sweep",sweepUnprocessed);
   // Queue priorities only apply within one queue. Register model-consuming event handlers
