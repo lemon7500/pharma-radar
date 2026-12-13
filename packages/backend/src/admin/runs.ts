@@ -130,7 +130,8 @@ export async function releaseReceipt(id: number, input: { billed: boolean; note:
     const [before] = await tx<{ status: string; attempts: number; subject: string | null; purpose: string }[]>`
       SELECT status, attempts, subject, purpose FROM receipts WHERE id = ${id} FOR UPDATE`;
     if (!before) return null;
-    if (before.status !== "unknown" || (input.attempt !== undefined && input.attempt !== before.attempts)) {
+    // Older clients did not send an attempt number. They can only review a first attempt.
+    if (before.status !== "unknown" || (input.attempt === undefined ? before.attempts !== 1 : input.attempt !== before.attempts)) {
       throw new Conflict("回执状态或请求次数已变更，请刷新后重新核对");
     }
     await tx`UPDATE receipts SET status = 'failed', error = ${error}, updated_at = now() WHERE id = ${id}`;

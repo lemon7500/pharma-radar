@@ -145,7 +145,7 @@ test("long-lived unknown requests stay blocked through repeated recovery without
   for (const invalid of [{ note: "bill" }, { billed: "false", note: "bill" }, { billed: true, note: "   " }, { billed: false, note: 1 }]) {
     await assert.rejects(releaseReceipt(id, invalid as never, "admin:1"), { statusCode: 400 });
   }
-  await rejectReceivedResponse(id, "late validation");
+  await rejectReceivedResponse(id, "late validation", 1);
   await completeReceipt(sql, id);
   const attempts = await sql`SELECT status, attempt FROM receipt_attempts WHERE receipt_id = ${id}`;
   assert.deepEqual([...attempts], [{ status: "unknown", attempt: 1 }]);
@@ -153,6 +153,7 @@ test("long-lived unknown requests stay blocked through repeated recovery without
   assert.equal((await sql`SELECT id FROM audit_log WHERE subject = ${`receipt:${id}`}`).length, 0);
   await releaseReceipt(id, { billed: true, note: "provider checked", attempt: 1 }, "admin:1");
   await assert.rejects(paidRequest(req, lost), /lost after sending/);
+  await assert.rejects(releaseReceipt(id, { billed: false, note: "stale client" }, "admin:1"), { code: "conflict" });
   await assert.rejects(releaseReceipt(id, { billed: true, note: "old review", attempt: 1 }, "admin:1"), /刷新/);
   await assert.rejects(paidRequest(req, lost), ReceiptUnknownError);
   assert.equal(sent, 2);
@@ -213,6 +214,18 @@ test("a superseded late success keeps attempt usage without replacing or deliver
   assert.deepEqual(first, { request_id: "old", usage });
 });
 
+test("a rejected old parse cannot discard a newer received answer", async () => {
+  const req = { service: "invariant-unbudgeted", purpose: "invariant_test", identity: { key: tag() } };
+  const old = await paidRequest(req, async () => ({ response: { version: 1 } }));
+  const reused = await paidRequest(req, async () => assert.fail());
+  assert.equal(reused.attempt, 1);
+  await rejectReceivedResponse(old.receiptId, "bad output", old.attempt);
+  const next = await paidRequest(req, async () => ({ response: { version: 2 } }));
+  assert.equal(next.attempt, 2);
+  await rejectReceivedResponse(reused.receiptId, "old validation", reused.attempt);
+  assert.deepEqual(await paidRequest(req, async () => assert.fail()), { ...next, reused: true });
+});
+
 async function stoppedArticle(purpose: string, needsBody = false) {
   const key = tag();
   const sourceId = `recovery-${key}`;
@@ -227,6 +240,19 @@ async function stoppedArticle(purpose: string, needsBody = false) {
   const [receipt] = await sql<{ id: number }[]>`SELECT id FROM receipts WHERE subject = ${subject}`;
   return { articleId, receiptId: receipt!.id };
 }
+
+test("an audit write failure rolls back the release, article update and processing job", async () => {
+  const { articleId, receiptId } = await stoppedArticle("structure_article");
+  // A missing audit actor violates the database constraint after queue insertion.
+  await assert.rejects(releaseReceipt(receiptId, { billed: true, note: "checked", attempt: 1 }, null as never), { code: "23502" });
+  const [receipt] = await sql`SELECT r.status, a.status AS attempt_status FROM receipts r
+    JOIN receipt_attempts a ON a.receipt_id = r.id WHERE r.id = ${receiptId}`;
+  assert.deepEqual(receipt, { status: "unknown", attempt_status: "unknown" });
+  const [article] = await sql`SELECT processing_state, processing_attempts FROM articles WHERE id = ${articleId}`;
+  assert.deepEqual(article, { processing_state: "failed", processing_attempts: 3 });
+  assert.equal((await sql`SELECT id FROM pgboss.job WHERE data->>'articleId' = ${articleId}`).length, 0);
+  assert.equal((await sql`SELECT id FROM audit_log WHERE subject = ${`receipt:${receiptId}`}`).length, 0);
+});
 
 test("only audited manual release requeues the failed articles of all five analysis steps", async () => {
   const ids: string[] = [];

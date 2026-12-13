@@ -85,7 +85,7 @@ test("a new unknown attempt never borrows or overwrites the preceding receipt ID
   for (const newId of [null, "synthetic-new-attempt-id"]) {
     const req = request();
     const first = await paidRequest(req, async () => ({ response: { old: true }, requestId: "synthetic-old-id" }));
-    await rejectReceivedResponse(first.receiptId, "synthetic old result rejected");
+    await rejectReceivedResponse(first.receiptId, "synthetic old result rejected", first.attempt);
     await assert.rejects(paidRequest(req, async (context) => {
       context.observeRequestId(newId);
       throw new Error("synthetic retry body failure");

@@ -77,6 +77,7 @@ export interface ReceiptRequest {
 
 export interface ReceiptResult {
   receiptId: number;
+  attempt: number;
   response: unknown;
   reused: boolean;
 }
@@ -134,7 +135,7 @@ export async function paidRequest(req: ReceiptRequest, call: (context: ProviderC
       const [r] = await tx<{ attempts: number }[]>`
         UPDATE receipts SET status = 'pending', attempts = attempts + 1, error = NULL, updated_at = now() WHERE id = ${existing.id} RETURNING attempts`;
       const attemptId = await startAttempt(tx, existing.id, r!.attempts, req, admitted);
-      return { kind: "call" as const, id: existing.id, attemptId };
+      return { kind: "call" as const, id: existing.id, attemptId, attempt: r!.attempts };
     }
     const admitted = await checkBudget(tx, req);
     const [row] = await tx<{ id: number }[]>`
@@ -143,10 +144,10 @@ export async function paidRequest(req: ReceiptRequest, call: (context: ProviderC
               ${tx.json((req.requestSummary ?? {}) as never)}, 1)
       RETURNING id`;
     const attemptId = await startAttempt(tx, row!.id, 1, req, admitted);
-    return { kind: "call" as const, id: row!.id, attemptId };
+    return { kind: "call" as const, id: row!.id, attemptId, attempt: 1 };
   });
 
-  if (claimed.kind === "reuse") return { receiptId: claimed.row.id, response: claimed.row.response, reused: true };
+  if (claimed.kind === "reuse") return { receiptId: claimed.row.id, attempt: claimed.row.attempts, response: claimed.row.response, reused: true };
   if (claimed.kind === "busy") throw new ReceiptBusyError(`Receipt ${claimed.row.id} is in flight`);
   if (claimed.kind === "unknown") {
     throw new ReceiptUnknownError(claimed.row.id, `Receipt ${claimed.row.id} has an unknown outcome; retry blocked pending administrator billing review`);
@@ -210,7 +211,7 @@ export async function paidRequest(req: ReceiptRequest, call: (context: ProviderC
     return changed.count === 1;
   });
   if (!accepted) throw new ReceiptBusyError(`Receipt ${receiptId} attempt superseded`);
-  return { receiptId, response: outcome.response, reused: false };
+  return { receiptId, attempt: claimed.attempt, response: outcome.response, reused: false };
 }
 
 async function startAttempt(tx: Db, receiptId: number, attempt: number, req: ReceiptRequest, admitted: { workload: WorkloadClass; tracking: boolean }): Promise<number> {
@@ -253,6 +254,7 @@ export async function completeReceipt(db: Db, receiptId: number): Promise<void> 
 }
 
 /** Marks a received response that could not be used (e.g. unparsable) so a fresh attempt can be made. */
-export async function rejectReceivedResponse(receiptId: number, reason: string): Promise<void> {
-  await sql`UPDATE receipts SET status = 'failed', error = ${reason.slice(0, 2000)}, updated_at = now() WHERE id = ${receiptId} AND status = 'received'`;
+export async function rejectReceivedResponse(receiptId: number, reason: string, attempt: number): Promise<void> {
+  await sql`UPDATE receipts SET status = 'failed', error = ${reason.slice(0, 2000)}, updated_at = now()
+    WHERE id = ${receiptId} AND status = 'received' AND attempts = ${attempt}`;
 }
