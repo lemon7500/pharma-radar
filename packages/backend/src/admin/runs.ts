@@ -44,9 +44,17 @@ export async function runsOverview() {
       ORDER BY health = 'failing' DESC, next_fetch_at LIMIT 60`,
     sql<{ status: string; n: number }[]>`SELECT status, count(*)::int AS n FROM receipts WHERE created_at > now() - interval '7 days' GROUP BY 1`,
     sql`
-      SELECT id, service, model, purpose, subject, status, attempts, left(error, 240) AS error, created_at, updated_at FROM receipts
-      WHERE status = 'unknown' OR (status = 'failed' AND updated_at > now() - interval '3 days') OR (status = 'pending' AND updated_at < now() - interval '15 minutes')
-      ORDER BY status = 'unknown' DESC, updated_at DESC LIMIT 40`,
+      SELECT r.*, a.started_at AS attempt_started_at,
+             nullif(btrim(a.request_id), '') IS NOT NULL AS has_request_id
+      FROM (
+        SELECT id, service, model, purpose, subject, status, attempts, left(error, 240) AS error, created_at, updated_at,
+               (count(*) FILTER (WHERE status = 'unknown') OVER ())::int AS unknown_total
+        FROM receipts
+        WHERE status = 'unknown' OR (status = 'failed' AND updated_at > now() - interval '3 days') OR (status = 'pending' AND updated_at < now() - interval '15 minutes')
+        ORDER BY status = 'unknown' DESC, updated_at DESC, id DESC LIMIT 40
+      ) r
+      LEFT JOIN receipt_attempts a ON a.receipt_id = r.id AND a.attempt = r.attempts
+      ORDER BY r.status = 'unknown' DESC, r.updated_at DESC, r.id DESC`,
     sql`
       SELECT id, target_key, subject_kind, subject_id, status, attempts, left(response, 240) AS response, created_at, updated_at FROM deliveries
       WHERE status IN ('unknown', 'failed') OR (status = 'sending' AND updated_at < now() - interval '15 minutes')
@@ -95,7 +103,11 @@ export async function runsOverview() {
     queues,
     failedJobs,
     lagging,
-    receipts: { counts: Object.fromEntries(receipts.map((r) => [r.status, r.n])), issues: receiptIssues },
+    receipts: {
+      counts: Object.fromEntries(receipts.map((r) => [r.status, r.n])),
+      unknownTotal: receiptIssues[0]?.unknown_total ?? 0,
+      issues: receiptIssues.map(({ unknown_total, ...issue }) => issue),
+    },
     deliveries,
     errors,
     retrying: { count: retrying?.n ?? 0, next: retrying?.next ?? null },
