@@ -21,7 +21,6 @@ import { monitorTick } from "@aihot/backend/monitor/scan";
 import { dailyRetention } from "@aihot/backend/operations/retention";
 import { submitIndexNow } from "@aihot/backend/operations/indexnow";
 import { checkAlerts, sendDigest } from "@aihot/backend/operations/alerts";
-import { autoReleaseUnknownReceipts } from "@aihot/backend/admin/runs";
 import { forwardPendingFeedback } from "@aihot/backend/operations/feedback";
 import { backupConfigured, runBackup } from "@aihot/backend/operations/backup";
 import { sourceHealthWeekly } from "@aihot/backend/operations/reports";
@@ -66,14 +65,12 @@ export const SCHEDULES: Scheduled[] = [
   { name: "sources.icons", cron: "40 4 * * *", missed: "once", run: () => refreshSourceIcons() },
   // IndexNow for new indexable pages (off unless INDEXNOW_SUBMIT_ENABLED).
   { name: "seo.indexnow", cron: "50 5 * * *", missed: "once", run: () => submitIndexNow() },
-  // Work a stopped process left half way becomes visible, and unknown paid requests get their one
-  // automatic release, before the alerts look.
+  // Surface stale requests for billing review. Unknown outcomes never become retryable here.
   {
     name: "ops.recover",
     cron: "*/10 * * * *",
     run: async () => ({
       receipts: await markStalePendingReceipts(),
-      released: await autoReleaseUnknownReceipts(),
       deliveries: await markStaleDeliveries(),
       legacy: await importLegacyEventDeferrals(),
       deferred: await pendingRecentPriorityWork(ARTICLE_QUEUES)

@@ -1,5 +1,5 @@
 import { SITE } from "@aihot/industry/site";
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { Link, useFetcher } from "react-router";
 import { useEffect } from "react";
 import type { Route } from "./+types/runs";
@@ -50,7 +50,8 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
   const r = refresh.data ?? loaderData;
   const { run, pending } = useAdminAction();
   const [receipt, setReceipt] = useState<Row | null>(null);
-  const [billed, setBilled] = useState("false");
+  const [billed, setBilled] = useState("");
+  const closeReceipt = useCallback(() => setReceipt(null), []);
   const [delivery, setDelivery] = useState<Row | null>(null);
   const [outcome, setOutcome] = useState<"sent" | "drop" | "resend">("sent");
   // Failure group to put back into processing ("" = every failure of the last 30 days).
@@ -190,7 +191,7 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
               { key: "w", label: "服务", render: (x) => <span className="whitespace-nowrap">{x.service}{x.model ? ` · ${x.model}` : ""}</span> },
               { key: "p", label: "用途", render: (x) => (x.subject && /^[\w-]{10,}$/.test(x.subject) && x.purpose.includes("analy") ? <Link className="text-accent" to={`/admin/content/${x.subject}`}>{x.purpose}</Link> : x.purpose) },
               { key: "e", label: "错误", render: (x) => <span className="line-clamp-2 text-[12px] text-ink-3" title={x.error ?? ""}>{x.error}</span> },
-              { key: "a", label: "", render: (x) => (x.status === "unknown" ? <Button size="sm" onClick={() => setReceipt(x)}>核对</Button> : null) },
+              { key: "a", label: "", render: (x) => (x.status === "unknown" ? <Button size="sm" onClick={() => { setBilled(""); setReceipt(x); }}>核对</Button> : null) },
             ]}
           />
         </Card>
@@ -330,14 +331,15 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
       <ReasonDialog
         open={!!receipt}
         title={`核对回执 #${receipt?.id ?? ""}`}
-        description="结果未知的请求不会自动重发。先到供应商控制台确认这次请求有没有计费，再放行：放行后下一次处理会重新发起调用。"
+        description="结果未知的请求不会自动重发。请核对供应商账单，明确选择是否计费并填写说明。放行后重试可能再次计费。"
         confirmLabel="记录并放行"
         busy={pending === "release"}
-        onClose={() => setReceipt(null)}
-        onSubmit={async (note) => (await run("POST", `/api/admin/receipts/${receipt!.id}/release`, { billed: billed === "true", note }, { label: "release", success: "已放行" })) !== null}
+        onClose={closeReceipt}
+        onSubmit={async (note) => (billed === "true" || billed === "false") && (await run("POST", `/api/admin/receipts/${receipt!.id}/release`, { billed: billed === "true", note, attempt: receipt!.attempts }, { label: "release", success: "已放行" })) !== null}
       >
         <Field label="供应商是否计费">
-          <Select value={billed} onChange={(e) => setBilled(e.target.value)}>
+          <Select required value={billed} onChange={(e) => setBilled(e.target.value)}>
+            <option value="" disabled>请选择核对结果</option>
             <option value="false">未计费（请求没有被接受）</option>
             <option value="true">已计费（结果没有取回）</option>
           </Select>

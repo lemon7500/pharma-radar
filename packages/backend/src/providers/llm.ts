@@ -255,7 +255,7 @@ export async function chatJson<S extends z.ZodType>(opts: ChatJsonOptions<S>): P
     parsed = opts.schema.parse(opts.parse ? opts.parse(content) : extractJson(content, response.choices?.[0]?.finish_reason === "stop"));
   } catch (error) {
     // Unusable output: record it and let a later attempt pay for a fresh answer.
-    await rejectReceivedResponse(receipt.receiptId, `unusable output: ${String(error).slice(0, 500)}`);
+    await rejectReceivedResponse(receipt.receiptId, `unusable output: ${String(error).slice(0, 500)}`, receipt.attempt);
     throw new ModelOutputError(`Model ${opts.model} returned unusable output for ${opts.subject}: ${String(error).slice(0, 300)}`, receipt.receiptId);
   }
   return { data: parsed, receiptId: receipt.receiptId, reused: receipt.reused, model: spec.key, usage: response.usage ?? null };
