@@ -1,4 +1,4 @@
-import { parsePublicationInstant } from "@aihot/contracts/publication-time";
+import { parsePublicationInstant, parsePublicationSource } from "@aihot/contracts/publication-time";
 import { beijingDate, isValidDate } from "@aihot/contracts/time";
 import type { Bibliography } from "@aihot/contracts/research";
 
@@ -33,14 +33,14 @@ export function sourcePublicationTime(value: unknown, accepted: Date | null | un
   const text = String(value).trim();
   if (!text || text.length > 200) return null;
   const epoch = unit === "epoch_s" || unit === "epoch_ms";
-  const day = unit === "yyyymmdd" && /^\d{8}$/.test(text)
-    ? `${text.slice(0, 4)}-${text.slice(4, 6)}-${text.slice(6, 8)}`
-    : /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : null;
-  const parsed = parseSourcePublishedAt(text, unit);
-  if (!parsed || parsed.getTime() !== accepted.getTime()) return null;
-  if (day && isValidDate(day)) return { value: text, ...(unit === "yyyymmdd" ? { unit } : {}), at: accepted.toISOString(), precision: "day", date: day };
-  if (!epoch && !/\d{1,2}:\d{2}/.test(text)) return null;
-  return { value: text, ...(epoch ? { unit: unit as "epoch_s" | "epoch_ms" } : {}), at: accepted.toISOString(), precision: "time", date: beijingDate(accepted) };
+  if (epoch || unit === "yyyymmdd") {
+    const parsed = parseSourcePublishedAt(text, unit);
+    if (!parsed || parsed.getTime() !== accepted.getTime()) return null;
+    return { value: text, unit, at: accepted.toISOString(), precision: epoch ? "time" : "day", date: beijingDate(accepted) };
+  }
+  const source = parsePublicationSource(text);
+  if (!source || source.at.getTime() !== accepted.getTime()) return null;
+  return { value: text, at: accepted.toISOString(), precision: source.precision, date: source.date };
 }
 
 /** Validate stored metadata against the accepted source instant, not an arrival or rejected future claim. */
@@ -48,7 +48,15 @@ export function storedSourcePublicationTime(value: unknown, accepted: Date | nul
   if (!value || typeof value !== "object" || !accepted || !Number.isFinite(accepted.getTime())) return null;
   const record = value as Record<string, unknown>;
   if (record.at !== accepted.toISOString()) return null;
-  return sourcePublicationTime(record.value, accepted, typeof record.unit === "string" ? record.unit : undefined);
+  const unit = typeof record.unit === "string" ? record.unit : undefined;
+  const proof = sourcePublicationTime(record.value, accepted, unit);
+  if (unit || typeof record.value !== "string" || proof?.precision === "time") return proof;
+  if (proof && record.precision === "day") return proof;
+  // Legacy UTC collectors saved the literal wall clock as UTC. Match every field, then use only its day.
+  const source = parsePublicationSource(record.value);
+  if (source?.wallUtc === undefined) return proof;
+  if (source.wallUtc !== accepted.getTime()) return null;
+  return { value: record.value, at: record.at, precision: "day", date: source.date };
 }
 
 export function precisePublicationTime(instant: Date): string {
@@ -65,7 +73,7 @@ export function editorialPublicationTime(item: {
   const validDay = (value: string | null | undefined): string | null => value && isValidDate(value) && value <= beijingDate(now) ? value : null;
   const instant = item.publishedAt && Number.isFinite(item.publishedAt.getTime()) && item.publishedAt <= now ? item.publishedAt : null;
   const bibliographicDay = validDay(item.bibliography?.publishedDate);
-  const explicit = storedSourcePublicationTime(item.sourcePublicationTime, instant);
+  const explicit = storedSourcePublicationTime(item.sourcePublicationTime, item.publishedAt);
   const withClock = (at: Date): string => {
     const localDay = beijingDate(at), utcDay = at.toISOString().slice(0, 10);
     if (bibliographicDay && bibliographicDay !== localDay) {
@@ -75,7 +83,7 @@ export function editorialPublicationTime(item: {
     }
     return precisePublicationTime(at);
   };
-  if (explicit?.precision === "time") return withClock(instant!);
+  if (explicit?.precision === "time" && instant) return withClock(instant);
   if (explicit?.precision === "day") return bibliographicDay ?? validDay(explicit.date);
   if (instant) {
     // Legacy collectors lost precision. Hide only their UTC / UTC+8 midnight placeholders.

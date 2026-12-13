@@ -6,6 +6,7 @@ import { identityKeyForUrl } from "../lib/url.ts";
 import { collapseWhitespace } from "../lib/text.ts";
 import type { Bibliography } from "@aihot/contracts/research";
 import { normalizeBibliography, bibliographyPresent } from "../research/profile.ts";
+import { beijingDate } from "@aihot/contracts/time";
 import { storedSourcePublicationTime } from "../editorial/publication-time.ts";
 
 export interface MediaItem {
@@ -147,7 +148,14 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   const discoveredAt = m.discoveredAt ?? new Date();
   const title = collapseWhitespace(m.title).slice(0, 1000) || m.url;
 
+  const rawRecord = m.raw && typeof m.raw === "object" ? m.raw as Record<string, unknown> : null;
+  // A verified calendar day is stored at UTC midnight, up to eight hours ahead of Beijing dawn.
+  // Keep the ordinary future tolerance for clocks and claims without matching day evidence.
+  const sourceDay = storedSourcePublicationTime(rawRecord?.publicationTime, m.publishedAt);
+  const sameDay = sourceDay?.precision === "day" && sourceDay.date === beijingDate(discoveredAt)
+    && sourceDay.at === sourceDay.date + "T00:00:00.000Z";
   const t = decideTimeline(m.publishedAt, discoveredAt, m.backfill);
+  if (sameDay && !t.publishedAt) t.publishedAt = m.publishedAt!;
   const newId = m.id ?? newArticleId();
   const hash = contentHash({ title, bodyText: m.bodyText, excerpt: m.excerpt });
   const [inserted] = await db<{ id: string }[]>`
@@ -179,7 +187,6 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   // discovery only: its title and summary are its own rendering, and taking them made the article flip
   // between the two sources' versions on every fetch. Only the article's own source revises it.
   if (existing!.source_id !== m.sourceId) return unchanged;
-  const rawRecord = m.raw && typeof m.raw === "object" ? m.raw as Record<string, unknown> : null;
   const sourceTime = storedSourcePublicationTime(rawRecord?.publicationTime, t.publishedAt);
   const existingTime = storedSourcePublicationTime(existing!.raw?.publicationTime, existing!.published_at);
   if (sourceTime && !(existingTime?.precision === "time" && sourceTime.precision === "day")) await db`UPDATE articles SET raw = jsonb_set(

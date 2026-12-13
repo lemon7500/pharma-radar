@@ -1,7 +1,7 @@
 import "./setup.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseSourcePublishedAt, sourcePublicationTime } from "@aihot/backend/editorial/publication-time";
+import { editorialPublicationTime, parseSourcePublishedAt, sourcePublicationTime, storedSourcePublicationTime } from "@aihot/backend/editorial/publication-time";
 import { europePmcBibliography, normalizeBibliography } from "@aihot/backend/research/profile";
 import { jsonListCandidates } from "@aihot/backend/sources/json-list";
 import { publicationTime } from "@aihot/contracts/publication-time";
@@ -86,4 +86,65 @@ test("RSS zone comments and UT retain a verified clock without accepting arbitra
   ]) assert.equal(parseSourcePublishedAt(input), null, input);
   assert.deepEqual(publicationTime({ publishedAt: "2024-02-29", sourcePrecision: "time" }, now),
     { date: "2024-02-29", time: null, precision: "day" });
+});
+
+test("calendar days and clocks without a zone never depend on the collector's time zone", () => {
+  const previous = process.env.TZ;
+  try {
+    for (const tz of ["UTC", "Asia/Shanghai", "America/Los_Angeles", "Pacific/Kiritimati"]) {
+      process.env.TZ = tz;
+      for (const raw of ["2024/02/29", "2024.2.29", "02/29/2024", "Thu, 29 Feb 2024", "February 29, 2024",
+        "2024-02-29T23:35:00", "Thu, 29 Feb 2024 23:35:00", "2024/02/29 23:35", "2024-02-29T00:00"]) {
+        const publishedAt = parseSourcePublishedAt(raw);
+        assert.equal(publishedAt?.toISOString(), "2024-02-29T00:00:00.000Z", tz + raw);
+        const proof = sourcePublicationTime(raw, publishedAt);
+        assert.equal(proof?.precision, "day");
+        assert.equal(editorialPublicationTime({ publishedAt, sourcePublicationTime: proof }, now), "2024-02-29");
+        assert.deepEqual(publicationTime({ publishedAt: raw, sourcePrecision: "time" }, now),
+          { date: "2024-02-29", time: null, precision: "day" });
+      }
+      assert.deepEqual(publicationTime({ publishedAt: "2024-02-29T23:35:00-07:00", sourcePrecision: "time" }, now),
+        { date: "2024-03-01", time: "14:35", precision: "time" });
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+  for (const raw of ["2024-02-29T1:35", "2024-02-29T23:35:00.000?", "2024-02-29 03:35 -", "29 Feb 2024T01:00", "2024-02-29T10:30+"]) {
+    assert.equal(parseSourcePublishedAt(raw), null);
+  }
+});
+
+test("a verified calendar day is valid at Beijing dawn, but a real future instant stays hidden", () => {
+  const dawn = new Date("2024-02-29T00:05:00+08:00");
+  for (const [value, unit] of [["20240229", "yyyymmdd"], ["2024-02-29"], ["2024-02-29T23:35:00"]] as const) {
+    const publishedAt = parseSourcePublishedAt(value, unit);
+    const proof = sourcePublicationTime(value, publishedAt, unit);
+    assert.equal(editorialPublicationTime({ publishedAt, sourcePublicationTime: proof }, dawn), "2024-02-29");
+  }
+  for (const raw of ["2024-03-01", "2024-02-29T00:00:00Z", "2024-02-29T00:05:00.001+08:00"]) {
+    const publishedAt = parseSourcePublishedAt(raw);
+    assert.equal(editorialPublicationTime({ publishedAt, sourcePublicationTime: sourcePublicationTime(raw, publishedAt) }, dawn), null);
+    assert.equal(publicationTime({ publishedAt: raw, sourcePrecision: "time" }, dawn).precision, "unknown");
+  }
+  assert.equal(publicationTime({ publishedAt: "2024-02-29" }, dawn).date, "2024-02-29");
+});
+
+test("old UTC collectors need an exact wall-clock match to recover only the source day", () => {
+  const placeholder = new Date("2024-02-29");
+  for (const value of ["2024-02-29T00:00:00.123", "2024-02-29T23:35:00"]) {
+    const old = { value, at: placeholder.toISOString(), precision: "time" };
+    assert.equal(storedSourcePublicationTime(old, placeholder), null);
+    assert.equal(storedSourcePublicationTime({ ...old, precision: "day" }, placeholder)?.precision, "day");
+  }
+  const publishedAt = new Date("2024-02-29T23:35:00.123Z");
+  for (const value of ["Thu, 29 Feb 2024 23:35:00.123", "2024-02-29T23:35:00.123"]) {
+    const old = { value, at: publishedAt.toISOString(), date: "2024-03-01", precision: "time" as const };
+    const proof = storedSourcePublicationTime(old, publishedAt);
+    assert.equal(proof?.date, "2024-02-29");
+    assert.equal(proof?.precision, "day");
+    assert.equal(editorialPublicationTime({ publishedAt, sourcePublicationTime: proof }, now), "2024-02-29");
+    assert.equal(storedSourcePublicationTime({ ...old, value: "2024-02-29T23:35:00.124" }, publishedAt), null);
+    assert.equal(storedSourcePublicationTime({ ...old, at: "2024-02-29T23:35:00.122Z" }, publishedAt), null);
+  }
 });

@@ -14,7 +14,13 @@ function calendarDay(year: string, month: string, day: string): string {
 }
 
 /** Require the source to supply a real calendar day before Date can infer or roll one. */
-export function parsePublicationInstant(value: string): Date | null {
+export function parsePublicationSource(value: string): {
+  at: Date;
+  precision: "day" | "time";
+  date: string;
+  /** For matching legacy UTC imports only. Never display this as an instant. */
+  wallUtc?: number;
+} | null {
   if (typeof value !== "string" || value.length > 200) return null;
   const text = value.trim();
   const numeric = /^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})/.exec(text);
@@ -44,14 +50,28 @@ export function parsePublicationInstant(value: string): Date | null {
   }
   if (!isValidDate(day)) return null;
   // Check the entire suffix. Legacy Date parsing can silently ignore extra tokens or bad offsets.
+  let zoned = false;
+  let wallUtc: number | undefined;
   if (rest && !/^z$/i.test(rest)) {
-    const clock = /^(?:t|\s+)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?/i.exec(rest);
+    const clock = /^(?:t|\s+)([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d+))?)?/i.exec(rest);
     if (!clock) return null;
     const zone = rest.slice(clock[0].length).trim();
     if (zone && !/^(?:z|utc?|gmt|[ecmp][ds]t|(?:gmt)?[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$/i.test(zone)) return null;
+    zoned = !!zone;
+    if (!zoned) {
+      // Keep ISO's strict field widths. Do not ask Date to interpret the collector's local time.
+      if (/^t/i.test(rest) && !/^\d{4}-\d{2}-\d{2}t\d{2}:/i.test(text)) return null;
+      const [, h, m, s = "00", fraction = ""] = clock;
+      wallUtc = Date.parse(day + "T" + h!.padStart(2, "0") + ":" + m + ":" + s + "." + fraction.padEnd(3, "0").slice(0, 3) + "Z");
+    }
   }
+  if (!zoned) return { at: new Date(day), precision: "day", date: day, wallUtc };
   const at = new Date(text);
-  return Number.isFinite(at.getTime()) ? at : null;
+  return Number.isFinite(at.getTime()) ? { at, precision: "time", date: beijingDate(at) } : null;
+}
+
+export function parsePublicationInstant(value: string): Date | null {
+  return parsePublicationSource(value)?.at ?? null;
 }
 
 /** Bibliographic dates are calendar dates, not midnight instants. Never use arrival as publication. */
@@ -65,12 +85,12 @@ export function publicationTime(item: {
 }, now = new Date()): PublicationTime {
   const validDay = (value: string | null | undefined) => value && isValidDate(value) && value <= beijingDate(now) ? value : null;
   const day = validDay(item.publishedDate ?? item.research?.bibliography.publishedDate);
-  const instant = item.publishedAt ? parsePublicationInstant(item.publishedAt) : null;
-  const accepted = instant && Number.isFinite(instant.getTime()) && instant <= now ? instant : null;
-  const localDay = accepted ? beijingDate(accepted) : null;
+  const source = item.publishedAt ? parsePublicationSource(item.publishedAt) : null;
+  const accepted = source && source.at <= now ? source.at : null;
+  const localDay = source?.precision === "day" ? validDay(source.date) : accepted ? beijingDate(accepted) : null;
   // A bibliographic correction wins over a conflicting timestamp. Never splice its day with a clock.
   if (day && (!accepted || day !== localDay || item.sourcePrecision !== "time")) return { date: day, time: null, precision: "day" };
-  if (accepted && item.sourcePrecision === "time" && /\d{1,2}:\d{2}/.test(item.publishedAt!)) return { date: localDay, time: beijingTime(accepted), precision: "time" };
+  if (accepted && item.sourcePrecision === "time" && source?.precision === "time") return { date: localDay, time: beijingTime(accepted), precision: "time" };
   const date = day ?? validDay(item.sourcePrecision === "day" ? item.sourceDate : null) ?? localDay;
   // Normalized legacy timestamps alone do not prove that the source provided a clock (including midnight).
   return date ? { date, time: null, precision: "day" } : { date: null, time: null, precision: "unknown" };
