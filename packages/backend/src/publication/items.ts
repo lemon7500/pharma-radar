@@ -182,9 +182,12 @@ export function publicResearchScope(row: Pick<ItemRow, "source_id" | "source_kin
   if (b?.isPreprint || !Array.isArray(b?.publicationTypes) || !Array.isArray(b.authors)) return r;
   // Classifying the origin may use one matching type. Replacing the scope requires unanimous metadata.
   const confirmedBrief = b.publicationTypes.length > 0 && b.publicationTypes.every(t => typeof t === "string" && isPublisherBriefType(t));
-  const legacyBrief = !b.publicationTypes.length && !bibliographyPresent(b)
-    && row.source_id === "rss-nature-drug-discovery" && row.source_kind === "rss"
-    && /^https:\/\/www\.nature\.com\/articles\/d41573-\d{3}-\d{5}-[0-9a-z]$/.test(row.url);
+  // Some older reports carry the brief’s own DOI and byline but lack publication types.
+  // A cited paper’s DOI must never qualify. Do not manufacture any missing bibliography.
+  const briefId = !b.publicationTypes.length && row.source_id === "rss-nature-drug-discovery" && row.source_kind === "rss"
+    ? /^https:\/\/www\.nature\.com\/articles\/(d41573-\d{3}-\d{5}-[0-9a-z])$/.exec(row.url)?.[1] : null;
+  const legacyBrief = briefId && (!bibliographyPresent(b) || (b.doi === "10.1038/" + briefId
+    && !b.pmid && (!b.journal || b.journal === "Nature Reviews Drug Discovery")));
   return confirmedBrief || legacyBrief ? { ...r, materialKind: "publisher-summary" } : r;
 }
 
