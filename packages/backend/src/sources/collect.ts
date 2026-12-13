@@ -1,8 +1,8 @@
 // Collection run for one source: fetch listing → filter → store material → enqueue processing.
 // A failed fetch never advances the success cursor; the source's health reflects consecutive failures.
-import { sql } from "../db.ts";
+import { sql, type Tx } from "../db.ts";
 import { identityKeyFor, upsertMaterial } from "../content/materials.ts";
-import { enqueue, QUEUES } from "../jobs/queue.ts";
+import { enqueue, ensureQueue, QUEUES } from "../jobs/queue.ts";
 import { queueProcessing } from "../jobs/content.ts";
 import { publishArticle } from "../publication/publish.ts";
 import { BudgetExceededError } from "../providers/receipts.ts";
@@ -14,6 +14,49 @@ import { fetchEuropePmc } from "./europe-pmc.ts";
 import { outsidePharmacy } from "../research/profile.ts";
 import { fetchXSearch, planXShards, readXSearch, shardHandle, shardQuery, SHARDABLE_SQL, tweetToCandidate, type XBacklog, type XRead } from "./x.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
+
+type PmcPhase = "配置检查" | "准备检索" | "整理候选资料" | "入库与排队" | "保存采集进度" | "记录采集结果";
+
+/** Stored in the job result, source status and admin history. Never persist an
+ * upstream message, URL, response fragment, SQL detail or continuation token. */
+function pmcFailure(error: unknown, phase: PmcPhase, ordinal: number): string {
+  const prefix = "Europe PMC · ";
+  if (error instanceof BudgetExceededError) return prefix + "预算等待";
+  if (phase === "准备检索" && ordinal === 0 && error instanceof FetchError && error.message === "Europe PMC invalid saved progress") {
+    return prefix + "已保存的检索进度异常，保留原进度";
+  }
+  if (phase !== "准备检索" || ordinal === 0) return prefix + phase + "失败";
+  const where = prefix + `第 ${ordinal} 次请求（${ordinal === 1 ? "最新页" : "固定窗口"}）· `;
+  if (error instanceof FetchError) {
+    const status = error.status;
+    if (status !== null && Number.isInteger(status) && status >= 100 && status <= 599) return where + "HTTP " + status;
+    switch (error.message) {
+      case "response is not JSON": return where + "响应格式异常";
+      case "Europe PMC missing result list": return where + "响应缺少结果列表";
+      case "no items mapped (check title/url paths)":
+      case "Europe PMC unmapped records; cursor retained": return where + "文献字段映射失败";
+      case "Europe PMC invalid hit count": return where + "命中数异常";
+      case "Europe PMC missing continuation cursor": return where + "缺少续页标记";
+    }
+  }
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError") return where + "请求超时";
+    if (error.name === "AbortError") return where + "请求取消";
+    const cause = error.cause;
+    if (cause instanceof Error && "code" in cause) {
+      switch (cause.code) {
+        case "UND_ERR_CONNECT_TIMEOUT": return where + "连接超时";
+        case "UND_ERR_HEADERS_TIMEOUT": return where + "等待响应头超时";
+        case "UND_ERR_BODY_TIMEOUT": return where + "读取响应超时";
+        case "EAI_AGAIN":
+        case "ENOTFOUND": return where + "域名解析失败";
+        case "ECONNRESET":
+        case "UND_ERR_SOCKET": return where + "连接中断";
+      }
+    }
+  }
+  return where + "请求失败";
+}
 
 export interface CollectResult {
   sourceId: string;
@@ -103,7 +146,11 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
   let created = 0;
   let revised = 0;
   let found = 0;
+  let pmc = false;
+  let phase: PmcPhase = "配置检查";
+  let ordinal = 0;
   try {
+    pmc = source.kind === "json_list" && isEuropePmcSource(source);
     // A config entry this kind does not implement fails the run, visibly, instead of being ignored.
     const unsupported = unsupportedConfig(source.kind, source.config);
     if (unsupported.length) throw new FetchError(`unsupported config: ${unsupported.join(", ")}`);
@@ -120,8 +167,13 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
       if (rss.notModified) detail = { notModified: true, httpStatus: 304 };
     }
     else if (source.kind === "web_list") candidates = await fetchWebList(source);
-    else if (source.kind === "json_list" && isEuropePmcSource(source)) {
-      const result = await fetchEuropePmc(source, { read: opts.europePmcRead });
+    else if (pmc) {
+      phase = "准备检索";
+      const result = await fetchEuropePmc(source, {
+        read: opts.europePmcRead,
+        onRequest: n => { ordinal = n; },
+      });
+      phase = "整理候选资料";
       candidates = result.candidates; nextCursor.europePmc = result.cursor; detail = result.detail;
     }
     else if (source.kind === "json_list") candidates = await fetchJsonList(source);
@@ -196,23 +248,30 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
       }
     }
 
+    phase = "入库与排队";
     ({ created, revised } = await store(sourceId, candidates, firstImport ? "first-import" : null));
+    phase = "保存采集进度";
 
     if (firstImport) nextCursor.initializedAt = new Date().toISOString();
     nextCursor.lastOkAt = new Date().toISOString();
-    const advanced = await sql`
-      UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
-        health = 'ok', cursor = ${sql.json(nextCursor as never)}, updated_at = now(),
-        next_fetch_at = now() + make_interval(mins => interval_minutes)
-      WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}
-      RETURNING id`;
-    if (!advanced.count) throw new FetchError("source cursor changed during collection; replay retained");
-    await sql`UPDATE fetch_runs SET status = 'ok', finished_at = now(), found_count = ${found}, new_count = ${created},
-                detail = ${detail ? sql.json(detail as never) : null} WHERE id = ${run!.id}`;
+    // Store and queue outside the transaction. Only advance alongside the successful run receipt.
+    await sql.begin(async tx => {
+      const advanced = await tx`
+        UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
+          health = 'ok', cursor = ${tx.json(nextCursor as never)}, updated_at = now(),
+          next_fetch_at = now() + make_interval(mins => interval_minutes)
+        WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? tx.json(source.cursor as never) : null}
+        RETURNING id`;
+      if (!advanced.count) throw new FetchError("source cursor changed during collection; replay retained");
+      phase = "记录采集结果";
+      const completed = await tx`UPDATE fetch_runs SET status = 'ok', finished_at = now(), found_count = ${found}, new_count = ${created},
+                  detail = ${detail ? tx.json(detail as never) : null} WHERE id = ${run!.id}`;
+      if (!completed.count) throw new FetchError("fetch result not recorded");
+    });
     return { sourceId, status: "ok", found, created, revised };
   } catch (error) {
-    const message = String(error instanceof Error ? error.message : error).slice(0, 1000);
     const budget = error instanceof BudgetExceededError;
+    const message = pmc ? pmcFailure(error, phase, ordinal) : String(error instanceof Error ? error.message : error).slice(0, 1000);
     await sql`
       UPDATE sources SET last_fetch_at = now(),
         fail_count = CASE WHEN ${budget} THEN fail_count ELSE fail_count + 1 END,
@@ -220,8 +279,8 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
         health = CASE WHEN ${budget} THEN health WHEN fail_count + 1 >= 5 THEN 'failing' ELSE 'degraded' END,
         next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 ELSE LEAST(interval_minutes * (fail_count + 2), 360) END),
         updated_at = now()
-      WHERE id = ${sourceId}`;
-    await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created}, error = ${message} WHERE id = ${run!.id}`;
+      WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}`;
+    await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created}, error = ${message} WHERE id = ${run!.id} AND status <> 'ok'`;
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
 }
@@ -321,38 +380,73 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
 /** X accounts read by shard: a plain query and a watermark (the first fetch of an account is its own). */
 const sharded = () => sql`kind = 'x_search' AND config->>'query' ~* ${SHARDABLE_SQL} AND coalesce(config->>'searchType', 'Latest') = 'Latest' AND cursor->>'lastTweetId' IS NOT NULL`;
 
+// A worker must not see the job until its temporary lease has committed with it.
+// Callers lock the sources and recheck eligibility before entering this helper.
+async function leaseFetch(tx: Tx, queue: string, key: string, data: object, dueIds: string[]): Promise<number> {
+  // pg-boss's short policy deduplicates created jobs only. A worker may still
+  // be processing the same scheduled key when its previous lease expires.
+  const [existing] = await tx`
+    SELECT 1 FROM pgboss.job WHERE name = ${queue} AND singleton_key = ${key}
+      AND state IN ('created', 'active', 'retry') LIMIT 1`;
+  const job = existing ? null : await enqueue(queue, data, { singletonKey: key }, tx);
+  // A null send alone does not establish that a worker will fetch this source.
+  if (!existing && !job) return 0;
+  const leased = await tx`
+    UPDATE sources SET next_fetch_at = now() + interval '10 minutes'
+    WHERE id IN ${tx(dueIds)} AND (next_fetch_at IS NULL OR next_fetch_at <= now())`;
+  if (leased.count !== dueIds.length) throw new Error("source lease not recorded");
+  return job ? 1 : 0;
+}
+
+type ShardRow = Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { due: boolean };
+
 /** Every minute: a shard is read when any of its accounts is due, all of them at once. */
 async function scheduleXShards(): Promise<number> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "kind" | "config" | "cursor" | "participation_mode"> & { due: boolean }>>`
+  const rows = await sql<ShardRow[]>`
     SELECT id, kind, config, cursor, participation_mode, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
     FROM sources WHERE enabled AND ${sharded()}`;
   const due = new Set(rows.filter((r) => r.due).map((r) => r.id));
   let enqueued = 0;
   for (const shard of planXShards(rows)) {
     if (!shard.sourceIds.some((id) => due.has(id))) continue;
-    await enqueue(QUEUES.fetchXShard, { key: shard.key, sourceIds: shard.sourceIds }, { singletonKey: shard.key });
-    await sql`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id IN ${sql(shard.sourceIds)}`;
-    enqueued += 1;
+    await ensureQueue(QUEUES.fetchXShard);
+    enqueued += await sql.begin(async (tx) => {
+      const locked = await tx<ShardRow[]>`
+        SELECT id, kind, config, cursor, participation_mode, (next_fetch_at IS NULL OR next_fetch_at <= now()) AS due
+        FROM sources WHERE enabled AND ${sharded()} AND id IN ${tx(shard.sourceIds)}
+        ORDER BY id FOR UPDATE`;
+      const dueIds = locked.filter((r) => r.due).map((r) => r.id);
+      if (!dueIds.length || locked.length !== shard.sourceIds.length || planXShards(locked)[0]?.key !== shard.key) return 0;
+      // Keep whole-shard reads, without shortening a non-due member's interval.
+      return leaseFetch(tx, QUEUES.fetchXShard, shard.key, { key: shard.key, sourceIds: shard.sourceIds }, dueIds);
+    });
   }
   return enqueued;
 }
 
+const scheduledKinds = () => (process.env.COLLECT_KINDS || "rss,web_list,json_list,x_search").split(",");
+const dueSingle = () => sql`
+  enabled AND kind IN ${sql(scheduledKinds())} AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
+    ${process.env.COLLECT_SKIP_JINA === "true" ? sql`AND config::text NOT LIKE '%r.jina.ai%'` : sql``}`;
+
+/** The candidate may have completed or been disabled since the scheduling scan. */
+export async function scheduleSourceIfDue(id: string): Promise<number> {
+  await ensureQueue(QUEUES.fetchSource);
+  return sql.begin(async (tx) => {
+    const [locked] = await tx`SELECT id FROM sources WHERE id = ${id} AND ${dueSingle()} FOR UPDATE`;
+    if (!locked) return 0;
+    return leaseFetch(tx, QUEUES.fetchSource, id, { sourceId: id }, [id]);
+  });
+}
+
 /** Every minute: enqueue due sources (enabled, not WeChat/external), oldest due first; X accounts by shard. */
 export async function scheduleDueSources(limit = Number(process.env.FETCH_SCHEDULE_BATCH || 40)): Promise<{ enqueued: number; shards: number }> {
-  const kinds: string[] = (process.env.COLLECT_KINDS || "rss,web_list,json_list,x_search").split(",");
-  // Listings fetched through Jina Reader are paid; development can leave them out.
-  const skipJina = process.env.COLLECT_SKIP_JINA === "true";
   const rows = await sql<{ id: string }[]>`
-    SELECT id FROM sources
-    WHERE enabled AND kind IN ${sql(kinds)} AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
-      ${skipJina ? sql`AND config::text NOT LIKE '%r.jina.ai%'` : sql``}
-    ORDER BY next_fetch_at NULLS FIRST LIMIT ${limit}`;
-  for (const r of rows) {
-    await enqueue(QUEUES.fetchSource, { sourceId: r.id }, { singletonKey: r.id });
-    await sql`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id = ${r.id}`;
-  }
-  const shards = kinds.includes("x_search") ? await scheduleXShards() : 0;
-  return { enqueued: rows.length, shards };
+    SELECT id FROM sources WHERE ${dueSingle()} ORDER BY next_fetch_at NULLS FIRST LIMIT ${limit}`;
+  let enqueued = 0;
+  for (const r of rows) enqueued += await scheduleSourceIfDue(r.id);
+  const shards = scheduledKinds().includes("x_search") ? await scheduleXShards() : 0;
+  return { enqueued, shards };
 }
 
 /**

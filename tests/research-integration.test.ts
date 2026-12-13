@@ -122,6 +122,7 @@ test('Europe PMC cursor is committed after storage, including duplicate replay a
  await sql.unsafe(`CREATE TRIGGER ${trigger} BEFORE INSERT ON articles FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
  try {
   const failed=await collectSource(sid,{europePmcRead:read});assert.equal(failed.status,'failed');
+  assert.equal(failed.error,'Europe PMC · 入库与排队失败');
   const [unchanged]=await sql`SELECT cursor FROM sources WHERE id=${sid}`;assert.deepEqual(unchanged!.cursor,cursor);
   const [partial]=await sql`SELECT count(*)::int AS n FROM articles WHERE source_id=${sid}`;assert.equal(partial!.n,1);
  } finally {await sql.unsafe(`DROP TRIGGER ${trigger} ON articles`);await sql.unsafe(`DROP FUNCTION ${fn}()`);}
