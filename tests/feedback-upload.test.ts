@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import sharp from "sharp";
 import { after, test } from "node:test";
+import { SITE } from "@aihot/industry/site";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { buildApp } from "../apps/api/src/app.ts";
@@ -25,7 +26,13 @@ async function upload(file: Buffer, ip: string) {
   return app.inject({ method: "POST", url: "/api/site/feedback", headers: { "content-type": request.headers.get("content-type")!, "x-forwarded-for": ip }, payload });
 }
 
-test("a valid 5 MiB multipart image is decoded, stripped and stored for forwarding", async () => {
+test("a valid 5 MiB multipart image is decoded, stripped and stored privately", async (t) => {
+  const prior = Object.getOwnPropertyDescriptor(SITE, "allowFeedbackForwarding");
+  t.after(() => {
+    if (prior) Object.defineProperty(SITE, "allowFeedbackForwarding", prior);
+    else Reflect.deleteProperty(SITE, "allowFeedbackForwarding");
+  });
+  Object.assign(SITE, { allowFeedbackForwarding: false });
   const png = await sharp({ create: { width: 2, height: 2, channels: 4, background: "green" } }).png().toBuffer();
   const file = Buffer.concat([png, Buffer.alloc(5 * 1024 * 1024 - png.length, 137)]);
   const result = await upload(file, "203.0.113.211");
@@ -35,7 +42,7 @@ test("a valid 5 MiB multipart image is decoded, stripped and stored for forwardi
   assert.equal(row!.content, "手机截图反馈，文字保持不变");
   assert.equal(row!.email, "reader@example.com");
   assert.equal(row!.page_url, "/daily");
-  assert.equal(row!.forward_error, "pending");
+  assert.equal(row!.forward_error, null, "private uploads do not enter the forwarding queue");
   const stored = await readFile(path.join(config.dataDir, "feedback-screenshots", row!.screenshot_key.slice(6)));
   const metadata = await sharp(stored).metadata();
   assert.equal(metadata.format, "png");
