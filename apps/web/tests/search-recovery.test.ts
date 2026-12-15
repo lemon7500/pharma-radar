@@ -231,6 +231,42 @@ test("an item error stays under the library shell, keeps its safe fragment and d
   }
 });
 
+test("retrying a failed detail twice keeps the original item and list history keys", async () => {
+  const itemRoute = await import("../app/routes/item.tsx");
+  let requests = 0;
+  const router = createMemoryRouter([
+    { path: "/all", Component: () => createElement("p", null, "results") },
+    { path: "/items/:id", ErrorBoundary: itemRoute.ErrorBoundary, Component: () => createElement("p", null, "article"),
+      loader: () => { if (++requests < 3) throw new Response(null, { status: 503 }); return null; } },
+  ], { initialEntries: ["/all?q=study&focus=ai-pharma&page=2"] });
+  try {
+    const list = router.state.location;
+    await router.navigate("/items/example");
+    const detail = router.state.location;
+    assert.match(render(router), /重新加载此页/);
+    await router.revalidate();
+    assert.match(render(router), /重新加载此页/);
+    assert.equal(router.state.location.key, detail.key);
+    await router.revalidate();
+    assert.match(render(router), /article/);
+    assert.equal(router.state.location.key, detail.key);
+    assert.equal(requests, 3);
+    await router.navigate(-1);
+    assert.deepEqual(router.state.location, list);
+  } finally { router.dispose(); }
+});
+
+test("pending pagination keeps the old page's inert footprint without pushing results down", async () => {
+  const item = { id: "study", title: "Study", source: { name: "Journal" }, contentStage: "index",
+    publicationTime: { date: "2026-01-01", precision: "date" } };
+  const data = { data: { ...pool("study"), items: [item], page: 2, pageCount: 4, total: 100 } };
+  const html = await inFlight("/all?q=study&page=2", "/all?q=study&page=3", AllPage, data);
+  assert.match(html, /role="status" class="[^"]*\bfixed\b/);
+  assert.match(html, /<div inert="" class="invisible"><nav aria-label="分页"/);
+  assert.match(html, /aria-current="page"[^>]*>2<\/a>/);
+  assert.match(html, /href="\/items\/study"/);
+});
+
 test("temporary failures render a same-page reload link usable without JavaScript while 404s do not encourage retries", () => {
   const path = "/all", search = "?q=__error__&focus=tcm-natural-products&area=mechanisms&sort=oldest&page=2";
   const retryHref = currentPageRetryHref(path, search);
@@ -259,7 +295,7 @@ test("slow library navigation announces pending work without replacing the old r
     const pending = router.navigate("/all?q=slow-next&focus=tcm-natural-products");
     const loading = render(router);
     assert.ok(loading.includes('role="status"')); assert.ok(loading.includes('aria-busy="true"'));
-    assert.ok(loading.includes("下面暂时保留上一次的结果"));
+    assert.ok(loading.includes("暂时保留上一次的结果"));
     assert.ok(loading.includes("“old”")); assert.ok(!loading.includes("“slow-next”"));
     releases.get("slow-next")!({ data: pool("slow-next") }); await pending; await idle(router);
     const completed = render(router);
