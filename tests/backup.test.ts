@@ -5,13 +5,14 @@ import {mkdir,mkdtemp,readFile,readdir,rmdir,writeFile} from "node:fs/promises";
 import path from "node:path";
 import {tmpdir} from "node:os";
 import { randomBytes } from "node:crypto";
-import { encryptBackup,decryptBackup,uploadBackup,downloadBackup,manualBackupRun,withTemporaryDump,type BackupStore } from "../deploy/backup-files.ts";
+import { encryptBackup,decryptBackup,uploadBackup,downloadBackup,downloadPreviousBackup,verifyPendingBackup,manualBackupRun,withTemporaryDump,type BackupStore } from "../deploy/backup-files.ts";
 function memoryStore() {
   const files=new Map<string,Buffer>();
   let failPart=false;
   const store={
     async download(key:string) {return files.has(key) ? {data:new Blob([new Uint8Array(files.get(key)!)]),error:null} : {data:null,error:{statusCode:"404"}};},
-    async upload(key:string,data:Buffer|string) {
+    async upload(key:string,data:Buffer|string,options?:{upsert?:boolean}) {
+      if(files.has(key) && !options?.upsert) return {error:new Error("duplicate")};
       if(failPart && key.endsWith("part-001.enc")) return {error:new Error("network interruption")};
       const body=Buffer.from(data);
       assert.ok(body.length<50_000_000,"each object fits the free 50 MB file limit");
@@ -39,14 +40,18 @@ test("encrypted multipart backup survives cache loss and replaces only a complet
   files.get(part)![40]^=1;
   await assert.rejects(downloadBackup(store),/integrity/);
 });
-test("an interrupted part upload preserves the previous daily backup and removes partial objects",async()=>{
+test("an interrupted part upload preserves the previous backup and tracks partial objects",async()=>{
   const memory=memoryStore();
   const old=encryptBackup(Buffer.from("usable previous copy"),randomBytes(32));
   await uploadBackup(memory.store,old);
   const before=new Set(memory.files.keys());
   memory.fail();
   await assert.rejects(uploadBackup(memory.store,Buffer.alloc(41*1024*1024)),/part upload/);
-  assert.deepEqual(new Set(memory.files.keys()),before);
+  const j=JSON.parse(memory.files.get(pending)!.toString());
+  const parts=JSON.parse(j.after).parts;
+  assert.equal(parts.length,2);
+  assert.deepEqual(new Set(memory.files.keys()),new Set([...before,pending,parts[0]]));
+  await assert.rejects(uploadBackup(memory.store,sample()),/Unresolved/);
   assert.deepEqual(await downloadBackup(memory.store),old);
 });
 test("backup authentication rejects a wrong key and tampered encrypted content",()=>{
@@ -68,7 +73,7 @@ test("a lost manifest response cannot delete the newly published encrypted parts
   assert.deepEqual(await downloadBackup(memory.store),payload);
 });
 
-const latest="daily/latest.json";
+const latest="daily/latest.json",pending="daily/pending.json";
 const sample=()=>encryptBackup(Buffer.from("synthetic"),randomBytes(32));
 const manual={runId:"49123456789012345",attempt:"2"};
 
@@ -103,50 +108,273 @@ for(const fault of ["ack-only","stale","missing","timeout","wrong-bytes","oversi
     await assert.rejects(uploadBackup(store,next),/^(Error: )?(Backup manifest readback mismatch|Cannot read backup manifest)$/);
     assert.ok(attempted);
     assert.deepEqual(files.get(prior),old);
-    assert.equal(files.size,3);
+    assert.equal(files.size,4);
+    assert.deepEqual(await downloadPreviousBackup(store),old);
     assert.ok([...files.values()].some(v=>v.equals(next)));
     store.download=download;
     assert.deepEqual(await downloadBackup(store),fault==="ack-only" ? old : next);
   });
 }
 
-test("a fresh matching pointer must be read before retirement without fetching ciphertext",async()=>{
-  const {store,files}=memoryStore();
-  await uploadBackup(store,sample());
-  const previous=JSON.parse(files.get(latest)!.toString()).parts;
-  const trace:string[]=[],nonces=new Set<string>();
-  const download=store.download.bind(store),upload=store.upload.bind(store),remove=store.remove.bind(store);
-  store.download=(async(...args:Parameters<BackupStore["download"]>)=>{
-    assert.equal(args[0],latest);
-    const nonce=args[1]?.cacheNonce;
-    assert.ok(nonce);
-    nonces.add(nonce);
-    trace.push("read");
-    return download(...args);
-  }) as BackupStore["download"];
+test("manual rotation reads the exact run into a restore before publication and retirement",async()=>{
+  const {files,store}=memoryStore();
+  const old=sample(),next=sample();
+  await uploadBackup(store,old);
+  const original=files.get(latest)!;
+  const prior=JSON.parse(original.toString()).parts[0];
+  await uploadBackup(store,next,manual);
+  assert.deepEqual(files.get(latest),original);
+  assert.deepEqual(await downloadBackup(store),old);
+  const read=store.download.bind(store),remove=store.remove.bind(store),upload=store.upload.bind(store);
+  const nonces=new Set<string>();
+  const trace:string[]=[];
   store.upload=(async(...args:Parameters<BackupStore["upload"]>)=>{
-    trace.push(args[0]===latest?"write":"part");
-    if(args[0]===latest) assert.equal(args[2]?.cacheControl,"0");
+    assert.equal(args[2]?.cacheControl,"0");
+    if(args[0].endsWith("/publishing.json")) {
+      assert.equal(args[2]?.upsert,false);
+      return upload(...args);
+    }
+    assert.equal(args[0],latest);
+    trace.push("switch");
     return upload(...args);
   }) as BackupStore["upload"];
+  store.download=(async(...args:Parameters<BackupStore["download"]>)=>{
+    const n=args[1]?.cacheNonce;
+    assert(n && !nonces.has(n));
+    nonces.add(n);
+    if(args[0].endsWith(".enc")) trace.push(args[0]===prior?"confirm-retired":"read");
+    return read(...args);
+  }) as BackupStore["download"];
   store.remove=(async(keys:string[])=>{
-    trace.push("retire");
-    assert.deepEqual(keys,previous);
+    if(keys.length===1 && keys[0]!.endsWith("/publishing.json")) return remove(keys);
+    assert.deepEqual(keys,[trace.includes("retire") ? pending : prior]);
+    trace.push(keys[0]===pending?"done":"retire");
     return remove(keys);
   }) as BackupStore["remove"];
-  await uploadBackup(store,sample(),manual);
-  assert.deepEqual(trace,["read","part","write","read","retire"]);
-  assert.equal(nonces.size,2);
+  for(const other of [{...manual,attempt:"7"},{...manual,runId:"1"}]) {
+    await assert.rejects(verifyPendingBackup(store,other,async()=>assert.fail()),/not from this run/);
+  }
+  assert.equal(trace.length,0);
+  const result=await verifyPendingBackup(store,manual,async bytes=>{
+    assert.deepEqual(bytes,next);
+    assert.deepEqual(files.get(latest),original);
+    trace.push("restore");
+    return 5;
+  });
+  assert.equal(result,5);
+  assert.deepEqual(trace,["read","restore","switch","read","retire","confirm-retired","done"]);
+  assert.deepEqual(await downloadBackup(store,manual),next);
+  assert.equal(files.size,2);
+  await assert.rejects(verifyPendingBackup(store,manual,async()=>assert.fail()),/Cannot read/);
 });
 
-test("a failed initial readback also retains the newly referenced parts",async()=>{
+test("first rotation with failed pointer readback keeps every uploaded object",async()=>{
   const {files,store}=memoryStore(),payload=sample();
   const read=store.download.bind(store);
-  store.download=((..._args:Parameters<BackupStore["download"]>)=>read("missing.json")) as BackupStore["download"];
+  store.download=((...args:Parameters<BackupStore["download"]>)=>{
+    if(args[0]===latest && files.has(latest)) return read("missing.json");
+    return read(...args);
+  }) as BackupStore["download"];
   await assert.rejects(uploadBackup(store,payload),/Cannot read backup manifest/);
-  assert.equal(files.size,2);
+  assert.equal(files.size,3);
   store.download=read;
   assert.deepEqual(await downloadBackup(store),payload);
+  await assert.rejects(downloadPreviousBackup(store),/No previous/);
+});
+
+for(const issue of ["missing","timeout","truncated","same-size","short-body","changed-pointer","changed-journal"]) {
+  test("verified retirement refuses "+issue+" after a matching pointer",async()=>{
+    const {files,store}=memoryStore(),old=sample(),next=sample();
+    await uploadBackup(store,old);
+    const previous=files.get(latest)!;
+    const prior=JSON.parse(previous.toString()).parts[0];
+    const read=store.download.bind(store);
+    let affected=false;
+    store.download=(async(...args:Parameters<BackupStore["download"]>)=>{
+      const name=args[0];
+      if(name.endsWith(".enc") && name!==prior) {
+        affected=true;
+        assert.notDeepEqual(files.get(latest),previous);
+        if(issue==="missing") files.delete(name);
+        if(issue==="timeout") throw new Error("private-detail");
+        if(issue==="truncated") files.set(name,Buffer.from(next.subarray(1)));
+        if(issue==="same-size") files.get(name)![0]^=1;
+        if(issue==="short-body") return {data:{size:next.length,arrayBuffer:async()=>new ArrayBuffer(next.length-1)},error:null};
+        if(issue==="changed-pointer") files.set(latest,previous);
+        if(issue==="changed-journal") files.set(pending,Buffer.from("{}"));
+      }
+      return read(...args);
+    }) as BackupStore["download"];
+    await assert.rejects(uploadBackup(store,next),/^(Error: )?Backup (part download failed|integrity check failed|rotation changed|manifest readback mismatch)$/);
+    store.download=read;
+    assert(affected);
+    assert.deepEqual(files.get(prior),old);
+    if(issue!=="changed-journal") assert.deepEqual(await downloadPreviousBackup(store),old);
+    const count=files.size;
+    await assert.rejects(uploadBackup(store,sample()),/Unresolved/);
+    assert.equal(files.size,count);
+  });
+}
+
+test("failed manual restore and a competing writer cannot advance the pointer",async()=>{
+  const {files,store}=memoryStore(),old=sample(),next=sample();
+  await uploadBackup(store,old);
+  await uploadBackup(store,next,manual);
+  await assert.rejects(verifyPendingBackup(store,manual,async()=>{
+    await assert.rejects(uploadBackup(store,sample()),/Unresolved/);
+    throw new Error("isolated restore failure");
+  }),/isolated restore failure/);
+  assert.deepEqual(await downloadBackup(store),old);
+  assert.deepEqual(await downloadPreviousBackup(store),old);
+  const valid=files.get(latest)!;
+  const other=Buffer.from(valid.toString()+" ");
+  await assert.rejects(verifyPendingBackup(store,manual,async()=>{
+    files.set(latest,other);
+  }),/readback mismatch/);
+  assert.deepEqual(files.get(latest),other);
+  assert.deepEqual(await downloadBackup(store),old);
+  assert.equal(files.size,4);
+});
+
+test("two competing writers do not upsert the pending record or remove one another's parts",async()=>{
+  const {files,store}=memoryStore(),old=sample(),a=sample(),b=sample();
+  await uploadBackup(store,old);
+  const outcomes=await Promise.allSettled([uploadBackup(store,a,manual),uploadBackup(store,b,{...manual,attempt:"3"})]);
+  assert.equal(outcomes.filter(x=>x.status==="fulfilled").length,1);
+  assert.deepEqual(await downloadBackup(store),old);
+  const first=outcomes[0].status==="fulfilled";
+  await verifyPendingBackup(store,first ? manual : {...manual,attempt:"3"},async bytes=>assert.deepEqual(bytes,first?a:b));
+  assert.deepEqual(await downloadBackup(store),first?a:b);
+  assert.equal(files.size,2);
+  await uploadBackup(store,sample());
+  assert.equal(files.size,2);
+});
+
+test("a lost journal acknowledgement reserves the rotation without orphan parts",async()=>{
+  const {files,store}=memoryStore(),old=sample();
+  await uploadBackup(store,old);
+  const upload=store.upload.bind(store);
+  store.upload=(async(...args:Parameters<BackupStore["upload"]>)=>{
+    const result=await upload(...args);
+    if(args[0]===pending) throw new Error("private-detail");
+    return result;
+  }) as BackupStore["upload"];
+  await assert.rejects(uploadBackup(store,sample()),/Backup rotation not confirmed/);
+  assert.deepEqual(await downloadBackup(store),old);
+  assert.deepEqual(await downloadPreviousBackup(store),old);
+  assert.equal(files.size,3);
+  await assert.rejects(uploadBackup(store,sample()),/Unresolved/);
+});
+
+test("failed upload does not delete anything if ownership may have changed",async()=>{
+  for(const change of [latest,pending]) {
+    const {files,store}=memoryStore(),old=sample();
+    await uploadBackup(store,old);
+    const upload=store.upload.bind(store);
+    store.upload=(async(...args:Parameters<BackupStore["upload"]>)=>{
+      const result=await upload(...args);
+      if(args[0].endsWith(".enc")) {
+        files.set(change,Buffer.concat([files.get(change)!,Buffer.from(" ")]));
+        throw new Error("lost response");
+      }
+      return result;
+    }) as BackupStore["upload"];
+    await assert.rejects(uploadBackup(store,sample()),/Backup part upload failed/);
+    assert.deepEqual(await downloadBackup(store),old);
+    assert.equal(files.size,4);
+  }
+});
+
+test("an upload that commits after failure stays accounted for and cannot trigger a new run",async()=>{
+  const {files,store}=memoryStore(),old=sample(),next=sample();
+  await uploadBackup(store,old);
+  const upload=store.upload.bind(store);
+  let delayed:Parameters<BackupStore["upload"]>|undefined;
+  store.upload=(async(...args:Parameters<BackupStore["upload"]>)=>{
+    if(!args[0].endsWith(".enc")) return upload(...args);
+    delayed=args;
+    throw Error("timeout");
+  }) as BackupStore["upload"];
+  await assert.rejects(uploadBackup(store,next),/Backup part upload failed/);
+  assert(delayed);
+  assert.equal(files.has(delayed[0]),false);
+  await upload(...delayed);
+  assert.deepEqual(JSON.parse(JSON.parse(files.get(pending)!.toString()).after).parts,[delayed[0]]);
+  await assert.rejects(uploadBackup(store,sample()),/Unresolved/);
+  assert.deepEqual(await downloadBackup(store),old);
+});
+
+test("a second verifier cannot republish after the first verifier reserves publication",async()=>{
+  const {files,store}=memoryStore(),old=sample(),next=sample();
+  await uploadBackup(store,old);
+  await uploadBackup(store,next,manual);
+  const upload=store.upload.bind(store);
+  let switches=0;
+  store.upload=(async(...args:Parameters<BackupStore["upload"]>)=>{
+    if(args[0]===latest) {
+      switches++;
+      if(switches===1) await assert.rejects(verifyPendingBackup(store,manual,async()=>true),/rotation not confirmed/);
+    }
+    return upload(...args);
+  }) as BackupStore["upload"];
+  await verifyPendingBackup(store,manual,async()=>true);
+  assert.equal(switches,1);
+  assert.equal(files.size,2);
+  assert.deepEqual(await downloadBackup(store),next);
+  const after=sample();
+  await uploadBackup(store,after);
+  assert.deepEqual(await downloadBackup(store),after);
+});
+
+test("cleanup failure after checksum verification preserves the journal and stops rotation",async()=>{
+  const {files,store}=memoryStore(),old=sample(),next=sample();
+  await uploadBackup(store,old);
+  store.remove=(async()=>{throw Error("private-detail")}) as BackupStore["remove"];
+  await assert.rejects(uploadBackup(store,next),/^(Error: )?Backup cleanup failed\. Check private storage before retrying\.$/);
+  assert.deepEqual(await downloadBackup(store),next);
+  assert.deepEqual(await downloadPreviousBackup(store),old);
+  assert.equal(files.size,4);
+});
+
+for(const fault of ["no-op","partial","400","timeout","ambiguous","403","503"]) {
+  test("unconfirmed retirement keeps a recovery record: "+fault,async()=>{
+    const {files,store}=memoryStore(),next=sample();
+    await uploadBackup(store,fault==="partial" ? Buffer.alloc(41*1024*1024) : sample());
+    const prior=JSON.parse(files.get(latest)!.toString()).parts as string[];
+    const remove=store.remove.bind(store),download=store.download.bind(store);
+    store.remove=(async(names:string[])=>{
+      assert.deepEqual(names,prior);
+      if(fault==="no-op") return {data:[],error:null};
+      return remove(fault==="partial"?names.slice(0,1):names);
+    }) as BackupStore["remove"];
+    store.download=(async(...args:Parameters<BackupStore["download"]>)=>{
+      if(prior.includes(args[0])) {
+        if(fault==="403" || fault==="503") return {data:null,error:{status:Number(fault),statusCode:"404"}};
+        if(fault==="400") return {data:null,error:{statusCode:"400"}};
+        if(fault==="timeout") throw Error("private detail");
+        if(fault==="ambiguous") return {data:null,error:null};
+      }
+      return download(...args);
+    }) as BackupStore["download"];
+    await assert.rejects(uploadBackup(store,next),/Backup retirement not confirmed/);
+    assert.equal(prior.filter(k=>files.has(k)).length,["no-op","partial"].includes(fault)?1:0);
+    assert.ok(files.has(pending));
+    assert.deepEqual(await downloadBackup(store),next);
+    await assert.rejects(uploadBackup(store,sample()),/Unresolved/);
+  });
+}
+
+test("a missing-object code on a failed request never authorizes a new rotation",async()=>{
+  for(const name of [pending,latest]) {
+    const {files,store}=memoryStore();
+    const read=store.download.bind(store);
+    store.download=(async(...args:Parameters<BackupStore["download"]>)=>{
+      if(args[0]===name) return {data:null,error:{status:503,statusCode:"404"}};
+      return read(...args);
+    }) as BackupStore["download"];
+    await assert.rejects(uploadBackup(store,sample()),/Cannot read backup manifest/);
+    assert.equal(files.size,0);
+  }
 });
 
 test("invalid prior manifest aborts before writes without exposing the body",async()=>{
@@ -165,6 +393,7 @@ test("manual verification rejects stale, absent and mismatched run metadata befo
   assert.deepEqual(await downloadBackup(store),payload);
   await assert.rejects(downloadBackup(store,manual),/not from this run/);
   await uploadBackup(store,payload,manual);
+  await verifyPendingBackup(store,manual,async bytes=>assert.deepEqual(bytes,payload));
   assert.deepEqual(await downloadBackup(store,manual),payload);
   assert.deepEqual(await downloadBackup(store),payload);
   const original=JSON.parse(files.get(latest)!.toString());

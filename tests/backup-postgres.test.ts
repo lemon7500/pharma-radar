@@ -28,7 +28,7 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
     assert.equal(req.headers.apikey,"local-backup-test-key");
     const url=new URL(req.url!,"http://127.0.0.1");
     const key=decodeURIComponent(url.pathname.split("pharma-backups/")[1] || "");
-    if(req.method==="GET" && key==="daily/latest.json") assert.ok(url.searchParams.has("cacheNonce"));
+    if(req.method==="GET") assert.ok(url.searchParams.has("cacheNonce"));
     if(req.method==="GET") {
       const file=files.get(key);
       res.writeHead(file?200:404,{"content-type":file?"application/octet-stream":"application/json"});
@@ -37,7 +37,12 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
     }
     const chunks:Buffer[]=[];
     for await(const chunk of req) chunks.push(Buffer.from(chunk));
-    if(req.method==="POST") files.set(key,Buffer.concat(chunks));
+    if(req.method==="POST") {
+      if(req.headers["x-upsert"]!=="true" && files.has(key)) {
+        res.writeHead(409,{"content-type":"application/json"});res.end(JSON.stringify({statusCode:"409",message:"already exists"}));return;
+      }
+      files.set(key,Buffer.concat(chunks));
+    }
     if(req.method==="DELETE") for(const name of JSON.parse(Buffer.concat(chunks).toString()).prefixes) files.delete(name);
     res.writeHead(200,{"content-type":"application/json"});res.end(JSON.stringify({Key:key}));
   });
@@ -54,8 +59,9 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
     await getBoss();await stopBoss();
     await sql.unsafe("CREATE DATABASE backup_restore_ci");created=true;
     restored=postgres(restoredUrl.toString(),{max:1});
-    const env={...process.env,DATABASE_URL:database.toString(),SUPABASE_URL:storageUrl,SUPABASE_SERVICE_ROLE_KEY:"local-backup-test-key",SUPABASE_BACKUPS_BUCKET:"pharma-backups",BACKUP_ENCRYPTION_KEY:key.toString("hex")};
+    const env={...process.env,GITHUB_EVENT_NAME:"schedule",DATABASE_URL:database.toString(),SUPABASE_URL:storageUrl,SUPABASE_SERVICE_ROLE_KEY:"local-backup-test-key",SUPABASE_BACKUPS_BUCKET:"pharma-backups",BACKUP_ENCRYPTION_KEY:key.toString("hex")};
     await run(process.execPath,["deploy/backup.ts"],env);
+    assert.deepEqual([...files.keys()].map(k=>k.endsWith(".enc")?"part":k).sort(),["daily/latest.json","part"]);
     const store=createClient(storageUrl,"local-backup-test-key",{auth:{persistSession:false,autoRefreshToken:false}}).storage.from("pharma-backups");
     await writeFile(dump,decryptBackup(await downloadBackup(store),key));
     await run(process.execPath,["deploy/restore-backup.ts",dump],{...process.env,DATABASE_URL:restoredUrl.toString()});

@@ -12,7 +12,7 @@ async function main() {
   if (!process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) throw new BackupError("Missing backup storage credentials");
   const bucket = process.env.SUPABASE_BACKUPS_BUCKET || "pharma-backups";
   const dir = path.resolve(".data/backups");
-  const size = await withTemporaryDump(dir,async file=>{
+  const payload = await withTemporaryDump(dir,async file=>{
     const env = { ...process.env, PGHOST:database.hostname, PGPORT:database.port || "5432", PGUSER:decodeURIComponent(database.username), PGPASSWORD:decodeURIComponent(database.password), PGDATABASE:database.pathname.slice(1), PGSSLMODE:database.searchParams.get("sslmode") || "require" };
     await new Promise<void>((resolve,reject)=>{
       const child=spawn("pg_dump",["--format=custom","--no-owner","--no-acl","--schema=public","--schema=pgboss","--file",file],{env,stdio:["ignore","ignore","pipe"]});
@@ -28,11 +28,10 @@ async function main() {
     });
     const dump = await readFile(file);
     if (dump.length > 250 * 1024 * 1024) throw new BackupError("Backup exceeds the free storage allocation");
-    const payload = encryptBackup(dump,key);
-    const client=createClient(process.env.SUPABASE_URL!,process.env.SUPABASE_SERVICE_ROLE_KEY!,{auth:{persistSession:false,autoRefreshToken:false}});
-    await uploadBackup(client.storage.from(bucket),payload,run);
-    return payload.length;
+    return encryptBackup(dump,key);
   });
-  console.log(`Encrypted database backup saved (${size} bytes).`);
+  const client=createClient(process.env.SUPABASE_URL!,process.env.SUPABASE_SERVICE_ROLE_KEY!,{auth:{persistSession:false,autoRefreshToken:false}});
+  await uploadBackup(client.storage.from(bucket),payload,run);
+  console.log(run ? "Encrypted backup staged for restore verification." : `Encrypted database backup saved (${payload.length} bytes).`);
 }
 await main().catch(reportBackupFailure);
