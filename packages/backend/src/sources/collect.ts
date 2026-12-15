@@ -162,7 +162,7 @@ async function store(sourceId: string, candidates: Candidate[], backfill: string
       }
       return result;
     }) : await upsertMaterial(material);
-    if (pmc && res.bibliographyConflict) pmc.conflicts++;
+    if (pmc && (res.bibliographyConflict || c.backfill === "pmc-day-conflict")) pmc.conflicts++;
     if (res.created) totals.created++;
     if (res.revised) totals.revised++;
     // Extraction first when the source wants full text and none came with the listing, else analysis.

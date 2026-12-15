@@ -271,8 +271,17 @@ test("complementary pages retain date provenance and one intact abstract, with c
   assert.deepEqual(result.bibliography?.authors, ["First Author"]);
   assert.equal(result.bibliography?.publishedDate, original);
   assert.equal(result.bibliography?.journal, "Fixture journal");
-  const other = { ...paper, firstPublicationDate: corrected, abstractText: paper.abstractText + " Another rendering." };
+  const other = { ...paper, abstractText: paper.abstractText + " Another rendering." };
   assert.deepEqual((await fetchPages(paper, other)).candidates, [reference]);
+  // Keep the first intact abstract, even when we cannot choose a publication day.
+  const conflicting = { ...other, firstPublicationDate: corrected };
+  for (const pair of [[paper, conflicting], [conflicting, paper]]) {
+    const [own] = (await fetchPages(pair[0])).candidates;
+    const expected = { ...own, backfill: "pmc-day-conflict", publishedAt: null,
+      raw: { ...own.raw as object, publicationTime: null, pmcDayConflict: true },
+      bibliography: { ...own.bibliography, publishedDate: null } };
+    assert.deepEqual((await fetchPages(...pair)).candidates, [expected]);
+  }
 });
 
 test("no fields cross conflicting titles, record URLs or identifiers even through a sparse third row", async () => {

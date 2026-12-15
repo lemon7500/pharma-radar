@@ -71,8 +71,10 @@ export async function enrichResearchMaterial(articleId: string, fetchPmc: typeof
   // Read it on the updated row, not from the snapshot before the network lookup.
   // A lookup by DOI must not silently undo a conflict held by the owning MED listing.
   await sql`UPDATE articles SET bibliography = CASE WHEN
-      (${hasOnlyPmcIssueMonth(match)} OR backfill_reason = 'pmc-issue-month') AND bibliography->>'publishedDate' IS NOT NULL
-      THEN jsonb_set(${sql.json(bibliography as never)}::jsonb, '{publishedDate}', bibliography->'publishedDate')
+      raw->'pmcDayConflict' = 'true'::jsonb
+      OR ((${hasOnlyPmcIssueMonth(match)} OR backfill_reason IN ('pmc-issue-month', 'pmc-day-conflict'))
+          AND bibliography->>'publishedDate' IS NOT NULL)
+      THEN jsonb_set(${sql.json(bibliography as never)}::jsonb, '{publishedDate}', coalesce(bibliography->'publishedDate', 'null'::jsonb))
       ELSE ${sql.json(bibliography as never)}::jsonb END,
     research_abstract = CASE WHEN ${!!useful} THEN ${abstract} ELSE research_abstract END,
     research_source_url = ${endpoint.toString()},

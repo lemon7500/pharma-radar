@@ -211,11 +211,25 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   // between the two sources' versions on every fetch. Only the article's own source revises it.
   if (existing!.source_id !== m.sourceId) return unchanged;
   if (m.bibliography && existing!.url !== m.url) return unchanged;
-  // Keep the first supported day on a month-only record until a conflicting day is reviewed.
-  // Otherwise the second delivery of the conflict would appear to confirm the first one.
-  const conflictingDay = existing!.backfill_reason === "pmc-issue-month" && prior.publishedDate
-    && bibliography.publishedDate && prior.publishedDate !== bibliography.publishedDate;
-  if (conflictingDay) unchanged.bibliographyConflict = true;
+  // On a first import the archive reason takes precedence. Keep the conflict
+  // separately so a DOI lookup or an unconfirmed listing cannot pick a side.
+  const held = existing!.backfill_reason === "pmc-issue-month" || existing!.backfill_reason === "pmc-day-conflict";
+  const sameMed = m.via === "fetch" && !!prior.pmid && prior.pmid === bibliography.pmid
+    && m.url === "https://europepmc.org/article/MED/" + prior.pmid;
+  const incomingConflict = sameMed && rawRecord?.pmcDayConflict === true;
+  const disputed = existing!.raw?.pmcDayConflict === true;
+  const sourceTime = storedSourcePublicationTime(rawRecord?.publicationTime, t.publishedAt);
+  const confirmed = sameMed && m.confirmedPmcDay && !m.backfill && sourceTime?.precision === "day"
+    && sourceTime.date === bibliography.publishedDate;
+  const conflictingDay = (held && prior.publishedDate && bibliography.publishedDate
+    && prior.publishedDate !== bibliography.publishedDate) || (disputed && bibliography.publishedDate && !confirmed);
+  if (incomingConflict || conflictingDay) unchanged.bibliographyConflict = true;
+  if (incomingConflict && !disputed) {
+    await db`UPDATE articles SET raw = jsonb_set(CASE WHEN jsonb_typeof(raw) = 'object' THEN raw ELSE '{}'::jsonb END,
+      '{pmcDayConflict}', 'true'::jsonb) WHERE id = ${existing!.id}`;
+  } else if (disputed && confirmed && !conflictingDay) {
+    await db`UPDATE articles SET raw = raw - 'pmcDayConflict' WHERE id = ${existing!.id}`;
+  }
   if (hasBibliography) {
     const merged: Bibliography = {
       doi: bibliography.doi ?? prior.doi,
@@ -231,15 +245,10 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
       WHERE id = ${existing!.id} AND bibliography IS DISTINCT FROM ${value}`;
     if (refreshed.count) unchanged.bibliographyChanged = true;
   }
-  const sourceTime = storedSourcePublicationTime(rawRecord?.publicationTime, t.publishedAt);
-  // An issue-month placeholder has no usable clock for the queue or budget classifier.
-  // Only the owning MED record can supply it, before analysis and without moving discovery,
-  // changing the archive flag, creating another job or reissuing a notification.
-  if (m.via === "fetch" && m.confirmedPmcDay && !m.backfill && existing!.backfill && !existing!.published_at
-      && prior.pmid && prior.pmid === bibliography.pmid && sourceTime?.precision === "day"
-      && sourceTime.date === bibliography.publishedDate && (!prior.publishedDate || prior.publishedDate === sourceTime.date)) {
+  // Restore only an existing job's clock. Discovery, backfill and receipts stay intact.
+  if (confirmed && !conflictingDay && existing!.backfill && !existing!.published_at) {
     const restored = await db`UPDATE articles a SET published_at = ${t.publishedAt}, published_at_claim = ${t.publishedAt}
-      WHERE a.id = ${existing!.id} AND a.backfill AND a.backfill_reason = 'pmc-issue-month'
+      WHERE a.id = ${existing!.id} AND a.backfill AND a.backfill_reason IN ('pmc-issue-month', 'pmc-day-conflict')
         AND a.published_at IS NULL AND a.published_at_claim IS NULL AND a.processing_state = 'new'
         AND a.discovered_at >= now() - interval '48 hours'
         AND ${t.publishedAt}::timestamptz >= now() - interval '48 hours'

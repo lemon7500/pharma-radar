@@ -73,16 +73,27 @@ function consolidatePages(candidates: Candidate[]): Candidate[] {
     if (rows.length < 2) continue;
     const record = /^https:\/\/europepmc\.org\/article\/(?:MED\/([1-9]\d{0,11})|PMC\/PMC[1-9]\d*|PPR\/PPR[1-9]\d*)$/.exec(url);
     if (!record) continue;
-    const first = rows[0];
-    if (!first.title || rows.some(r => r.title !== first.title || !r.bibliography)) continue;
+    if (rows.some(r => !r.bibliography)) continue;
     const bibs = rows.map(r => r.bibliography!);
     if (record[1] && bibs.some(b => b.pmid !== record[1])) continue;
     const doi = bibs.find(b => b.doi)?.doi ?? null;
     const pmid = bibs.find(b => b.pmid)?.pmid ?? null;
-    if (doi && owners.get(doi)!.size > 1) continue;
     if (bibs.some(b => (b.doi && b.doi !== doi) || (b.pmid && b.pmid !== pmid))) continue;
+    // Each row belongs to this fetch. Clear disputed MED dates before selecting
+    // an owner, even if different titles or a mirror prevent merging fields.
+    if (record[1] && new Set(bibs.map(b => b.publishedDate).filter(Boolean)).size > 1) {
+      for (const r of rows) {
+        delete r.confirmedPmcDay;
+        r.publishedAt = null;
+        r.bibliography = { ...r.bibliography!, publishedDate: null };
+        r.raw = { ...r.raw as object, publicationTime: null, pmcDayConflict: true };
+        r.backfill = "pmc-day-conflict";
+      }
+    }
+    const first = rows[0];
+    if (!first.title || rows.some(r => r.title !== first.title)) continue;
+    if (doi && owners.get(doi)!.size > 1) continue;
     // Never splice two abstracts or combine a date with another row's precision.
-    // For competing nonempty values prefer the newest page, read first.
     const dated = rows.find(r => r.publishedAt) ?? rows.find(r => r.bibliography!.publishedDate)
       ?? rows.find(r => r.backfill === "pmc-issue-month") ?? first;
     const material = rows.find(r => materialBasis(r) === "abstract")
