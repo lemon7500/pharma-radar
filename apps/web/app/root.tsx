@@ -4,7 +4,7 @@ import {
   isRouteErrorResponse, Link, Links, Meta, Outlet, Scripts, ScrollRestoration, useLoaderData, useLocation, useNavigation, useRouteError, useRouteLoaderData,
   type ShouldRevalidateFunction,
 } from "react-router";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { Route } from "./+types/root";
 import "./app.css";
 import { Sidebar } from "./components/shell/Sidebar";
@@ -12,7 +12,7 @@ import { JournalFooter } from "./components/shell/Masthead";
 import { Wordmark } from "./components/Logo";
 import { MobileTabBar } from "./components/shell/MobileTabBar";
 import { BackToTop, NavigationProgress } from "./components/shell/Chrome";
-import { currentPageRetryHref, PageLoadError } from "./components/ui/PageLoadError";
+import { currentPageRetryHref, PageLoadError, restoreRetryAnchor, timelineRetryHash } from "./components/ui/PageLoadError";
 import { THEME_BOOT_SCRIPT } from "./lib/local-state";
 import { apiGet } from "./lib/api.server";
 import { useHydratedFlag } from "./lib/hydration";
@@ -94,6 +94,12 @@ export default function App() {
   const meta = useLoaderData<typeof loader>();
   useHydratedFlag();
   const { pathname } = useLocation();
+  // Consume the one-use hint on document load even if the date left the current page.
+  useEffect(() => {
+    if (!timelineRetryHash(window.location)) return;
+    const frame = requestAnimationFrame(() => restoreRetryAnchor());
+    return () => cancelAnimationFrame(frame);
+  }, []);
   // The admin has its own chrome.
   if (pathname === "/admin" || pathname.startsWith("/admin/")) return <Outlet />;
   return (
@@ -106,9 +112,14 @@ export default function App() {
 export function ErrorBoundary() {
   const error = useRouteError();
   const site = useRouteLoaderData<typeof loader>("root");
-  const { pathname, search } = useLocation();
+  const location = useLocation();
+  const { pathname, search } = location;
+  // Fragments never reach the server. Keep the first render identical to the HTML.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
   const status = isRouteErrorResponse(error) ? error.status : 500;
-  const body = <PageLoadError status={status} retryHref={currentPageRetryHref(pathname, search)} />;
+  const retryHref = currentPageRetryHref(pathname, search, mounted ? timelineRetryHash(location) : "");
+  const body = <PageLoadError status={status} retryHref={retryHref} />;
   // Admin errors stay inside the admin's own chrome.
   if (pathname === "/admin" || pathname.startsWith("/admin/")) return body;
   return <SiteShell changelogVersion={site?.changelogVersion ?? null}>{body}</SiteShell>;

@@ -38,7 +38,7 @@ const hooks = registerHooks({
 });
 after(() => hooks.deregister());
 const { loader, default: AllPage, SearchBusy } = await import("../app/routes/all.tsx");
-const { PageLoadError, currentPageRetryHref, restoreRetryAnchor } = await import("../app/components/ui/PageLoadError.tsx");
+const { PageLoadError, currentPageRetryHref, restoreRetryAnchor, timelineRetryHash } = await import("../app/components/ui/PageLoadError.tsx");
 const { ErrorBoundary } = await import("../app/root.tsx");
 
 const pool = (q: string): PoolResponse => ({
@@ -114,6 +114,36 @@ test("a busy API response redirects to a recovery page whose retry executes the 
   } finally { globalThis.fetch = original; }
 });
 
+test("timeline retries retain publication days, topic filters and pages only where day headings exist", () => {
+  const retry = (pathname: string, search: string, hash: string) =>
+    currentPageRetryHref(pathname, search, timelineRetryHash({ pathname, search, hash }));
+  for (const [path, query] of [["/", "?focus=tcm-natural-products&page=2"], ["/topics/ai-pharma", ""],
+    ["/topics/tcm-natural-products/page/3", "?area=mechanisms&from=2024-02-01"]]) {
+    for (const hash of ["#day-2024-02-29", "#day-unknown"]) assert.equal(retry(path, query, hash), path + query + hash);
+    for (const hash of ["", "#day-2025-02-29", "#day-2026-13-01", "#day-unknown-x", "#day-2026-01-01?x", "#day-%0a", "#main"]) {
+      assert.equal(retry(path, query, hash), path + query);
+    }
+  }
+  for (const path of ["/all", "/topics", "/topics/test/edit", "/admin", "/items/test"]) {
+    assert.equal(retry(path, "", "#day-unknown"), path);
+  }
+  assert.equal(retry("/topics/test", "?view=areas", "#day-unknown"), "/topics/test?view=areas");
+});
+
+test("failed timeline documents keep a fragment-free SSR fallback and preserve the original query", async () => {
+  for (const path of ["/?focus=tcm-natural-products&page=2", "/topics/test/page/2?area=mechanisms"]) {
+    const router = createMemoryRouter([{ id: "root", path: "*", ErrorBoundary,
+      loader: () => { throw new Response("fixture", { status: 503 }); } }], { initialEntries: [path + "#day-2026-01-05"] });
+    try {
+      await idle(router);
+      const html = render(router);
+      assert.match(html, /重新加载此页/);
+      assert.ok(html.includes(`href="${path.replaceAll("&", "&amp;")}"`));
+      assert.ok(!html.includes("#day-2026-01-05"));
+    } finally { router.dispose(); }
+  }
+});
+
 test("restricted history access cannot interrupt a successfully loaded detail", () => {
   const denied = () => { throw new Error("unavailable"); };
   for (const view of [{ get history() { return denied(); } }, { history: { get state() { return denied(); } } }]) {
@@ -141,6 +171,33 @@ test("fragment recovery runs once after an explicit retry and respects the curre
     restoreRetryAnchor(view);
     assert.deepEqual(calls, mode === "outside" ? ["research-citation"] : [], mode);
     if (mode !== "denied") assert.deepEqual(history.state, entry);
+  }
+});
+
+test("short-screen retries correct the error document offset once without overriding new scrolling", () => {
+  for (const { previous, y, top, scroll } of [
+    { previous: 228, y: 228, top: 3427, scroll: true },
+    { previous: 228.5, y: 229, top: -50, scroll: true },
+    { previous: 228, y: 0, top: 290, scroll: true },
+    { previous: 228, y: 228, top: 10, scroll: false },
+    { previous: 228, y: 310, top: 3000, scroll: false },
+    { previous: "228", y: 228, top: 3000, scroll: false },
+    { previous: -2, y: -2, top: 3000, scroll: false },
+    { previous: undefined, y: 228, top: 3000, scroll: false },
+  ]) {
+    const entry = { idx: 2, key: "day", usr: { source: "topic" } };
+    const hash = "#day-2026-12-10", calls: string[] = [];
+    const history = { state: { ...entry, retryAnchor: hash, retryScrollY: previous },
+      replaceState(state: typeof entry) { Object.assign(this, { state }); } };
+    const view = { history, location: { hash }, scrollY: y, innerHeight: 320,
+      document: { getElementById: (id: string) => ({
+        getBoundingClientRect: () => ({ top }), scrollIntoView: () => calls.push(id),
+      }) },
+    } as unknown as Window;
+    restoreRetryAnchor(view);
+    restoreRetryAnchor(view);
+    assert.deepEqual(calls, scroll ? ["day-2026-12-10"] : []);
+    assert.deepEqual(history.state, entry);
   }
 });
 
