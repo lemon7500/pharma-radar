@@ -46,3 +46,14 @@ test("rejects arbitrary details, fake request labels and extended messages befor
     "Request timed out at private", "请求取消 <example>",
   ]) assert.equal(sourceIssue(raw), "其他采集异常（原文已隐藏）");
 });
+
+test("runs can filter a mix of legacy errors and sanitized labels without exposing raw messages", () => {
+  for (const detail of [fixed + "HTTP 503", "请求超时", "预算等待", "其他采集异常（原文已隐藏）"]) {
+    assert.equal(sourceIssue(detail, true), detail);
+  }
+  assert.equal(sourceIssue(prefix + fixed + "HTTP 503", true), fixed + "HTTP 503");
+  assert.equal(sourceIssue(fixed + "HTTP 503"), "其他采集异常（原文已隐藏）");
+  for (const detail of [fixed + "HTTP 503 extra", "预算等待\n", "HTTP 503", "请求超时 https://example.invalid/"]) {
+    assert.equal(sourceIssue(detail, true), "其他采集异常（原文已隐藏）");
+  }
+});

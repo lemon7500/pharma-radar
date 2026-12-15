@@ -1,5 +1,6 @@
 // Runs view: task timeline, queue backlog, source lag, error classes, process
 // heartbeats, and the receipts and deliveries whose outcome needs an operator.
+import { sourceIssue } from "@aihot/contracts/source-issue";
 import { sql } from "../db.ts";
 import { audit } from "./auth.ts";
 import { Conflict } from "./sources.ts";
@@ -13,7 +14,7 @@ import { publicationLatency } from "./publication-latency.ts";
 const STALE_HEARTBEAT_MS = 3 * 60_000;
 
 export async function runsOverview() {
-  const [heartbeats, latest, timeline, queues, failedJobs, lagging, receipts, receiptIssues, deliveries, errors, ingest, leaderboard, latency] = await Promise.all([
+  const [heartbeats, latest, timeline, queues, failedJobs, sourceRows, receipts, receiptIssues, deliveries, errors, ingest, leaderboard, latency] = await Promise.all([
     sql<{ key: string; value: Record<string, unknown>; updated_at: Date }[]>`SELECT key, value, updated_at FROM settings WHERE key LIKE 'heartbeat.%' ORDER BY key`,
     sql`
       WITH latest AS (
@@ -36,12 +37,26 @@ export async function runsOverview() {
       FROM pgboss.job j WHERE state = 'failed' AND completed_on > now() - interval '24 hours'
         AND NOT EXISTS (SELECT 1 FROM event_job_deferral_imports i WHERE i.source_job_id=j.id)
       GROUP BY 1 ORDER BY 2 DESC`,
-    sql`
-      SELECT id, name, kind, health, fail_count, last_ok_at, last_fetch_at, next_fetch_at, interval_minutes, left(last_error, 200) AS last_error
-      FROM sources
-      WHERE enabled AND kind NOT IN ('mp_account', 'external')
-        AND (health = 'failing' OR next_fetch_at < now() - interval '30 minutes' OR last_ok_at < now() - make_interval(mins => greatest(interval_minutes * 6, 360)))
-      ORDER BY health = 'failing' DESC, next_fetch_at LIMIT 60`,
+    sql<{
+      id: string; name: string; kind: string; health: string; fail_count: number; interval_minutes: number;
+      last_ok_at: Date | null; last_fetch_at: Date | null; next_fetch_at: Date | null; last_error: string | null;
+      attention: boolean; overdue: boolean; stale: boolean; source_total: number; attention_total: number;
+    }[]>`
+      WITH active_sources AS (
+        SELECT id, name, kind, health, fail_count, last_ok_at, last_fetch_at, next_fetch_at, interval_minutes,
+          CASE WHEN length(last_error) > 200 THEN 'hidden' ELSE last_error END AS last_error,
+          coalesce(next_fetch_at < now() - interval '30 minutes', false) AS overdue,
+          coalesce(last_ok_at < now() - make_interval(mins => greatest(interval_minutes * 6, 360)), false) AS stale
+        FROM sources WHERE enabled AND kind NOT IN ('mp_account', 'external')
+      ), checks AS (
+        SELECT *, (health <> 'ok' OR fail_count > 0 OR coalesce(last_error, '') <> ''
+          OR last_ok_at IS NULL OR last_fetch_at IS NULL OR next_fetch_at IS NULL OR overdue OR stale) AS attention
+        FROM active_sources
+      )
+      SELECT *, (count(*) OVER ())::int AS source_total,
+        (count(*) FILTER (WHERE attention) OVER ())::int AS attention_total
+      FROM checks ORDER BY attention DESC, health = 'failing' DESC, health = 'degraded' DESC,
+        next_fetch_at NULLS FIRST, id LIMIT 60`,
     sql<{ status: string; n: number }[]>`SELECT status, count(*)::int AS n FROM receipts WHERE created_at > now() - interval '7 days' GROUP BY 1`,
     sql`
       SELECT r.*, a.started_at AS attempt_started_at,
@@ -71,6 +86,9 @@ export async function runsOverview() {
   // Articles waiting to retry after a passing provider problem (they are not failed).
   const [retrying] = await sql<{ n: number; next: Date | null }[]>`
     SELECT count(*)::int AS n, min(processing_retry_at) AS next FROM articles WHERE processing_state = 'new' AND processing_attempts > 0`;
+  const rows = sourceRows.map(({ source_total, attention_total, ...source }) => ({
+    ...source, last_error: sourceIssue(source.last_error),
+  }));
   const now = Date.now();
   const [research] = await sql`SELECT count(*)::int AS total,
     count(*) FILTER(WHERE p.research->>'status'='ready')::int AS ready,
@@ -102,7 +120,8 @@ export async function runsOverview() {
     timeline,
     queues,
     failedJobs,
-    lagging,
+    sourceChecks: { total: sourceRows[0]?.source_total ?? 0, attention: sourceRows[0]?.attention_total ?? 0, rows },
+    lagging: rows.filter(s => s.attention),
     receipts: {
       counts: Object.fromEntries(receipts.map((r) => [r.status, r.n])),
       unknownTotal: receiptIssues[0]?.unknown_total ?? 0,
