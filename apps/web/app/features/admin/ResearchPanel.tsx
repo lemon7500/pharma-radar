@@ -58,7 +58,7 @@ export function AdminResearchPanel({ article,publication,override,base }: {artic
     <p className="text-[12px] leading-relaxed text-ink-3">只改书目时，系统会重新核验导读，自动生成的内容仍可更新。请以出版方的发表记录为准，留意录用日和入库日的区别。</p>
     <Field label="DOI"><Input value={metadata.doi || ""} onChange={e => setMetadata({...metadata,doi:e.target.value.trim().toLowerCase() || null})} /></Field>
     <Field label="PMID"><Input value={metadata.pmid || ""} onChange={e => setMetadata({...metadata,pmid:e.target.value.trim() || null})} /></Field>
-    <Field label="作者（每行一位，保持来源顺序）"><Textarea rows={3} value={metadata.authors.join("\n")} onChange={e => setMetadata({...metadata,authors:e.target.value.split("\n").map(v=>v.trim()).filter(Boolean)})} /></Field>
+    <Field label="作者（每行一位，保持来源顺序）"><Textarea rows={3} value={metadata.authors.join("\n")} onChange={e => setMetadata({...metadata,authors:e.target.value.split("\n")})} /></Field>
     <Field label="期刊"><Input value={metadata.journal || ""} onChange={e => setMetadata({...metadata,journal:e.target.value || null})} /></Field>
     <Field label="发表日期"><Input type="date" value={metadata.publishedDate || ""} onChange={e => setMetadata({...metadata,publishedDate:e.target.value || null})} /></Field>
     <label className="my-3 flex min-h-11 items-center gap-2 text-[13px]"><input type="checkbox" checked={useMaterial} onChange={e => setUseMaterial(e.target.checked)} />使用人工补核材料验证研究字段</label>
