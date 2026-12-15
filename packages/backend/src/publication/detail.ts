@@ -8,12 +8,13 @@ import { ITEM_COLUMNS, ITEM_FROM, editorialSourceCondition, publicResearchScope,
 import { itemUrl } from "./links.ts";
 import { hasItemPage } from "./rules.ts";
 import { SITE } from "@aihot/industry/site";
-import { publicationLabel } from "@aihot/contracts/publication-time";
+import { publicationLabel, mergedPublicationNotice } from "@aihot/contracts/publication-time";
 import { publicPublicationTime } from "./time.ts";
 import { researchBasisLabel, RESEARCH_CLAIMS, RESEARCH_AREAS, RESEARCH_FOCI, DOCUMENT_TYPES, EVIDENCE_STAGES, SOURCE_ORIGINS } from "@aihot/contracts/research";
 
 interface DetailRow extends ItemRow {
-  canonical_article_id:string|null;
+  canonical_article_id: string | null;
+  canonical_publication_date: string | null;
   body_html: string | null;
   body_text: string | null;
   body_status: string;
@@ -39,12 +40,35 @@ function withOutline(html: string): { html: string; outline: OutlineEntry[] } {
   return { html: out, outline };
 }
 
-async function loadRow(id: string): Promise<DetailRow | null> {
-  const [row] = await sql<DetailRow[]>`
-    SELECT ${ITEM_COLUMNS}, a.canonical_article_id, a.body_html, a.body_text, a.body_status, tr.body_html AS tr_html, tr.complete AS tr_complete
+async function loadRow(id: string, now = new Date()): Promise<DetailRow | null> {
+  type Joined = Omit<DetailRow, "canonical_publication_date"> & {
+    main_published_at: Date | null;
+    main_day: string | null;
+    main_source_time: unknown;
+  };
+  // A stored DOI pointer can outlive a correction, withdrawal or source change.
+  // Only compare the two reader-visible records. Never use the main date as the old date.
+  const [row] = await sql<Joined[]>`
+    SELECT ${ITEM_COLUMNS}, main.article_id AS canonical_article_id, main.published_at AS main_published_at,
+      main.day AS main_day, main.source_time AS main_source_time,
+      a.body_html, a.body_text, a.body_status, tr.body_html AS tr_html, tr.complete AS tr_complete
     ${ITEM_FROM}
+    LEFT JOIN LATERAL (
+      SELECT cp.article_id, cp.published_at, cp.research->'bibliography'->>'publishedDate' AS day,
+        ca.raw->'publicationTime' AS source_time
+      FROM publications cp JOIN articles ca ON ca.id = cp.article_id
+      JOIN sources cs ON cs.id = cp.source_id AND cs.participation_mode = 'editorial'
+      WHERE cp.article_id = a.canonical_article_id AND ca.canonical_article_id IS NULL
+        AND p.visibility = 'public' AND cp.visibility = 'public'
+        AND nullif(p.research->'bibliography'->>'doi', '') = cp.research->'bibliography'->>'doi'
+    ) main ON true
     WHERE p.article_id = ${id}`;
-  return row ?? null;
+  if (!row) return null;
+  const { main_published_at, main_day, main_source_time, ...detail } = row;
+  const date = detail.canonical_article_id ? publicPublicationTime({
+    published_at: main_published_at, publication_date: main_day, source_publication_time: main_source_time,
+  }, now).date : null;
+  return { ...detail, canonical_publication_date: date };
 }
 
 /**
@@ -52,10 +76,10 @@ async function loadRow(id: string): Promise<DetailRow | null> {
  * Chinese summary yet) keep a noindex page; withdrawn and hot_signal items are a 404.
  */
 export async function loadItemDetail(id: string, now = new Date()): Promise<DetailResult> {
-  const row = await loadRow(id);
+  const row = await loadRow(id, now);
   if (!row || !hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) return { kind: "not_found" };
 
-  const summary = toItemSummary(row);
+  const summary = toItemSummary(row, now);
   if (row.channel === "x") summary.x = xView(row, false, true);
   if (row.visibility === "summary-only") {
     const detail: ItemDetail = {
@@ -132,7 +156,8 @@ export async function loadItemDetail(id: string, now = new Date()): Promise<Deta
 
   const detail: ItemDetail = {
     ...summary,
-    canonicalId:row.canonical_article_id,
+    canonicalId: row.canonical_article_id,
+    ...(row.canonical_article_id && { canonicalPublicationDate: row.canonical_publication_date }),
     researchSources:(await sql<{name:string;url:string}[]>`SELECT DISTINCT s.name,coalesce(d.source_url,a.url) AS url
       FROM article_discoveries d JOIN sources s ON s.id=d.source_id JOIN articles a ON a.id=d.article_id
       WHERE d.article_id=${row.canonical_article_id || id} AND s.participation_mode='editorial' ORDER BY s.name`).filter(v=>/^https?:\/\//i.test(v.url)),
@@ -163,22 +188,27 @@ export function markdownAvailable(row: {
 const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-" });
 
 export async function exportMarkdown(id: string): Promise<{ filename: string; body: string } | null> {
-  const row = await loadRow(id);
+  const now = new Date();
+  const row = await loadRow(id, now);
   if (!row || !markdownAvailable(row)) return null;
   const lines: string[] = [];
   lines.push(`# ${row.title}`, "");
   if (row.original_title) lines.push(`> 原标题：${row.original_title}`, "");
   lines.push(`- 来源：${row.source_name}`);
-  const time = publicPublicationTime(row);
-  lines.push(`- 发表时间：${publicationLabel(time)}`);
+  const time = publicPublicationTime(row, now);
+  lines.push(`- ${row.canonical_article_id ? "旧入口记录的发表时间" : "发表时间"}：${publicationLabel(time)}`);
   lines.push(`- 本站收录时间：${row.discovered_at.toISOString()}`);
   lines.push(`- ${SITE.name}：${itemUrl(row.id)}`);
   lines.push(`- 原文：${row.url}`, "");
+  if (row.canonical_article_id) {
+    const notice = mergedPublicationNotice(time.date, row.canonical_publication_date);
+    lines.push(`> ${notice}[查看主记录](${itemUrl(row.canonical_article_id)})`, "");
+  }
   const r = publicResearchScope(row);
   if (r && row.channel !== "x") {
     const b = r.bibliography;
     lines.push("## 文献信息", "", `- 作者：${b.authors.join("；") || "待确认"}`, `- 期刊：${b.journal || row.source_name}`,
-      `- DOI：${b.doi || "待确认"}`, `- 发表日期：${time.date || "待确认"}`,
+      `- DOI：${b.doi || "待确认"}`, `- ${row.canonical_article_id ? "旧入口发表日期" : "发表日期"}：${time.date || "待确认"}`,
       `- 同行评议：${b.isPreprint ? "预印本，尚未确认同行评议" : "以来源记录为准"}`,
       `- 文献类型：${DOCUMENT_TYPES.find(v => v.key === r.documentType)?.label || "待确认"}`,
       `- 来源属性：${SOURCE_ORIGINS.find(v => v.key === r.origin)?.label || "待确认"}`,
