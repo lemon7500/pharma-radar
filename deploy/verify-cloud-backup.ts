@@ -3,6 +3,7 @@ import {spawn} from "node:child_process";
 import {writeFile} from "node:fs/promises";
 import path from "node:path";
 import postgres from "postgres";
+import {checkRestoredDatabase} from "./restore-check.ts";
 import {createClient} from "@supabase/supabase-js";
 import {BackupError,reportBackupFailure,withTemporaryDump,downloadBackup,verifyPendingBackup,decryptBackup,manualBackupRun} from "./backup-files.ts";
 
@@ -31,16 +32,8 @@ async function main() {
      });
      const db=postgres(target.toString(),{max:1,onnotice:()=>{}});
      try {
-      const [sources]=await db<{n:number}[]>`SELECT count(*)::int AS n FROM sources`;
-      const [migrations]=await db<{n:number}[]>`SELECT count(*)::int AS n FROM schema_migrations`;
-      const [unsecured]=await db<{n:number}[]>`SELECT count(*)::int AS n FROM pg_class c JOIN pg_namespace s ON s.oid=c.relnamespace WHERE s.nspname='public' AND c.relkind='r' AND NOT c.relrowsecurity`;
-      if(sources!.n!==5 || migrations!.n<37 || unsecured!.n!==0) throw new BackupError("Restored application schema validation failed");
-      const counts:Record<string,number>={};
-      for(const name of ["articles","analyses","receipts","publications"]) {
-       const [row]=await db<{n:number}[]>`SELECT count(*)::int AS n FROM ${db(name)}`;
-       counts[name]=row!.n;
-      }
-      return {cloudBackupRestored:true,sources:sources!.n,migrations:migrations!.n,rlsAllPublicTables:true,counts};
+      const checked=await db.begin("isolation level repeatable read read only", tx=>checkRestoredDatabase(tx));
+      return {cloudBackupRestored:true,...checked};
      } finally {await db.end();}
     });
   }

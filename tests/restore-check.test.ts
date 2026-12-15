@@ -1,0 +1,96 @@
+// Check restored-schema acceptance on an isolated fixture. No cloud storage or pg_dump required.
+import "./setup.ts";
+import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+import { after, before, test } from "node:test";
+import { closeDb, sql } from "@aihot/backend/db";
+import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
+import { checkRestoredDatabase } from "../deploy/restore-check.ts";
+
+const migrations = readdirSync(new URL("../database/migrations/", import.meta.url)).filter(f => f.endsWith(".sql")).sort();
+const last = "0049_feedback_screenshot_cleanup.sql";
+
+before(async () => {
+  const target = new URL(process.env.DATABASE_URL!);
+  assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(target.hostname));
+  assert.match(target.pathname, /^\/[A-Za-z0-9_]+_(?:test|ci)$/);
+  assert.ok([...target.searchParams.keys()].every(k => k === "sslmode"));
+  const [local] = await sql`SELECT current_database() AS name, to_regclass('pgboss.version') IS NOT NULL AS initialized`;
+  assert.equal(local.name, target.pathname.slice(1));
+  // Standalone runs may only have migrations. Do not start a supervisor over an existing queue.
+  if (!local.initialized) {
+    try { await getBoss(); } finally { await stopBoss(); }
+  }
+});
+after(closeDb);
+
+test("restore verification accepts a complete database and rejects incomplete snapshots", async t => {
+  const rollback = new Error("roll back isolated restore checks");
+  await assert.rejects(sql.begin(async tx => {
+    await tx`SET LOCAL lock_timeout = '5s'`;
+    // Other test files share this database. Replace their rows only inside this transaction.
+    await tx`TRUNCATE public.sources, public.receipts CASCADE`;
+    await tx`INSERT INTO public.budgets(service,per_minute,per_hour,per_day)
+      VALUES ('llm',20,200,500) ON CONFLICT (service) DO NOTHING`;
+    await tx`INSERT INTO public.settings(key,value)
+      VALUES ('processing.request-reserve','{"enabled":true,"perHour":40,"perDay":200}')
+      ON CONFLICT (key) DO NOTHING`;
+    await tx`INSERT INTO sources(id,name,kind,enabled)
+      SELECT 's'||i,'Synthetic '||i,'external',false FROM generate_series(1,5) i`;
+    await tx`INSERT INTO articles(id,source_id,identity_key,url,title,discovered_at,timeline_at)
+      VALUES ('item','s1','item','http://127.0.0.1:1/item','Fixture',now(),now())`;
+    // Use explicit serial IDs so rollback leaves the shared sequences alone.
+    await tx`INSERT INTO receipts(id,logical_key,service,purpose,status,origin)
+      VALUES (1,'fixture','test','offline','completed','imported')`;
+    await tx`INSERT INTO analyses(id,article_id,input_revision,origin) VALUES (1,'item',1,'rule')`;
+    await tx`INSERT INTO publications(article_id,analysis_id,title,source_id,channel,url,discovered_at,timeline_at,sort_at)
+      SELECT id,1,title,source_id,'news',url,discovered_at,timeline_at,timeline_at FROM articles`;
+
+    assert.deepEqual((await tx`SELECT name FROM schema_migrations`).map(r => r.name).sort(), migrations);
+    assert.ok(migrations.includes(last));
+    const report = await checkRestoredDatabase(tx);
+    assert.equal(report.sources, 5);
+    assert.equal(report.migrations, migrations.length);
+    assert.equal(report.rlsAllPublicTables, true);
+    for (const table of ["articles", "analyses", "receipts", "publications"]) assert.equal(report.counts[table], 1);
+
+    await assert.rejects(tx.savepoint(async sp => {
+      await sp`UPDATE public.publications SET analysis_id=NULL, index_only=true`;
+      assert.deepEqual(await checkRestoredDatabase(sp), report);
+      throw rollback;
+    }), error => error === rollback);
+
+    // Renames preserve the table count. A count-only verifier must not pass these cases.
+    const cases = [
+      ["missing migration", "DELETE FROM schema_migrations WHERE name='0049_feedback_screenshot_cleanup.sql'"],
+      ["same number of migrations with an unrelated name", "UPDATE schema_migrations SET name='0049_unrelated.sql' WHERE name='0049_feedback_screenshot_cleanup.sql'"],
+      ["missing screenshot cleanup column despite recorded migration", "ALTER TABLE public.feedback DROP COLUMN screenshot_cleanup_key"],
+      ["missing feedback table", "ALTER TABLE public.feedback RENAME TO unrelated_feedback"],
+      ["missing queue table", "ALTER TABLE pgboss.queue RENAME TO unrelated_queue"],
+      ["missing job table", "ALTER TABLE pgboss.job RENAME TO unrelated_job"],
+      ["missing queue schema version", "DELETE FROM pgboss.version"],
+      ["row-level security disabled", "ALTER TABLE public.feedback DISABLE ROW LEVEL SECURITY"],
+      ["missing audit log", "ALTER TABLE public.audit_log RENAME TO unrelated_audit"],
+      ["missing feedback attempt cleanup flag", "ALTER TABLE public.feedback_submission_attempts DROP COLUMN cleanup_needed"],
+      ["empty receipts", "DELETE FROM public.receipts"],
+      ["dangling publication analysis", "UPDATE public.publications SET analysis_id=999"],
+      ["analysis belongs to another article", "WITH added AS (INSERT INTO public.articles(id,source_id,identity_key,url,title,discovered_at,timeline_at) VALUES ('other','s2','other','http://127.0.0.1:1/other','Other',now(),now()) RETURNING id) UPDATE public.analyses SET article_id=(SELECT id FROM added)"],
+      ["detached default job partition", "ALTER TABLE pgboss.job DETACH PARTITION pgboss.job_common"],
+      ["missing editorial overrides", "ALTER TABLE public.editorial_overrides RENAME TO unrelated_overrides"],
+      ["missing model budget", "DELETE FROM public.budgets WHERE service='llm'"],
+      ["missing model reserve", "DELETE FROM public.settings WHERE key='processing.request-reserve'"],
+      ["missing source", "DELETE FROM public.sources WHERE id='s5'"],
+    ] as const;
+    for (const [name, damage] of cases) {
+      await t.test(name, async () => {
+        await assert.rejects(tx.savepoint(async sp => {
+          await sp.unsafe(damage);
+          await assert.rejects(checkRestoredDatabase(sp), { message: "Restored application schema validation failed" });
+          throw rollback;
+        }), error => error === rollback);
+      });
+    }
+    assert.deepEqual(await checkRestoredDatabase(tx), report);
+    throw rollback;
+  }), error => error === rollback);
+});
