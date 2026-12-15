@@ -2,6 +2,7 @@
 // Validate against the release doing the restore, not an arbitrary migration count.
 import { readdir } from "node:fs/promises";
 import type postgres from "postgres";
+import bossPackage from "pg-boss/package.json" with { type: "json" };
 import { BackupError } from "./backup-files.ts";
 
 const requiredColumns = [
@@ -37,19 +38,36 @@ export async function checkRestoredDatabase(db: postgres.TransactionSql) {
     const keys = new Set(columns.map(c => c.key));
     if (columns.some(c => c.insecure) || requiredColumns.some(key => !keys.has(key))) throw failure;
 
-    // A detached default partition leaves the parent and its columns intact.
+    // Require the actual LIST (name) parent. A plain table has no pg_partitioned_table row.
     const [guards] = await db<{queue:boolean, budget:boolean, reserve:boolean}[]>`
-      SELECT NOT EXISTS (
-        SELECT 1 FROM pg_catalog.pg_partitioned_table
-        WHERE partrelid = 'pgboss.job'::regclass
-          AND partdefid IS DISTINCT FROM pg_catalog.to_regclass('pgboss.job_common')::oid
+      SELECT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_partitioned_table p
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = p.partrelid AND a.attnum = p.partattrs[0]
+        WHERE p.partrelid = 'pgboss.job'::regclass AND p.partstrat = 'l'
+          AND p.partnatts = 1 AND a.attname = 'name' AND NOT a.attisdropped
+          AND p.partdefid = pg_catalog.to_regclass('pgboss.job_common')::oid
       ) AS queue,
-      EXISTS (SELECT 1 FROM public.budgets WHERE service = 'llm') AS budget,
-      EXISTS (SELECT 1 FROM public.settings WHERE key = 'processing.request-reserve') AS reserve`;
+      EXISTS (
+        SELECT 1 FROM public.budgets WHERE service = 'llm'
+          AND per_minute >= 0 AND per_hour >= 0 AND per_day >= 0
+      ) AS budget,
+      EXISTS (
+        SELECT 1 FROM public.settings WHERE key = 'processing.request-reserve'
+          AND jsonb_typeof(value) = 'object' AND jsonb_typeof(value->'enabled') = 'boolean'
+          AND NOT EXISTS (
+            SELECT 1 FROM (VALUES (value->'perHour'), (value->'perDay')) AS limits(amount)
+            WHERE amount IS NOT NULL AND CASE
+              WHEN jsonb_typeof(amount) <> 'number' THEN true
+              ELSE amount::numeric NOT BETWEEN 0 AND 9007199254740991
+                OR trunc(amount::numeric) <> amount::numeric
+            END
+          )
+      ) AS reserve`;
     if (!guards?.queue || !guards.budget || !guards.reserve) throw failure;
 
+    // The verification transaction is read-only. Do not assume startup migrations can fix a mismatch.
     const versions = await db<{version:number}[]>`SELECT version FROM pgboss.version`;
-    if (versions.length !== 1 || !(versions[0]!.version > 0)) throw failure;
+    if (versions.length !== 1 || versions[0]!.version !== bossPackage.pgboss.schema) throw failure;
     const [source] = await db<{n:number}[]>`SELECT count(*)::int AS n FROM public.sources`;
     if (source?.n !== 5) throw failure;
     const counts: Record<string, number> = {};

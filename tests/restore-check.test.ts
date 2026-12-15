@@ -60,6 +60,43 @@ test("restore verification accepts a complete database and rejects incomplete sn
       throw rollback;
     }), error => error === rollback);
 
+    // Zero is a valid pause. Disabled reservations and omitted numeric defaults are supported.
+    for (const policy of [{enabled: false}, {enabled: true}, {enabled: true, perHour: 0, perDay: 0},
+      {enabled: true, perHour: 199, perDay: 499}]) {
+      await t.test("valid policy " + JSON.stringify(policy), async () => {
+        await assert.rejects(tx.savepoint(async sp => {
+          await sp`UPDATE public.budgets SET per_minute=0, per_hour=0, per_day=0 WHERE service='llm'`;
+          await sp`UPDATE public.settings SET value=${sp.json(policy)} WHERE key='processing.request-reserve'`;
+          assert.deepEqual(await checkRestoredDatabase(sp), report);
+          throw rollback;
+        }), error => error === rollback);
+      });
+    }
+
+    await t.test("ordinary table with the job columns cannot replace the partitioned parent", async () => {
+      await assert.rejects(tx.savepoint(async sp => {
+        await sp`ALTER TABLE pgboss.job RENAME TO old_job`;
+        await sp`CREATE TABLE pgboss.job (LIKE pgboss.old_job)`;
+        await assert.rejects(checkRestoredDatabase(sp), { message: "Restored application schema validation failed" });
+        throw rollback;
+      }), error => error === rollback);
+    });
+
+    for (const [name, value] of [
+      ["null", "null"], ["array", "[]"], ["missing switch", "{}"], ["string switch", '{"enabled":"true"}'],
+      ["null hour", '{"enabled":true,"perHour":null}'], ["string day", '{"enabled":true,"perDay":"200"}'],
+      ["negative hour", '{"enabled":true,"perHour":-1}'], ["fractional day", '{"enabled":true,"perDay":1.25}'],
+      ["unsafe integer", '{"enabled":false,"perDay":9007199254740992}'],
+    ] as const) {
+      await t.test("malformed reserve: " + name, async () => {
+        await assert.rejects(tx.savepoint(async sp => {
+          await sp`UPDATE public.settings SET value=${value}::text::jsonb WHERE key='processing.request-reserve'`;
+          await assert.rejects(checkRestoredDatabase(sp), { message: "Restored application schema validation failed" });
+          throw rollback;
+        }), error => error === rollback);
+      });
+    }
+
     // Renames preserve the table count. A count-only verifier must not pass these cases.
     const cases = [
       ["missing migration", "DELETE FROM schema_migrations WHERE name='0049_feedback_screenshot_cleanup.sql'"],
@@ -69,6 +106,11 @@ test("restore verification accepts a complete database and rejects incomplete sn
       ["missing queue table", "ALTER TABLE pgboss.queue RENAME TO unrelated_queue"],
       ["missing job table", "ALTER TABLE pgboss.job RENAME TO unrelated_job"],
       ["missing queue schema version", "DELETE FROM pgboss.version"],
+      ["older queue schema", "UPDATE pgboss.version SET version=version-1"],
+      ["newer queue schema", "UPDATE pgboss.version SET version=version+1"],
+      ["negative minute budget", "UPDATE public.budgets SET per_minute=-1 WHERE service='llm'"],
+      ["negative hour budget", "UPDATE public.budgets SET per_hour=-1 WHERE service='llm'"],
+      ["negative day budget", "UPDATE public.budgets SET per_day=-1 WHERE service='llm'"],
       ["row-level security disabled", "ALTER TABLE public.feedback DISABLE ROW LEVEL SECURITY"],
       ["missing audit log", "ALTER TABLE public.audit_log RENAME TO unrelated_audit"],
       ["missing feedback attempt cleanup flag", "ALTER TABLE public.feedback_submission_attempts DROP COLUMN cleanup_needed"],
