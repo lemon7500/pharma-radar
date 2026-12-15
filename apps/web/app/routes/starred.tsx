@@ -45,7 +45,8 @@ export default function StarredPage() {
       state: { ...state, readingList: { sort, unread, ...next } },
     });
   }
-  const timeOf = (s:typeof starred[number]) => s.publicationTime ?? publicationTime({publishedAt:s.publishedAt,research:s.publishedDate ? {bibliography:{publishedDate:s.publishedDate}} : null});
+  const [availability, setAvailability] = useState<Record<string, BookmarkAvailability>>(() => Object.create(null));
+  const timeOf = (s:typeof starred[number]) => availability[s.id]?.publicationTime ?? s.publicationTime ?? publicationTime({publishedAt:s.publishedAt,research:s.publishedDate ? {bibliography:{publishedDate:s.publishedDate}} : null});
   const visible = starred.filter(s => issues.read || !unread || !read.has(s.id)).slice().sort((a,b) => {
     if(sort === "saved") return Date.parse(b.savedAt) - Date.parse(a.savedAt);
     const at = timeOf(a).date, bt = timeOf(b).date;
@@ -53,7 +54,6 @@ export default function StarredPage() {
     return `${bt} ${timeOf(b).time || ""}`.localeCompare(`${at} ${timeOf(a).time || ""}`) || Date.parse(b.savedAt) - Date.parse(a.savedAt);
   });
   const [mounted, setMounted] = useState(false);
-  const [availability, setAvailability] = useState<Record<string, BookmarkAvailability>>(() => Object.create(null));
   const [checking, setChecking] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [backup, setBackup] = useState<ReturnType<typeof backupParts> | null>(null);
@@ -144,7 +144,7 @@ export default function StarredPage() {
           <input ref={fileRef} type="file" aria-label="导入阅读清单备份" accept="application/json,.json" hidden onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; void doImport(file); }} />
         </div>
       </header>
-      <p className="rounded-tile border border-line bg-surface px-4 py-2.5 text-[12.5px] text-ink-3">收藏和已读记录保存在当前浏览器，换设备前请先导出。导入时保留原有收藏和发表日期，具体发表时刻请打开资料页核对。</p>
+      <p className="rounded-tile border border-line bg-surface px-4 py-2.5 text-[12.5px] text-ink-3">收藏和已读记录保存在当前浏览器，换设备前请先导出。发表时间以资料页为准。标有「本机记录」的日期来自收藏或导入时的记录，可能已更新。</p>
       <p className="mt-2 text-[12.5px] leading-relaxed text-ink-3">本机最多保存 {STARRED_LIMIT} 条收藏。达到上限后会暂停新增。请先导出备份，再移除不需要的收藏。</p>
       {backup && (
         <section className="mt-3 rounded-tile border border-line bg-surface px-4 py-2 text-[13px]" aria-label="分卷备份">
@@ -169,7 +169,7 @@ export default function StarredPage() {
       {mounted && starred.length > 0 && <div className="reading-list-toolbar"><span>{visible.length} 条资料</span><label>排序<select value={sort} onChange={e => updateView({ sort: e.target.value })}><option value="saved">最近收藏</option><option value="published">最近发表</option></select></label><label><input type="checkbox" disabled={!!issues.read} checked={!issues.read && unread} onChange={e => updateView({ unread: e.target.checked })} /> 仅看未读</label></div>}
       {mounted && starred.length > 0 && (
         <div className="mt-2 text-[12.5px] text-ink-3">
-          <p>使用资料编号核验公开状态，收藏标题、摘要和已读记录留在本机。<Link to="/privacy" className="underline">查看隐私说明</Link></p>
+          <p>使用资料编号核验公开状态和发表时间，收藏标题、摘要和已读记录留在本机。<Link to="/privacy" className="underline">查看隐私说明</Link></p>
           <div role="status">
             {checking ? "正在核验公开状态…" : unconfirmed > 0 ? (
               <div className="flex flex-wrap items-center gap-x-3">
@@ -202,13 +202,15 @@ export default function StarredPage() {
       ) : (
         <ul className="mt-3 lg:space-y-3">
           {visible.map((s) => {
-            const status = availability[s.id];
+            const status = availability[s.id]?.status;
+            const published = timeOf(s);
             const unavailable = status === "unavailable";
             return (
               <li key={s.id} className={`relative border-b border-line-soft py-4 lg:card lg:px-[18px] lg:py-[15px] ${unavailable ? "opacity-70" : "lg:card-hover"}`}>
                 <div className="flex items-center gap-2 text-[12.5px] text-ink-4">
                   <span className="min-w-0 truncate text-ink-3">{shortSourceName(s.sourceName)}</span>
-                  <span className="num">· {publicationLabel(timeOf(s))} · 发表</span>
+                  <span className="num">· {publicationLabel(published)}{published.date && " · 发表"}
+                    {published.date && !availability[s.id]?.publicationTime && "（本机记录）"}</span>
                   <span className="ml-auto hidden shrink-0 sm:inline">
                     收藏于 <span className="num">{fullDateTime(s.savedAt)}</span>
                   </span>

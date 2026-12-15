@@ -312,3 +312,42 @@ test("category subscriptions use the publication cutoff and only fall back to di
     assert.equal(unknown.find("pubDate, dc\\:date").length, 0);
   }
 });
+
+test("reading list dates opt in to the detail projection without leaking restricted material", async () => {
+  const corrected = await record("saved-corrected", instant, "2010-03-04", exact);
+  const timed = await record("saved-timed", instant, day, exact);
+  const unknown = await record("saved-unknown", null, null);
+  const summary = await record("saved-summary", instant, day, exact);
+  const withdrawn = await record("saved-withdrawn", instant, day, exact);
+  const hidden = await record("saved-signal", instant, day, exact);
+  const signal = S + "-signal";
+  await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,next_fetch_at)
+    VALUES(${signal},${signal},'rss','T1','hot_signal','2100-01-01')`;
+  await sql`UPDATE publications SET visibility='withdrawn' WHERE article_id=${withdrawn}`;
+  await sql`UPDATE publications SET visibility='summary-only' WHERE article_id=${summary}`;
+  await sql`UPDATE publications SET source_id=${signal} WHERE article_id=${hidden}`;
+  const ids = [corrected, timed, unknown, summary, withdrawn, hidden, "absent", "__proto__", timed];
+  const url = "/api/site/items/availability?ids=" + encodeURIComponent(ids.join(","));
+  const legacy = {
+    [corrected]:"public", [timed]:"public", [unknown]:"public", [summary]:"summary-only",
+    [withdrawn]:"unavailable", [hidden]:"unavailable", absent:"unavailable", ["__proto__"]:"unavailable",
+  };
+  assert.deepEqual(JSON.parse(await get(url)), legacy);
+  assert.deepEqual(JSON.parse(await get(url + "&dates=0")), legacy);
+  const res = await app.inject({method:"GET", url:url + "&dates=1"});
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers["cache-control"], "no-store");
+  const checked = res.json();
+  publicOnly(checked);
+  assert.deepEqual(checked, {
+    [corrected]: {status:"public", publicationTime:{date:"2010-03-04",time:null,precision:"day"}},
+    [timed]: {status:"public", publicationTime:{date:day,time:beijingTime(instant),precision:"time"}},
+    [unknown]: {status:"public", publicationTime:{date:null,time:null,precision:"unknown"}},
+    [summary]: {status:"summary-only"}, [withdrawn]: {status:"unavailable"},
+    [hidden]: {status:"unavailable"}, absent: {status:"unavailable"}, ["__proto__"]: {status:"unavailable"},
+  });
+  for (const id of [corrected, timed, unknown]) {
+    const detail = JSON.parse(await get("/api/site/items/" + id));
+    assert.deepEqual(checked[id].publicationTime, detail.publicationTime);
+  }
+});
