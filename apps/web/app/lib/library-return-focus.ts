@@ -1,5 +1,5 @@
-import { useEffect, useRef, type MouseEvent } from "react";
-import { useLocation, useNavigationType } from "react-router";
+import { createContext, useEffect, useRef, useState, type MouseEvent } from "react";
+import { useLocation, useNavigate, useNavigation, useNavigationType } from "react-router";
 
 const titleLink = ".library-results .research-record h3 a";
 type Visit = Pick<ReturnType<typeof useLocation>, "key" | "pathname" | "search" | "hash">;
@@ -57,5 +57,53 @@ export function useLibraryReturnFocus() {
 
   return (event: MouseEvent<HTMLElement>) => {
     if (location.pathname === "/all") pending.current = openingFromList(event, location);
+  };
+}
+
+// The router only records a topic URL after its loader settles. Keep a same-tab
+// handoff in the site shell so it survives switching page routes and 503s.
+type Handoff = { key: string; library: string };
+export const TopicHandoff = createContext<{
+  waiting: boolean;
+  open: (event: MouseEvent<HTMLAnchorElement>, library: string) => void;
+  cancel: () => void;
+} | null>(null);
+
+export function handoffStep(key: string, pending: string | undefined, current: string) {
+  if (pending !== undefined) return key === pending ? "wait" : "cancel";
+  return key === current ? "open" : "cancel";
+}
+
+type Activation = Pick<MouseEvent, "defaultPrevented" | "button" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey"> & {
+  currentTarget: Pick<HTMLAnchorElement, "target" | "hasAttribute">;
+};
+export function ordinaryVisit(event: Activation) {
+  return !event.defaultPrevented && event.button === 0 && !event.altKey && !event.ctrlKey &&
+    !event.metaKey && !event.shiftKey && !event.currentTarget.target && !event.currentTarget.hasAttribute("download");
+}
+
+export function useTopicHandoff() {
+  const { key } = useLocation();
+  const navigation = useNavigation();
+  const pending = navigation.location?.key;
+  const navigate = useNavigate();
+  const [request, setRequest] = useState<Handoff | null>(null);
+
+  useEffect(() => {
+    if (!request) return;
+    const step = handoffStep(request.key, pending, key);
+    if (step === "wait") return;
+    setRequest(null);
+    if (step === "open") void navigate(request.library);
+  }, [key, pending, request, navigate]);
+
+  return {
+    waiting: !!request && request.key === pending,
+    open(event: MouseEvent<HTMLAnchorElement>, library: string) {
+      if (!pending || !ordinaryVisit(event)) return;
+      event.preventDefault();
+      setRequest({ key: pending, library });
+    },
+    cancel() { setRequest(null); },
   };
 }
