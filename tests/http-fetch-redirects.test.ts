@@ -7,15 +7,23 @@ import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 process.env.ALLOW_PRIVATE_NETWORK_FETCH = "true";
 process.env.MODEL_CALLS_ENABLED = "false";
 process.env.AIHOT_CREDENTIALS_DIR = "/nonexistent-test-credentials";
-const { guardedFetch } = await import("@aihot/backend/lib/http-fetch");
+const { guardedFetch, guardedTimeoutPhase } = await import("@aihot/backend/lib/http-fetch");
 
 const hits: Array<{ origin: string; method: string; headers: IncomingMessage["headers"]; body: string }> = [];
+const stalls: string[] = [];
 let secondBase = "";
 function server(origin: string) {
   return createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     const url = new URL(req.url ?? "/", "http://test.local");
+    if (url.pathname.startsWith("/stall-")) {
+      stalls.push(origin + url.pathname);
+      if (url.pathname === "/stall-headers") return;
+      res.writeHead(200);
+      res.write("partial");
+      return;
+    }
     if (url.pathname.startsWith("/redirect/")) {
       const status = Number(url.pathname.split("/").pop());
       const target = url.searchParams.get("target") ?? "/capture";
@@ -40,6 +48,21 @@ const redirect = (status: number, target?: string) => `${firstBase}/redirect/${s
 after(async () => {
   for (const s of [first, second]) s.closeAllConnections();
   await Promise.all([first, second].map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
+});
+
+test("concurrent deadlines distinguish waiting for headers from a partial body after redirects", async () => {
+  stalls.length = 0;
+  const results = await Promise.allSettled((["headers", "body"] as const).map((phase) =>
+    guardedFetch(redirect(302, `${secondBase}/stall-${phase}`), { timeoutMs: 1500 })));
+  assert.deepEqual(stalls.sort(), ["second/stall-body", "second/stall-headers"]);
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.status, "rejected");
+    assert.equal(result.reason.name, "TimeoutError");
+    assert.equal(guardedTimeoutPhase(result.reason), i === 0 ? "headers" : "body");
+    assert.equal(Object.hasOwn(result.reason, "phase"), false);
+  }
+  const unrelated = Object.assign(new Error("synthetic"), { name: "TimeoutError", phase: "body" });
+  assert.equal(guardedTimeoutPhase(unrelated), undefined);
 });
 
 test("same-origin redirects retain credentials and 307/308 retain the body", async () => {
