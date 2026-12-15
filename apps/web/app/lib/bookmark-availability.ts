@@ -1,4 +1,22 @@
-export type BookmarkAvailability = "public" | "summary-only" | "unavailable";
+import { beijingDate, beijingTime, isValidDate } from "@aihot/contracts/time";
+import type { PublicationTime } from "@aihot/contracts/publication-time";
+
+export type BookmarkAvailability = {
+  status: "public" | "summary-only" | "unavailable";
+  publicationTime?: PublicationTime;
+};
+
+// An explicit "unknown" supersedes a stale saved date. Malformed or legacy responses
+// cannot supply a fresh date, but a valid withdrawal must still disable the link.
+function checkedTime(value: unknown, now: Date): PublicationTime | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const { date, time, precision } = value as Record<string, unknown>;
+  if (precision === "unknown" && date === null && time === null) return { date, time, precision };
+  if (typeof date !== "string" || !isValidDate(date) || date > beijingDate(now)) return;
+  if (precision === "day" && time === null) return { date, time, precision };
+  if (precision === "time" && typeof time === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)
+      && (date < beijingDate(now) || time <= beijingTime(now))) return { date, time, precision };
+}
 
 const BATCH_SIZE = 50;
 const MAX_PARALLEL = 2;
@@ -23,14 +41,20 @@ export async function loadBookmarkAvailability(ids: string[], options: {
       options.signal?.addEventListener("abort", cancel, { once: true });
       const timer = setTimeout(cancel, options.timeoutMs ?? REQUEST_TIMEOUT_MS);
       try {
-        const response = await fetcher(`/api/site/items/availability?ids=${encodeURIComponent(batch.join(","))}`, { signal: controller.signal });
+        const response = await fetcher(`/api/site/items/availability?ids=${encodeURIComponent(batch.join(","))}&dates=1`, { signal: controller.signal });
         if (!response.ok) continue;
         const body: unknown = await response.json();
         if (controller.signal.aborted || options.signal?.aborted || !body || typeof body !== "object" || Array.isArray(body)) continue;
         const statuses = body as Record<string, unknown>;
+        const now = new Date();
         for (const id of batch) {
-          const status = Object.hasOwn(statuses, id) ? statuses[id] : undefined;
-          if (status === "public" || status === "summary-only" || status === "unavailable") results[id] = status;
+          if (!Object.hasOwn(statuses, id)) continue;
+          const value = statuses[id];
+          const detail = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+          const status = detail ? detail.status : value;
+          if (status !== "public" && status !== "summary-only" && status !== "unavailable") continue;
+          const publicationTime = status === "public" ? checkedTime(detail?.publicationTime, now) : undefined;
+          results[id] = publicationTime ? { status, publicationTime } : { status };
         }
       } catch {
         // A failed or timed-out batch cannot prove that its saved articles were withdrawn.
