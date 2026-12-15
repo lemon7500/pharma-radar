@@ -1,4 +1,7 @@
 import { tag } from "./setup.ts";
+import { createServer } from "node:http";
+import { config as runtime } from "@aihot/backend/config";
+import { guardedFetch } from "@aihot/backend/lib/http-fetch";
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { sql, closeDb } from "@aihot/backend/db";
@@ -74,6 +77,50 @@ for (const [badPage, category, fail] of cases) {
     const [ok] = await sql`SELECT health, fail_count, last_error, extract(epoch FROM (next_fetch_at-last_ok_at))::int AS delay
       FROM sources WHERE id=${id}`;
     assert.deepEqual({ ...ok }, {health: "ok", fail_count: 0, last_error: null, delay: 10800});
+  });
+}
+
+for (const ordinal of [1, 2]) {
+  test(`PMC request ${ordinal} records deadline phase, preserves progress and recovers`, async t => {
+    const id = tag() + "-deadline-" + ordinal;
+    await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes)
+      VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(config)},${sql.json(initial)},180)`;
+    t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${id}`; });
+    let hits = 0;
+    const server = createServer((_req, res) => {
+      hits++;
+      if (ordinal === 2) res.write("partial");
+    });
+    const previous = runtime.allowPrivateNetworkFetch;
+    t.after(async () => {
+      runtime.allowPrivateNetworkFetch = previous;
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert(address && typeof address !== "string");
+    runtime.allowPrivateNetworkFetch = true;
+    let calls = 0;
+    const result = await collectSource(id, { europePmcRead: async () => {
+      if (++calls < ordinal) return page(1);
+      await guardedFetch(`http://127.0.0.1:${address.port}/?query=${fixture}`, { route: "direct", timeoutMs: 1500 });
+      throw new Error("expected a deadline");
+    } });
+    const expected = ordinal === 1
+      ? "Europe PMC · 第 1 次请求（最新页）· 收到响应头前超时"
+      : "Europe PMC · 第 2 次请求（固定窗口）· 读取响应超时";
+    assert.deepEqual([calls, hits, result.status, result.error], [ordinal, 1, "failed", expected]);
+    const [row] = await sql`SELECT s.last_error, r.error, s.cursor, s.last_ok_at, s.fail_count,
+      extract(epoch FROM (s.next_fetch_at - s.last_fetch_at))::int AS delay
+      FROM sources s JOIN fetch_runs r ON r.source_id=s.id WHERE s.id=${id} AND r.status='failed'`;
+    assert.deepEqual({ ...row }, { last_error: expected, error: expected, cursor: initial,
+      last_ok_at: null, fail_count: 1, delay: 21600 });
+    const recovered = await collectSource(id, { europePmcRead: async () => ({ hitCount: 0, resultList: { result: [] } }) });
+    assert.equal(recovered.status, "ok");
+    const [ok] = await sql`SELECT health, fail_count, last_error,
+      extract(epoch FROM (next_fetch_at - last_ok_at))::int AS delay FROM sources WHERE id=${id}`;
+    assert.deepEqual({ ...ok }, { health: "ok", fail_count: 0, last_error: null, delay: 10800 });
   });
 }
 
