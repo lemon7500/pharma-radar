@@ -27,6 +27,8 @@ export async function loadBookmarkAvailability(ids: string[], options: {
   signal?: AbortSignal;
   fetcher?: typeof fetch;
   timeoutMs?: number;
+  /** Confirmed records from one response, without waiting for slower requests. */
+  onBatch?: (batch: Readonly<Record<string, BookmarkAvailability>>) => void;
 } = {}): Promise<Record<string, BookmarkAvailability>> {
   const clean = [...new Set(ids.filter(id => /^[a-zA-Z0-9_-]{1,80}$/.test(id)))].slice(0, 500);
   const results: Record<string, BookmarkAvailability> = Object.create(null);
@@ -40,6 +42,7 @@ export async function loadBookmarkAvailability(ids: string[], options: {
       const cancel = () => controller.abort();
       options.signal?.addEventListener("abort", cancel, { once: true });
       const timer = setTimeout(cancel, options.timeoutMs ?? REQUEST_TIMEOUT_MS);
+      const confirmed: Record<string, BookmarkAvailability> = Object.create(null);
       try {
         const response = await fetcher(`/api/site/items/availability?ids=${encodeURIComponent(batch.join(","))}&dates=1`, { signal: controller.signal });
         if (!response.ok) continue;
@@ -54,13 +57,18 @@ export async function loadBookmarkAvailability(ids: string[], options: {
           const status = detail ? detail.status : value;
           if (status !== "public" && status !== "summary-only" && status !== "unavailable") continue;
           const publicationTime = status === "public" ? checkedTime(detail?.publicationTime, now) : undefined;
-          results[id] = publicationTime ? { status, publicationTime } : { status };
+          confirmed[id] = publicationTime ? { status, publicationTime } : { status };
         }
       } catch {
         // A failed or timed-out batch cannot prove that its saved articles were withdrawn.
+        continue;
       } finally {
         clearTimeout(timer);
         options.signal?.removeEventListener("abort", cancel);
+      }
+      if (!controller.signal.aborted && !options.signal?.aborted && Object.keys(confirmed).length) {
+        Object.assign(results, confirmed);
+        options.onBatch?.(confirmed);
       }
     }
   };

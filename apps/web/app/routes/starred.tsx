@@ -77,11 +77,16 @@ export default function StarredPage() {
     setChecking(pending.length > 0);
     if (!pending.length) return;
     const controller = new AbortController();
-    loadBookmarkAvailability(pending, { signal: controller.signal }).then(data => {
-      if (controller.signal.aborted) return;
-      confirmed.current = Object.assign(Object.create(null), known, data);
-      setAvailability(confirmed.current);
-      setChecking(false);
+    void loadBookmarkAvailability(pending, {
+      signal: controller.signal,
+      onBatch(batch) {
+        if (controller.signal.aborted) return;
+        // Keep a completed batch even if editing the list restarts the other requests.
+        confirmed.current = Object.assign(Object.create(null), confirmed.current, batch);
+        setAvailability(confirmed.current);
+      },
+    }).finally(() => {
+      if (!controller.signal.aborted) setChecking(false);
     });
     return () => controller.abort();
   }, [starredIds, attempt]);
