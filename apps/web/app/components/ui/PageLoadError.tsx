@@ -1,5 +1,6 @@
 import type { MouseEvent } from "react";
 import { Link } from "react-router";
+import { isValidDate } from "@aihot/contracts/time";
 import { RingMark } from "../Logo";
 import { buttonClass } from "./Controls";
 
@@ -8,6 +9,14 @@ export function currentPageRetryHref(pathname: string, search: string, hash = ""
   if ((search && !search.startsWith("?")) || /[#\u0000-\u0020]/.test(search)) return pathname;
   // Keep in-page document anchors without accepting arbitrary URL syntax.
   return pathname + search + (/^#[A-Za-z][A-Za-z0-9_-]*$/.test(hash) ? hash : "");
+}
+
+// Only the two publication timelines render day sections. The topic area view has none.
+export function timelineRetryHash({ pathname, search, hash }: Pick<Location, "pathname" | "search" | "hash">) {
+  if (!hash.startsWith("#day-")) return "";
+  if (pathname !== "/" && (!/^\/topics\/[^/]+(?:\/page\/\d+)?\/?$/.test(pathname) ||
+    new URLSearchParams(search).get("view") === "areas")) return "";
+  return hash === "#day-unknown" || isValidDate(hash.slice(5)) ? hash : "";
 }
 
 // A link to the current fragment can otherwise leave the reader on the failed document.
@@ -19,25 +28,34 @@ function reloadCurrentAnchor(event: MouseEvent<HTMLAnchorElement>) {
   // A reload can restore the error page's scroll offset instead of following the
   // fragment. Keep a one-use hint on this history entry, never in site storage.
   try {
-    history.replaceState({ ...history.state, retryAnchor: link.hash }, "");
+    history.replaceState({ ...history.state, retryAnchor: link.hash, retryScrollY: window.scrollY }, "");
   } catch { /* A restricted history API must not prevent a real reload. */ }
   window.location.reload();
 }
 
 export function restoreRetryAnchor(view: Window = window) {
   let retryAnchor: string;
+  let previousY: unknown;
   try {
     const { history } = view;
     const state = history.state;
     if (typeof state?.retryAnchor !== "string") return;
-    const { retryAnchor: fragment, ...rest } = state;
+    const { retryAnchor: fragment, retryScrollY, ...rest } = state;
     retryAnchor = fragment;
+    previousY = retryScrollY;
     history.replaceState(rest, "");
   } catch { return; }
   const { location, document, scrollY, innerHeight } = view;
   if (retryAnchor !== location.hash || !/^#[A-Za-z][A-Za-z0-9_-]*$/.test(retryAnchor)) return;
+  // On short screens even bringing the retry button into view can scroll the
+  // error document. Correct that inherited offset, but leave a new scroll alone.
+  const inherited = typeof previousY === "number" && Number.isFinite(previousY) && previousY >= 0 &&
+    Math.abs(scrollY - previousY) <= 1;
+  if (scrollY !== 0 && !inherited) return;
   const target = document.getElementById(retryAnchor.slice(1));
-  if (target && scrollY === 0 && target.getBoundingClientRect().top >= innerHeight - 48) {
+  if (!target) return;
+  const top = target.getBoundingClientRect().top;
+  if (top < 0 || top >= innerHeight - 48) {
     target.scrollIntoView({ block: "start", behavior: "instant" });
   }
 }
