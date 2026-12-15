@@ -40,7 +40,12 @@ function canonical(value: unknown) {
 export function researchChanges(initial: ResearchDraft, draft: ResearchDraft) {
   const fields: {researchBibliography?: Bibliography; research?: object; researchMaterial?: object | null} = {};
   const changed = (a: unknown, b: unknown) => canonical(a) !== canonical(b);
-  if (changed(initial.metadata, draft.metadata)) fields.researchBibliography = draft.metadata;
+  // Trimming on each keystroke drops the space before an initial and the
+  // newline before the next author. Clean only edited lines at submission.
+  const metadata = changed(initial.metadata.authors, draft.metadata.authors)
+    ? { ...draft.metadata, authors: draft.metadata.authors.map(line => line.trim()).filter(Boolean) }
+    : draft.metadata;
+  if (changed(initial.metadata, metadata)) fields.researchBibliography = metadata;
   const previous = initial.material, next = draft.material;
   const evidenceChanged = previous?.kind !== next?.kind || previous?.text !== next?.text;
   if (evidenceChanged || previous?.sources !== next?.sources) {
