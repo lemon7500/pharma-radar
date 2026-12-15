@@ -19,7 +19,7 @@ import { updateSource } from "@aihot/backend/admin/sources";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle, republishSource } from "@aihot/backend/publication/publish";
-import { pruneReport } from "@aihot/backend/publication/reports";
+import { pruneReport, reportNavigation } from "@aihot/backend/publication/reports";
 import { computeHotRanking } from "@aihot/backend/events/hot";
 import { latestHotRanking } from "@aihot/backend/events/hot-read";
 import { effectiveWatermark } from "@aihot/backend/publication/v1";
@@ -154,6 +154,16 @@ test("source pruning honors reference positions without matching text or identif
   assert.equal(pruneReport({ ...issue, storyOrder: ["same"] }, gone).title, null);
 });
 
+test("deep links outside the daily index hydrate the entire default month only", () => {
+  const index = ["2026-12-15", "2026-12-14", "2026-12-12", "2026-12-10", "2026-11-08"].map((key) => ({
+    key, title: key === "2026-12-12" ? null : key, generatedAt: key + "T00:00:00.000Z", count: 1,
+  }));
+  const missing = reportNavigation("daily", index, "2024-06-20");
+  assert.deepEqual(missing.map((e) => e.title), ["2026-12-15", "2026-12-14", null, "2026-12-10", undefined]);
+  assert.deepEqual(reportNavigation("daily", [], "2024-06-20"), []);
+  assert.equal(reportNavigation("daily", index, "2026-11-08")[4]?.title, "2026-11-08");
+});
+
 test("a withdrawn item leaves every report exit", async () => {
   const id = await article();
   await publishArticle(id, released());
@@ -197,6 +207,11 @@ test("a withdrawn item leaves every report exit", async () => {
   const conditionalImage = (etag: string) => app.inject({
     method: "GET", url: `/og/reports/daily/${REPORT_KEY}.png`, headers: { "if-none-match": etag },
   });
+  const monthIssue = async () => {
+    const month = await get(`/api/site/reports/daily/months/${REPORT_KEY.slice(0, 7)}`);
+    return JSON.parse(month.body).items.find((entry: { key: string }) => entry.key === REPORT_KEY);
+  };
+  assert.deepEqual(await monthIssue(), { key: REPORT_KEY, title: `EDITOR-${T}`, count: 1, hasPublicItems: true });
   const originalTag = String(og.headers.etag);
   assert.equal((await conditionalImage(originalTag)).statusCode, 304);
   const previous = new Map<string, string>();
@@ -207,6 +222,7 @@ test("a withdrawn item leaves every report exit", async () => {
   }
 
   await setVisibility(id, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  assert.deepEqual(await monthIssue(), { key: REPORT_KEY, title: null, count: 1 });
   const redacted = await conditionalImage(originalTag);
   assert.equal(redacted.statusCode, 200);
   assert.notEqual(redacted.headers.etag, originalTag);

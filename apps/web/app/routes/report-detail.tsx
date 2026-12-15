@@ -47,7 +47,7 @@ export default function ReportDetailPage() {
   const { report, index, today } = useLoaderData<typeof loader>();
   return (
     <ReportLayout kind={report.kind} index={index} current={report.key} today={today}>
-      <ReportPaper report={report} index={index} />
+      {(entries) => <ReportPaper report={report} index={entries} />}
     </ReportLayout>
   );
 }

@@ -35,7 +35,7 @@ export default function ReportLatestPage() {
   const { kind, report, index, today } = useLoaderData<typeof loader>();
   return (
     <ReportLayout kind={kind} index={index} current={report?.key ?? null} today={today}>
-      {report ? <ReportPaper report={report} index={index} /> : <EmptyState title={`还没有发布研究${KIND_LABEL[kind]}`}>第一期发布后会出现在这里。</EmptyState>}
+      {(entries) => report ? <ReportPaper report={report} index={entries} /> : <EmptyState title={`还没有发布研究${KIND_LABEL[kind]}`}>第一期发布后会出现在这里。</EmptyState>}
     </ReportLayout>
   );
 }
