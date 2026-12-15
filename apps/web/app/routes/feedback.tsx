@@ -68,6 +68,7 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
   const [missingScreenshot, setMissingScreenshot] = useState(false);
   const [confirmSeparate, setConfirmSeparate] = useState(false);
   const [legacyAttachment, setLegacyAttachment] = useState(false);
+  const [restoredText, setRestoredText] = useState<"none" | "legacy" | "keyed">("none");
 
   useEffect(() => {
     const saved = store.current.open(() => localStorage, initialUrl);
@@ -76,6 +77,7 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
       setDraft(saved.draft);
       setMissingScreenshot(saved.missingScreenshot);
       setLegacyAttachment(saved.missingScreenshot && !saved.attachmentSeed);
+      if (!saved.missingScreenshot) setRestoredText(saved.submissionId ? "keyed" : "legacy");
       submission.current.restore(saved.draft, saved.submissionId, saved.attachmentSeed);
     } else if (!initialUrl && document.referrer) {
       const from = feedbackOriginPath(document.referrer, location.origin);
@@ -101,8 +103,8 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
     if (state.kind === "error") setState({ kind: "idle" });
     setDraft(next);
     setConfirmSeparate(false);
-    const seed = attached && !legacyAttachment && typeof crypto.randomUUID === "function" ? submission.current.attachmentSeed() : undefined;
-    setStorage(store.current.save(next, attached, seed));
+    setRestoredText("none");
+    setStorage(submission.current.saveEdit(store.current, next, attached, legacyAttachment));
   }
 
   const previewUrl = shot?.url;
@@ -153,6 +155,10 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
 
   const send = async () => {
     const file = shot?.file ?? null;
+    if (restoredText === "legacy" && !file && !confirmSeparate) {
+      setConfirmSeparate(true);
+      return setState({ kind: "error", message: "旧草稿没有提交标识，可能已发送。请先核对是否收到反馈编号，确认需要发送后再继续。" });
+    }
     const retryKey = file ? submission.current.attachmentSeed() : submission.current.prepareText(draft);
     const saved = store.current.save(draft, Boolean(file), retryKey);
     if (saved === "ok") setLegacyAttachment(false);
@@ -252,10 +258,16 @@ function FeedbackForm({ initialUrl }: { initialUrl: string }) {
         className={`card mt-6 overflow-hidden transition-shadow ${dragging ? "shadow-[0_0_0_3px_var(--accent-soft)] ring-1 ring-accent" : ""}`}
       >
         <fieldset disabled={state.kind === "sending"} className="space-y-5 p-5 sm:p-6">
+          {restoredText !== "none" && (
+            <p role="status" className="text-[13px] leading-relaxed text-ink-2">
+              {restoredText === "legacy" ? "已恢复旧草稿，无法确认此前是否提交。" : "已恢复本机草稿。"}
+              若已收到反馈编号，请勿重复提交。
+            </p>
+          )}
           {storage !== "ok" && (
             <div role="status" className="rounded-tile bg-bg-sunk px-4 py-3 text-[13px] leading-relaxed text-ink-2">
               {storage === "other" ? "另一页的草稿未填入此表单。" :
-                storage === "changed" ? "另一窗口已更改草稿，本页不会覆盖它。" : "无法保存到本机。"}
+                storage === "changed" ? "另一窗口已更改草稿，本页不会覆盖它。" : "无法保存到本机。未收到反馈编号时请在本页重试，刷新或换窗口可能重复提交。"}
               本次编辑仅保留在本页，离开前请提交或复制。
               {storage === "other" && (
                 <a href="/feedback" target="_blank" rel="noopener noreferrer" className="inline-flex min-h-11 items-center text-accent underline">
