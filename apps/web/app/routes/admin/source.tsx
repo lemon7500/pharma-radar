@@ -4,6 +4,7 @@ import { Link } from "react-router";
 import type { Route } from "./+types/source";
 import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
+import { scheduleNote, sourceIssue, sourceTime, sourceTimes } from "../../features/admin/source-health";
 import { bj, duration, num } from "../../features/admin/format";
 import { HEALTH_LABEL, KIND_LABEL, MODE_LABEL, TIER_LABEL, VISIBILITY_LABEL } from "../../features/admin/labels";
 import { AdminPage, Badge, Button, Card, DataTable, Dot, Empty, Field, healthTone, Input, Json, KV, ReasonDialog, Select, Stat, Textarea, Time } from "../../features/admin/ui";
@@ -58,7 +59,12 @@ interface Preview {
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
-  return adminGet<Detail>(request, `/api/admin/sources/${encodeURIComponent(params.id)}`);
+  const data = await adminGet<Detail>(request, `/api/admin/sources/${encodeURIComponent(params.id)}`);
+  return {
+    ...data,
+    source: { ...data.source, last_error: sourceIssue(data.source.last_error) },
+    runs: data.runs.map((r) => ({ ...r, error: sourceIssue(r.error) })),
+  };
 }
 
 export const meta: Route.MetaFunction = ({ loaderData }) => [{ title: `${loaderData?.source.name ?? "信源"} · ${SITE.name} 后台` }];
@@ -174,7 +180,7 @@ export default function SourceDetail({ loaderData }: Route.ComponentProps) {
         <Stat label="近 7 天" value={num(stats.last7d)} />
         <Stat label="入选精选" value={num(stats.selected)} />
       </div>
-      {s.last_error && s.health !== "ok" && <div className="mb-5 rounded-card bg-hot-soft px-4 py-3 text-[13px] text-hot ring-1 ring-hot/20">{s.last_error}</div>}
+      {s.last_error && <div className="mb-5 rounded-card bg-hot-soft px-4 py-3 text-[13px] text-hot ring-1 ring-hot/20">最近记录 · {s.last_error}</div>}
 
       {preview && (
         <Card className="mb-5" title={`预览：${preview.count} 条（${preview.ms}ms，未入库）`} right={<button onClick={() => setPreview(null)}>收起</button>}>
@@ -194,8 +200,8 @@ export default function SourceDetail({ loaderData }: Route.ComponentProps) {
         </Card>
       )}
 
-      <div className="grid gap-5 xl:grid-cols-[1fr_380px]">
-        <div className="space-y-5">
+      <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="min-w-0 space-y-5">
           <Card title="设置" right={<span>版本 {bj(s.updated_at, true)}</span>}>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="名称">
@@ -269,16 +275,15 @@ export default function SourceDetail({ loaderData }: Route.ComponentProps) {
           </Card>
         </div>
 
-        <div className="space-y-5">
+        <div className="min-w-0 space-y-5">
           <Card title="状态">
             <KV
               items={[
-                ["上次抓取", s.last_fetch_at ? bj(s.last_fetch_at, true) : null],
-                ["上次成功", s.last_ok_at ? bj(s.last_ok_at, true) : null],
-                ["下次抓取", s.next_fetch_at ? bj(s.next_fetch_at, true) : null],
+                ...sourceTimes(s),
                 ["创建", bj(s.created_at, true)],
               ]}
             />
+            <p className="mt-3 text-[12px] leading-relaxed text-ink-3">{scheduleNote}</p>
             {Array.isArray((s.cursor?.europePmc as any)?.windows) && <div className="mt-3 text-[12px] leading-relaxed"><strong>Europe PMC 待续读窗口</strong>{(s.cursor!.europePmc as any).windows.map((w:any)=><p key={w.from+w.to}>{w.from} — {w.to} · 已读 {w.read} / 命中 {w.hitCount || "待查询"}</p>)}<p>每轮先检查最新页，最多 3 页 × 15 条；入库成功后保存位置。</p></div>}{s.cursor && <div className="mt-3"><Json value={s.cursor} label="游标" /></div>}
           </Card>
           <Card title="采集记录" pad={false}>
@@ -288,13 +293,14 @@ export default function SourceDetail({ loaderData }: Route.ComponentProps) {
               rowKey={(r) => r.id}
               empty="还没有采集记录"
               columns={[
-                { key: "at", label: "时间", render: (r) => <span className="num whitespace-nowrap">{bj(r.started_at)}</span> },
+                { key: "at", label: "时间", render: (r) => <span className="num whitespace-nowrap">{sourceTime(r.started_at)}</span> },
                 {
                   key: "st",
                   label: "结果",
                   render: (r) => (
-                    <span className="inline-flex gap-1">
-                      <Badge tone={r.status === "ok" ? "ok" : r.status === "failed" ? "bad" : "muted"} title={r.error ?? undefined}>{r.status}</Badge>
+                    <span className="inline-flex min-w-[150px] flex-wrap gap-1">
+                      <Badge tone={r.status === "ok" ? "ok" : r.status === "failed" ? "bad" : "muted"}>{r.status}</Badge>
+                      {r.error && <span className="w-full text-[12px] text-hot">{r.error}</span>}
                       {r.detail?.provider === "europe-pmc" && <Badge tone={r.detail.truncated ? "warn" : "ok"} title={r.detail.pendingWindows?.map(w=>`${w.from}—${w.to} 已读 ${w.read}/${w.hitCount}`).join("；")}>{r.detail.pages} 页 · {r.detail.truncated ? "窗口待续读" : "窗口已读完"}</Badge>}{!!r.detail?.dropped && <Badge tone="bad" title="有一段更早的帖子没能读完，其中的内容可能漏采">可能漏采</Badge>}
                       {!r.detail?.dropped && !!r.detail?.backlog && <Badge tone="warn" title="帖子多于一轮能读的页数，余下的在后面几轮接着读">续读 {r.detail.backlog} 段</Badge>}
                     </span>
@@ -338,7 +344,7 @@ export default function SourceDetail({ loaderData }: Route.ComponentProps) {
       <ReasonDialog
         open={dialog === "toggle"}
         title={s.enabled ? "暂停这个信源" : "恢复这个信源"}
-        description={s.enabled ? "暂停后不再采集，已有内容和历史保留。" : "恢复后会立即排队采集一次。"}
+        description={s.enabled ? "暂停后系统不再安排新的定时采集，已有内容和历史保留。" : "恢复后，系统可在后续扫描时安排采集。"}
         danger={s.enabled}
         confirmLabel={s.enabled ? "暂停" : "恢复"}
         busy={pending === "toggle"}
