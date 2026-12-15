@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { writeFile,unlink } from "node:fs/promises";
+import { writeFile,unlink,readdir } from "node:fs/promises";
 import path from "node:path";
 import { test,after } from "node:test";
 import postgres from "postgres";
@@ -19,7 +19,7 @@ function run(command:string,args:string[],env:NodeJS.ProcessEnv) {
     let message="";
     child.stderr!.on("data",data=>{message+=String(data);});
     child.on("error",reject);
-    child.on("exit",code=>code===0?resolve():reject(new Error(`${command} failed: ${message.slice(-1000)}`)));
+    child.on("close",code=>code===0?resolve():reject(new Error(`${command} failed: ${message.slice(-1000)}`)));
   });
 }
 test("a real PostgreSQL archive uploads privately, decrypts and restores its application tables",{skip:process.env.TEST_PG_BACKUP!=="true" && "PostgreSQL 17 client integration runs in Linux CI"},async()=>{
@@ -64,7 +64,17 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
     assert.deepEqual([...files.keys()].map(k=>k.endsWith(".enc")?"part":k).sort(),["daily/latest.json","part"]);
     const store=createClient(storageUrl,"local-backup-test-key",{auth:{persistSession:false,autoRefreshToken:false}}).storage.from("pharma-backups");
     await writeFile(dump,decryptBackup(await downloadBackup(store),key));
-    await run(process.execPath,["deploy/restore-backup.ts",dump],{...process.env,DATABASE_URL:restoredUrl.toString()});
+    const restore=()=>run(process.execPath,["deploy/restore-backup.ts",dump],{...process.env,DATABASE_URL:restoredUrl.toString()});
+    // A type with the table's name is a late conflict in an otherwise empty target.
+    await restored.unsafe("CREATE TYPE public.sources AS ENUM ('fixture_conflict')");
+    const directory=path.dirname(dump);
+    const before=await readdir(directory);
+    await assert.rejects(restore(),error=>error instanceof Error && error.message.trim().endsWith("Application restore failed") && !error.message.includes("pg_restore:"));
+    assert.deepEqual(await readdir(directory),before);
+    const [left]=await restored<{n:number}[]>`SELECT count(*)::int AS n FROM pg_tables WHERE schemaname IN ('public','pgboss')`;
+    assert.equal(left!.n,0);
+    await restored.unsafe("DROP TYPE public.sources");
+    await restore();
     for(const table of ["sources","receipts","analyses"]) {
       const [original]=await sql.unsafe(`SELECT count(*)::int AS n FROM ${table}`);
       const copiedRows:Array<{n:number}>=await restored.unsafe<{n:number}[]>(`SELECT count(*)::int AS n FROM ${table}`);

@@ -4,6 +4,7 @@ import {mkdir,mkdtemp,rmdir,unlink} from "node:fs/promises";
 import path from "node:path";
 import type { createClient } from "@supabase/supabase-js";
 export type BackupStore = Pick<ReturnType<ReturnType<typeof createClient>["storage"]["from"]>, "download" | "upload" | "remove">;
+type BackupReader = Pick<BackupStore,"download">;
 const PART_BYTES = 40 * 1024 * 1024;
 const MAX_BYTES = 250 * 1024 * 1024 + 33;
 // Only messages constructed by the backup code can reach public runner logs.
@@ -11,6 +12,26 @@ export class BackupError extends Error {}
 export function reportBackupFailure(error:unknown):void {
   console.error(error instanceof BackupError ? error.message : "Backup operation failed");
   process.exitCode=1;
+}
+
+// Both postgres.js and pg_restore must check and write the same database.
+// Resolve defaults explicitly so ambient PGPORT and URL startup options cannot redirect either step.
+export function restoreTarget(raw:string):URL {
+  const rejected=new BackupError("Invalid restore target");
+  let target:URL;
+  try {
+    target=new URL(raw);
+    if(decodeURIComponent(target.username+":"+target.password).includes("\0")) throw rejected;
+  } catch {throw rejected;}
+  if(!["postgres:","postgresql:"].includes(target.protocol) || !target.username
+      || !/^[a-zA-Z0-9._-]+$/.test(target.hostname) || target.port==="0"
+      || !/^\/[a-zA-Z0-9._-]+$/.test(target.pathname) || target.hash
+      || !/^(\?sslmode=(disable|require|verify-ca|verify-full))?$/.test(target.search)) {
+    throw rejected;
+  }
+  if(!target.port) target.port="5432";
+  if(!target.search) target.searchParams.set("sslmode","require");
+  return target;
 }
 
 // Each process owns just one dump in a fresh private directory. Never clear
@@ -57,7 +78,7 @@ function notFound(error:unknown):boolean {
     (error.statusCode==="404" || error.statusCode===404) &&
     (!("status" in error) || error.status===404 || error.status==="404");
 }
-async function readManifest(store:BackupStore,name:string,allowMissing=false):Promise<Buffer|null> {
+async function readManifest(store:BackupReader,name:string,allowMissing=false):Promise<Buffer|null> {
   try {
     // Each read needs a distinct URL. The pointer is mutable, unlike the encrypted parts.
     const {data,error}=await store.download(name,{cacheNonce:randomUUID()});
@@ -119,7 +140,7 @@ function unpack(bytes:Buffer):Rotation {
   }
   return r;
 }
-async function checkCurrent(store:BackupStore,expected:string|null) {
+async function checkCurrent(store:BackupReader,expected:string|null) {
   const current=await readManifest(store,LATEST,expected===null);
   if(expected===null ? current!==null : !current?.equals(Buffer.from(expected))) {
     throw new BackupError("Backup manifest readback mismatch");
@@ -148,7 +169,7 @@ async function removeObjects(store:BackupStore,names:string[]) {
     throw new BackupError("Backup cleanup failed. Check private storage before retrying.");
   }
 }
-async function readPart(store:BackupStore,name:string,expected:number) {
+async function readPart(store:BackupReader,name:string,expected:number) {
   try {
     const {data,error}=await store.download(name,{cacheNonce:randomUUID()});
     if(error || !data || data.size!==expected) throw new Error();
@@ -159,7 +180,7 @@ async function readPart(store:BackupStore,name:string,expected:number) {
     throw new BackupError("Backup part download failed");
   }
 }
-async function readPayload(store:BackupStore,m:Manifest) {
+async function readPayload(store:BackupReader,m:Manifest) {
   const chunks:Buffer[]=[];
   for(const [i,name] of m.parts.entries()) {
     chunks.push(await readPart(store,name,Math.min(PART_BYTES,m.bytes-i*PART_BYTES)));
@@ -277,6 +298,22 @@ export async function downloadBackup(store:BackupStore,expected?:Run):Promise<Bu
   const manifest=parseManifest(bytes.toString("utf8"));
   if(expected) matchRun(manifest,expected);
   return readPayload(store,manifest);
+}
+
+// A standalone drill can read an existing archive, but cannot publish or retire it.
+// These checks bracket the restore. They are not a lock on a concurrent rotation.
+export async function verifyCurrentBackup<T>(store:BackupReader,restore:(payload:Buffer)=>Promise<T>):Promise<T> {
+  async function requireIdle() {
+    if(await readManifest(store,PENDING,true)) throw new BackupError("Unresolved backup rotation. Inspect before retrying.");
+  }
+  await requireIdle();
+  const bytes=await readManifest(store,LATEST);
+  if(!bytes) throw new BackupError("Backup manifest download failed");
+  const expected=bytes.toString("utf8");
+  const result=await restore(await readPayload(store,parseManifest(expected)));
+  await checkCurrent(store,expected);
+  await requireIdle();
+  return result;
 }
 
 // Explicit recovery only. Never silently substitute an older restore point.

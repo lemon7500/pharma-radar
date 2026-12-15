@@ -5,7 +5,7 @@ import {mkdir,mkdtemp,readFile,readdir,rmdir,writeFile} from "node:fs/promises";
 import path from "node:path";
 import {tmpdir} from "node:os";
 import { randomBytes } from "node:crypto";
-import { encryptBackup,decryptBackup,uploadBackup,downloadBackup,downloadPreviousBackup,verifyPendingBackup,manualBackupRun,withTemporaryDump,type BackupStore } from "../deploy/backup-files.ts";
+import { encryptBackup,decryptBackup,uploadBackup,downloadBackup,downloadPreviousBackup,verifyCurrentBackup,restoreTarget,verifyPendingBackup,manualBackupRun,withTemporaryDump,type BackupStore } from "../deploy/backup-files.ts";
 function memoryStore() {
   const files=new Map<string,Buffer>();
   let failPart=false;
@@ -452,5 +452,49 @@ test("cleanup errors fail closed and never erase an unexpected directory",async(
   } finally {
     if(unexpected) {await rmdir(unexpected);await rmdir(path.dirname(unexpected));}
     await rmdir(root);
+  }
+});
+
+test("standalone verification reads the current encrypted generation without writes",async()=>{
+  const {files,store}=memoryStore();
+  const payload=encryptBackup(Buffer.from("fixture"),randomBytes(32));
+  await uploadBackup(store,payload);
+  const before=new Map([...files].map(([k,v])=>[k,Buffer.from(v)] as const));
+  const reader={download:store.download};
+  const result=await verifyCurrentBackup(reader,async value=>{assert.deepEqual(value,payload);return "verified";});
+  assert.equal(result,"verified");
+  assert.deepEqual(files,before);
+});
+
+test("standalone verification rejects active or changed rotations and ambiguous storage failures",async()=>{
+  const {files,store}=memoryStore();
+  await uploadBackup(store,encryptBackup(Buffer.from("fixture"),randomBytes(32)));
+  const reader={download:store.download};
+  const pending="daily/pending.json", latest="daily/latest.json";
+  let restores=0;
+  files.set(pending,Buffer.from("busy"));
+  await assert.rejects(verifyCurrentBackup(reader,async()=>{restores++;}),/Unresolved backup rotation/);
+  assert.equal(restores,0);
+  files.delete(pending);
+  await assert.rejects(verifyCurrentBackup(reader,async()=>{files.set(pending,Buffer.from("busy"));}),/Unresolved backup rotation/);
+  files.delete(pending);
+  await assert.rejects(verifyCurrentBackup(reader,async()=>{files.set(latest,Buffer.from("replaced"));}),/manifest readback mismatch/);
+  const unavailable={download:async()=>({data:null,error:{statusCode:"404",status:503}})} as unknown as Pick<BackupStore,"download">;
+  await assert.rejects(verifyCurrentBackup(unavailable,async()=>{restores++;}),/Cannot read backup manifest/);
+  assert.equal(restores,0);
+});
+
+test("restore preflight and pg_restore share a single explicit target",()=>{
+  const local="postgres://"+"runner@";
+  const db=restoreTarget(local+"127.0.0.1/pharma_restore");
+  assert.equal(db.port,"5432");
+  assert.equal(db.search,"?sslmode=require");
+  const explicit="postgresql://"+"runner@localhost:55432/pharma_restore?sslmode=disable";
+  assert.equal(restoreTarget(explicit).toString(),explicit);
+  for(const suffix of ["?database=other","?user=other","?host=other","?sslmode=disable&sslmode=require","#other"]) {
+    assert.throws(()=>restoreTarget(local+"localhost/pharma_restore"+suffix),/Invalid restore target/);
+  }
+  for(const input of ["postgres://localhost/pharma_restore",local+"host,other/db",local+"localhost:0/db",local+"localhost/db%3Dother","postgres://"+"runner%00@localhost/db"]) {
+    assert.throws(()=>restoreTarget(input),/Invalid restore target/);
   }
 });

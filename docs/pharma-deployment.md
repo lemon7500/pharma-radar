@@ -87,7 +87,11 @@ Supabase 使用一个**新建的专用项目**，迁移启用 public 表的 RLS 
 
 手动运行备份 workflow 时，第一个任务只暂存备份。验证任务检查同一次运行和尝试编号，下载并解密暂存包，在临时运行器的本机空库 `pharma_restore` 恢复，检查应用表、来源和 RLS。通过后验证任务需先独占新归档目录中的 `publishing.json`，再核对轮换记录、切换当前清单并执行分片复核和清理。清理时须核查是否残留这份标记。验证失败时保留轮换记录并调查，不要单独重跑第二个任务，也不要直接删除旧备份。
 
-恢复：在受信任本机设置私有存储环境变量，运行 `node deploy/download-backup.ts` 获取和校验分片；设置 `BACKUP_ENCRYPTION_KEY`，执行 `node deploy/decrypt-backup.mjs <加密文件> <输出.dump>`。将 `DATABASE_URL` 改为新的空库，再用 PostgreSQL 17 客户端执行 `node deploy/restore-backup.ts <输出.dump>`；它会拒绝含有应用表的目标，安装必要扩展并跳过已存在的 schema 创建语句。核对文件 bucket 并再次运行迁移。不要把真实备份恢复进公共测试库。暂停项目需从 Supabase 控制台恢复；Actions 自动停用需从 GitHub 重新启用，平时定期维护仓库。
+独立核验已有副本时，在获授权的受信任本机准备 PostgreSQL 17 和全新临时库 `pharma_restore`，用本机回环地址设置 `VERIFY_DATABASE_URL`。通过私密配置提供存储地址、访问凭据、桶名和备份解密密钥。仅在本机运行 `node deploy/verify-cloud-backup.ts`。该模式只下载已发布的清单和分片，检查前后发现轮换未完或清单变化时不出具通过结果。前后比对不锁定远端。它不能代替同一手动运行及尝试编号的暂存包验证。核验会写入本机临时数据库，成功或失败后都需按内部数据保留要求销毁该库。机密数据不得带出批准的环境。
+
+两种恢复入口都要求写明数据库用户名、单个主机名或 IPv4 地址及库名，使用简单的库名。省略端口时固定使用 5432。连接参数只接受单个 `sslmode`，默认 `require`，本机临时库关闭 TLS 需显式指定 `sslmode=disable`。还原工具在一个事务内导入归档。若导入失败，归档内的改动会回滚。导入前单独安装的 `pg_trgm` 扩展可能保留。导入后的校验失败也可能留下完整的临时数据库。命令只报告失败阶段，临时清单随任务清理。旧版本留下的 `restore-error.log` 可能含原始数据，须按敏感文件处理，不得上传到工单或 CI。
+
+在受信任本机设置私有存储环境变量，运行 `node deploy/download-backup.ts` 获取和校验分片；设置 `BACKUP_ENCRYPTION_KEY`，执行 `node deploy/decrypt-backup.mjs <加密文件> <输出.dump>`。将 `DATABASE_URL` 改为新的空库，再用 PostgreSQL 17 客户端执行 `node deploy/restore-backup.ts <输出.dump>`；它会拒绝含有应用表的目标，安装必要扩展并跳过已存在的 schema 创建语句。核对文件 bucket 并再次运行迁移。不要把真实备份恢复进公共测试库。暂停项目需从 Supabase 控制台恢复；Actions 自动停用需从 GitHub 重新启用，平时定期维护仓库。
 
 ## 上线步骤和用户需要提供的内容
 
