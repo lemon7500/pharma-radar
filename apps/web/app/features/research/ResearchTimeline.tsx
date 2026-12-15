@@ -4,7 +4,7 @@ import { useReaderNavigation } from "../feed/Filters";
 import type { FeedItemSummary } from "@aihot/contracts/site";
 import { beijingWeekday } from "@aihot/contracts/time";
 import { publicationTime } from "@aihot/contracts/publication-time";
-import { markRead, useReadSet } from "../../lib/local-state";
+import { useReadSet } from "../../lib/local-state";
 import { ResearchRecord } from "./ResearchRecord";
 
 export function publicationGroups(items: FeedItemSummary[]) {
@@ -23,7 +23,7 @@ export function ResearchTimeline({ items, editorial = false }: { items: FeedItem
     <header className="publication-day-heading"><h2>{date === "unknown" ? "发表时间待确认" : date.replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$1年$2月$3日")}</h2><span>{date !== "unknown" && `${beijingWeekday(date).replace("星期", "周")} · `}{records.length} 条 · 本页</span><button type="button" aria-expanded={!closed.has(date)} aria-controls={`entries-${date}`} onClick={() => setClosed(prev => { const next = new Set(prev); next.has(date) ? next.delete(date) : next.add(date); return next; })}>{closed.has(date) ? "展开 ⌄" : "收起 ⌃"}</button></header>
     <div id={`entries-${date}`} hidden={closed.has(date)}>{records.map(item => {
       const time = item.publicationTime ?? publicationTime(item);
-      return <div className="publication-slot" key={item.id} data-card-key={item.id}><div className="publication-clock"><time dateTime={time.date || undefined}>{time.date ? time.date.slice(5).replace("-", "/") : "待确认"}</time>{time.time && <small>{time.time}</small>}<small>{time.date ? "发表" : "发表时间"}</small></div><ResearchRecord item={item} variant={editorial ? "editorial" : "library"} read={read.has(item.id)} onOpen={markRead} timeline /></div>;
+      return <div className="publication-slot" key={item.id} data-card-key={item.id}><div className="publication-clock"><time dateTime={time.date || undefined}>{time.date ? time.date.slice(5).replace("-", "/") : "待确认"}</time>{time.time && <small>{time.time}</small>}<small>{time.date ? "发表" : "发表时间"}</small></div><ResearchRecord item={item} variant={editorial ? "editorial" : "library"} read={read.has(item.id)} timeline /></div>;
     })}</div>
   </section>)}</div>;
 }

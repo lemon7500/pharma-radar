@@ -3,7 +3,7 @@ import type { FeedItemSummary } from "@aihot/contracts/site";
 import { INDEX_CONTENT_SUMMARY } from "@aihot/contracts/site";
 import { researchBasisLabel, DOCUMENT_TYPES, EVIDENCE_STAGES, RESEARCH_AREAS, RESEARCH_FOCI } from "@aihot/contracts/research";
 import { StarButton } from "../feed/parts";
-import { markRead, useReadSet } from "../../lib/local-state";
+import { useReadSet } from "../../lib/local-state";
 import { publicationTime, publicationLabel } from "@aihot/contracts/publication-time";
 export function ResearchTags({ item }: { item: FeedItemSummary }) {
   if (item.contentStage === "index") return <span className="research-label">导读整理中</span>;
@@ -17,7 +17,7 @@ export function ResearchTags({ item }: { item: FeedItemSummary }) {
     {!r.evidenceStages.length && <span>证据阶段待确认</span>}
   </div>;
 }
-export function ResearchRecord({ item, variant = "library", read = false, onOpen, timeline = false }: { item: FeedItemSummary; variant?: "library" | "editorial"; read?: boolean; onOpen?: (id: string) => void; timeline?: boolean }) {
+export function ResearchRecord({ item, variant = "library", read = false, timeline = false }: { item: FeedItemSummary; variant?: "library" | "editorial"; read?: boolean; timeline?: boolean }) {
   const index = item.contentStage === "index";
   const r = item.research;
   const title = index ? item.originalTitle || item.title : item.title;
@@ -26,7 +26,7 @@ export function ResearchRecord({ item, variant = "library", read = false, onOpen
   const time = item.publicationTime ?? publicationTime(item);
   return <article className={`research-record ${variant} ${read ? "is-read" : ""}`} data-item-id={item.id}>
     <div className="record-meta"><span className="record-source-icon" aria-hidden="true">{item.source.iconUrl ? <img src={item.source.iconUrl} srcSet={item.source.iconSrcSet} alt="" loading="lazy" /> : journal.slice(0,1)}</span><span className="record-journal">{journal}</span><span>{form || "研究资料"}</span>{r?.bibliography.isPreprint && <span className="material-warning">预印本 · 未确认同行评议</span>}{!index && r?.origin === "secondary" && <span>二次报道</span>}{!index && item.selected && <span className="selected-label">精选</span>}{!timeline && <time dateTime={time.date || undefined}>{publicationLabel(time)} · 发表</time>}</div>
-    <div className="record-title-row"><h3><Link to={`/items/${item.id}`} onClick={() => onOpen?.(item.id)}>{title}</Link></h3><StarButton item={index ? {...item,title,summary:INDEX_CONTENT_SUMMARY,selected:false} : item} size={44} /></div>
+    <div className="record-title-row"><h3><Link to={`/items/${item.id}`}>{title}</Link></h3><StarButton item={index ? {...item,title,summary:INDEX_CONTENT_SUMMARY,selected:false} : item} size={44} /></div>
     {index ? <p className="record-summary text-ink-3">{INDEX_CONTENT_SUMMARY}</p> : <>
       {item.summary && r?.status === "ready" && <p className="record-summary">{item.summary}</p>}
       {r?.status === "pending" && <p className="record-summary text-ink-3">研究导读待整理，可先查看文献索引与原文。</p>}
@@ -39,5 +39,5 @@ export function ResearchRecord({ item, variant = "library", read = false, onOpen
 }
 export function ResearchList({ items, variant = "library" }: { items: FeedItemSummary[]; variant?: "library" | "editorial" }) {
   const read = useReadSet();
-  return <div className="research-list">{items.map(item => <ResearchRecord key={item.id} item={item} variant={variant} read={read.has(item.id)} onOpen={markRead} />)}</div>;
+  return <div className="research-list">{items.map(item => <ResearchRecord key={item.id} item={item} variant={variant} read={read.has(item.id)} />)}</div>;
 }

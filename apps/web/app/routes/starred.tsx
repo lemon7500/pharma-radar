@@ -1,9 +1,9 @@
 import { SITE } from "@aihot/industry/site";
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import { Presence } from "../components/ui/Presence";
 import { pageMeta } from "../lib/seo";
-import { backupParts, STARRED_LIMIT, IMPORT_MAX_CHARS, retryLocalReading, useReadingIssues, exportBundle, importBundle, removeStar, useStarred, useReadSet, markRead, type ImportReport } from "../lib/local-state";
+import { backupParts, STARRED_LIMIT, IMPORT_MAX_CHARS, retryLocalReading, useReadingIssues, exportBundle, restoreReading, discardStar, useStarred, useReadSet, type ImportReport } from "../lib/local-state";
 import { publicationTime, publicationLabel } from "@aihot/contracts/publication-time";
 import { fullDateTime, shortSourceName } from "../lib/format";
 import { IconBookmark, IconDownload, IconClose } from "../components/icons";
@@ -32,7 +32,19 @@ export default function StarredPage() {
   const read = useReadSet();
   const issues = useReadingIssues();
   const partial = !!(issues.read || issues.starred);
-  const [sort,setSort] = useState("saved"); const [unread,setUnread] = useState(false);
+  // Keep the view on this history entry, including when a detail fails to load.
+  // Do not send preferences or item IDs in the URL.
+  const { pathname, search, hash, state } = useLocation();
+  const navigate = useNavigate();
+  const sort = state?.readingList?.sort === "published" ? "published" : "saved";
+  const unread = state?.readingList?.unread === true;
+  function updateView(next: { sort?: string; unread?: boolean }) {
+    void navigate({ pathname, search, hash }, {
+      replace: true,
+      preventScrollReset: true,
+      state: { ...state, readingList: { sort, unread, ...next } },
+    });
+  }
   const timeOf = (s:typeof starred[number]) => s.publicationTime ?? publicationTime({publishedAt:s.publishedAt,research:s.publishedDate ? {bibliography:{publishedDate:s.publishedDate}} : null});
   const visible = starred.filter(s => issues.read || !unread || !read.has(s.id)).slice().sort((a,b) => {
     if(sort === "saved") return Date.parse(b.savedAt) - Date.parse(a.savedAt);
@@ -104,7 +116,7 @@ export default function StarredPage() {
     if (!file) return;
     try {
       if (file.size > IMPORT_MAX_CHARS * 3 + 3) throw new Error("文件过大，请选择本站导出的备份文件。");
-      const report = importBundle(await file.text());
+      const report = await restoreReading(await file.text());
       setNotice({ kind: report.readFailed ? "error" : "ok", text: reportText(report) });
     } catch (e) {
       retryLocalReading();
@@ -154,7 +166,7 @@ export default function StarredPage() {
           <button type="button" className={action} onClick={() => { retryLocalReading(); setNotice(null); }}>重新读取</button>
         </div>
       )}
-      {mounted && starred.length > 0 && <div className="reading-list-toolbar"><span>{visible.length} 条资料</span><label>排序<select value={sort} onChange={e => setSort(e.target.value)}><option value="saved">最近收藏</option><option value="published">最近发表</option></select></label><label><input type="checkbox" disabled={!!issues.read} checked={!issues.read && unread} onChange={e => setUnread(e.target.checked)} /> 仅看未读</label></div>}
+      {mounted && starred.length > 0 && <div className="reading-list-toolbar"><span>{visible.length} 条资料</span><label>排序<select value={sort} onChange={e => updateView({ sort: e.target.value })}><option value="saved">最近收藏</option><option value="published">最近发表</option></select></label><label><input type="checkbox" disabled={!!issues.read} checked={!issues.read && unread} onChange={e => updateView({ unread: e.target.checked })} /> 仅看未读</label></div>}
       {mounted && starred.length > 0 && (
         <div className="mt-2 text-[12.5px] text-ink-3">
           <p>使用资料编号核验公开状态，收藏标题、摘要和已读记录留在本机。<Link to="/privacy" className="underline">查看隐私说明</Link></p>
@@ -200,7 +212,7 @@ export default function StarredPage() {
                   <span className="ml-auto hidden shrink-0 sm:inline">
                     收藏于 <span className="num">{fullDateTime(s.savedAt)}</span>
                   </span>
-                  <button type="button" aria-label="取消收藏" title="取消收藏" disabled={!!issues.starred} onClick={() => { if (!removeStar(s.id)) setNotice({ kind:"error", text:"浏览器存储已满或不可用，未能取消收藏。请检查浏览器存储后重试。" }); }} className="relative z-10 -my-1 ml-auto grid size-11 disabled:opacity-50 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-bg-sunk hover:text-ink sm:ml-0">
+                  <button type="button" aria-label="取消收藏" title="取消收藏" disabled={!!issues.starred} onClick={async () => { if (!await discardStar(s.id)) setNotice({ kind:"error", text:"未能取消收藏。请检查浏览器存储或稍后重试。" }); }} className="relative z-10 -my-1 ml-auto grid size-11 disabled:opacity-50 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-bg-sunk hover:text-ink sm:ml-0">
                     <IconClose size={14} />
                   </button>
                 </div>
@@ -208,7 +220,7 @@ export default function StarredPage() {
                   {unavailable ? (
                     s.title
                   ) : (
-                    <Link to={`/items/${s.id}`} onClick={() => markRead(s.id)} className="transition-colors after:absolute after:inset-0 after:content-[''] hover:text-accent">
+                    <Link to={`/items/${s.id}`} className="transition-colors after:absolute after:inset-0 after:content-[''] hover:text-accent">
                       {s.title}
                     </Link>
                   )}
