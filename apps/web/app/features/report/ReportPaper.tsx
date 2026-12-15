@@ -388,6 +388,7 @@ export function ReportPaper({ report, index }: { report: ReportDetail; index: Re
   const count = pages.reduce((sum, p) => sum + p.items.filter((c) => c.available).length, 0)
     + (leadStory ? 1 : 0) + report.flashes.filter((f) => f.available).length;
   const hasRecords = pages.length > 0 || report.flashes.length > 0;
+  const previous = count === 0 ? index.find((e) => e.key < report.key && e.hasPublicItems) : undefined;
   const standaloneNote = !hasRecords && !!(report.lead?.title || report.lead?.leadParagraph || report.overview);
   return (
     <article className="@container">
@@ -396,7 +397,14 @@ export function ReportPaper({ report, index }: { report: ReportDetail; index: Re
       {count === 0 && (
         <div className="py-16 text-center text-[14px]">
           <p className="text-ink-3">{hasRecords || standaloneNote ? "本期暂无可阅读的研究条目。" : "本期没有入选内容。"}</p>
-          <Link to="/all" className="mt-3 inline-block font-medium text-accent hover:underline">浏览资料库中的最新研究 →</Link>
+          <div className="mt-3 flex flex-col items-center gap-1 font-medium text-accent">
+            {previous && (
+              <Link to={reportPath(report.kind, previous.key)} className="inline-flex min-h-11 items-center hover:underline">
+                查看往期{KIND_LABEL[report.kind]} · {dateLine(report.kind, previous.key)}
+              </Link>
+            )}
+            <Link to="/all" className="inline-flex min-h-11 items-center hover:underline">浏览资料库中的最新研究 →</Link>
+          </div>
         </div>
       )}
 
