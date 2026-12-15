@@ -26,7 +26,9 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
   const files=new Map<string,Buffer>();
   const server=http.createServer(async(req,res)=>{
     assert.equal(req.headers.apikey,"local-backup-test-key");
-    const key=decodeURIComponent((req.url || "").split("pharma-backups/")[1] || "");
+    const url=new URL(req.url!,"http://127.0.0.1");
+    const key=decodeURIComponent(url.pathname.split("pharma-backups/")[1] || "");
+    if(req.method==="GET" && key==="daily/latest.json") assert.ok(url.searchParams.has("cacheNonce"));
     if(req.method==="GET") {
       const file=files.get(key);
       res.writeHead(file?200:404,{"content-type":file?"application/octet-stream":"application/json"});
