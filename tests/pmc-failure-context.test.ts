@@ -85,6 +85,145 @@ const pending = (): EuropePmcCursor => ({
 });
 const emptyPage = () => ({ hitCount: 0, resultList: { result: [] } });
 
+const afterPause = (end: string): SourceRow => ({
+  id: "paused", name: "paused", kind: "json_list", tier: "T1_5", participation_mode: "editorial",
+  first_party: false, interval_minutes: 180, enabled: true, config: dated, fail_count: 0,
+  cursor: { ...initial, europePmc: { ...pending(), windows: [], queuedThrough: end } },
+});
+
+test("a completed Europe PMC window still covers a publication gap after a long pause", async () => {
+  const source = afterPause("2024-02-21"), before = structuredClone(source.cursor);
+  const now = Date.parse("2024-03-07T03:00:00Z"), calls: string[] = [];
+  const recent = europePmcQuery(dated.url, from, to);
+  const result = await fetchEuropePmc(source, { now, read: async url => {
+    const p = new URL(url).searchParams;
+    assert.equal(p.get("cursorMark"), "*");
+    calls.push(p.get("query")!);
+    if (p.get("query") === recent) return emptyPage();
+    return { hitCount: 1, resultList: { result: [{ id: "1001", title: "Study dated Feb 24" }] } };
+  } });
+  assert.deepEqual(calls, [recent, europePmcQuery(dated.url, "2024-02-21", from)]);
+  assert.equal(result.candidates.length, 1);
+  assert.equal(result.cursor.queuedThrough, to);
+  assert.deepEqual(result.cursor.windows, []);
+  assert.deepEqual(source.cursor, before);
+});
+
+test("the older pages and the newest page both retain a resumable position within three requests", async () => {
+  const source = afterPause("2024-02-21"), now = Date.parse(to);
+  const recent = europePmcQuery(dated.url, from, to), gap = europePmcQuery(dated.url, "2024-02-21", from);
+  const calls: string[][] = [];
+  const first = await fetchEuropePmc(source, { now, read: async url => {
+    const p = new URL(url).searchParams;
+    calls.push([p.get("query")!, p.get("cursorMark")!]);
+    return { ...page(calls.length), hitCount: 3 };
+  } });
+  assert.deepEqual(calls, [[recent, "*"], [gap, "*"], [gap, fixture + 2]]);
+  const resumed: string[][] = [];
+  const next = await fetchEuropePmc({ ...source, cursor: { europePmc: first.cursor } }, { now, read: async url => {
+    const p = new URL(url).searchParams;
+    resumed.push([p.get("query")!, p.get("cursorMark")!]);
+    return emptyPage();
+  } });
+  assert.deepEqual(resumed, [[recent, "*"], [gap, fixture + 3]]);
+  assert.deepEqual(next.cursor.windows, []);
+});
+
+test("the first unread gap request can fail and retry without skipping the older dates", async () => {
+  const source = afterPause("2024-02-21"), before = structuredClone(source.cursor), now = Date.parse(to);
+  const gap = europePmcQuery(dated.url, "2024-02-21", from);
+  const queries: string[] = [];
+  for (const fail of [true, false]) {
+    const run = fetchEuropePmc(source, { now, read: async url => {
+      const query = new URL(url).searchParams.get("query");
+      if (query === gap) {
+        queries.push(query);
+        if (fail) throw new FetchError("temporary failure");
+      }
+      return emptyPage();
+    } });
+    if (fail) await assert.rejects(run, /temporary failure/);
+    else assert.deepEqual((await run).cursor.windows, []);
+    assert.deepEqual(source.cursor, before);
+  }
+  assert.deepEqual(queries, [gap, gap]);
+});
+
+test("no extra gap read for a normal overlap, an initial import, or an undated query", async () => {
+  const fresh = afterPause("2024-02-21");
+  for (const input of [afterPause(from), afterPause("2024-03-04"), { ...fresh, cursor: null },
+    { ...fresh, config, cursor: { europePmc: { ...pending(), windows: [], queuedThrough: "2024-02-21",
+      queryKey: europePmcQuery(config.url, "DATE_FROM", "DATE_TO") } } }]) {
+    const calls: string[] = [];
+    const result = await fetchEuropePmc(input, { now: Date.parse(to), read: async url => {
+      calls.push(new URL(url).searchParams.get("query")!);
+      return emptyPage();
+    } });
+    assert.deepEqual(calls, [europePmcQuery(String(input.config.url), from, to)]);
+    assert.deepEqual(result.cursor.windows, []);
+  }
+});
+
+test("a gap ending on the third request carries the latest page's exact continuation to tomorrow", async () => {
+  const source = afterPause("2024-02-21"), now = Date.parse(to);
+  const recent = europePmcQuery(dated.url, from, to);
+  const gap = europePmcQuery(dated.url, "2024-02-21", from);
+  const requests: string[][] = [];
+  const start = await fetchEuropePmc(source, { now, read: async url => {
+    const p = new URL(url).searchParams;
+    requests.push([p.get("query")!, p.get("cursorMark")!]);
+    if (requests.length === 1) return { ...page(1), hitCount: 2 };
+    if (requests.length === 2) return { ...page(2), hitCount: 2 };
+    return { hitCount: 2, resultList: page(3).resultList };
+  } });
+  assert.deepEqual(requests, [[recent, "*"], [gap, "*"], [gap, fixture + 2]]);
+  assert.equal(start.detail.pages, 3);
+  assert.equal(start.detail.read, 3);
+  assert.equal(start.cursor.windows.length, 1);
+  assert.equal(start.cursor.windows[0]!.cursor, fixture + 1);
+  const resumed: string[][] = [];
+  const result = await fetchEuropePmc({ ...source, cursor: { europePmc: start.cursor } }, {
+    now: now + 86_400_000, read: async url => {
+      const p = new URL(url).searchParams;
+      resumed.push([p.get("query")!, p.get("cursorMark")!]);
+      return emptyPage();
+    },
+  });
+  assert.deepEqual(resumed, [
+    [europePmcQuery(dated.url, "2024-03-01", "2024-03-08"), "*"], [recent, fixture + 1],
+    [europePmcQuery(dated.url, to, "2024-03-08"), "*"],
+  ]);
+  assert.deepEqual(result.cursor.windows, []);
+});
+
+test("a Europe PMC gap failure preserves the last completed boundary until a successful retry", async t => {
+  const id = "safe-pmc-" + tag(), cursor = afterPause("2024-02-21").cursor!;
+  await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes)
+    VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(dated)},${sql.json(cursor as never)},180)`;
+  t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${id}`; });
+  const reads: string[] = [];
+  const retry = (fail: boolean) => collectSource(id, { europePmcRead: async url => {
+    const q = new URL(url).searchParams.get("query")!;
+    if (!q.includes("FIRST_PDATE:[2024-02-21 TO ")) return emptyPage();
+    reads.push(q);
+    if (fail) throw new FetchError(fixture, 503);
+    return { hitCount: 1, resultList: { result: [{ id: tag(), title: "Synthetic missed study" }] } };
+  } });
+  const failure = await retry(true);
+  assert.equal(failure.status, "failed");
+  assert.equal(failure.error, "Europe PMC · 第 2 次请求（固定窗口）· HTTP 503");
+  const [unchanged] = await sql`SELECT cursor, last_ok_at FROM sources WHERE id=${id}`;
+  assert.deepEqual(unchanged!.cursor, cursor);
+  assert.equal(unchanged!.last_ok_at, null);
+  const success = await retry(false);
+  assert.deepEqual([success.status, success.created, reads.length], ["ok", 1, 2]);
+  const [row] = await sql`SELECT cursor, last_ok_at, fail_count, health FROM sources WHERE id=${id}`;
+  assert.deepEqual(row!.cursor.europePmc.windows, []);
+  assert.ok(row!.last_ok_at);
+  assert.equal(row!.fail_count, 0);
+  assert.equal(row!.health, "ok");
+});
+
 for (const ordinal of [1, 2, 3]) {
   test(`Europe PMC timeout on request ${ordinal} replays the exact prior fixed window`, async t => {
     const id = "safe-pmc-" + tag(), cursor = { ...initial, europePmc: pending() };
