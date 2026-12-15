@@ -1,4 +1,6 @@
-import { Link, useLoaderData, useSearchParams } from "react-router";
+import { Link, useLoaderData, useLocation, useNavigationType, useSearchParams } from "react-router";
+import { useEffect, useState } from "react";
+import { useEntrance } from "../lib/hydration";
 import type { Route } from "./+types/all";
 import type { PoolResponse } from "@aihot/contracts/site";
 import { libraryBusyHref, librarySearchFields, librarySearchScope, safeLibraryRetryHref } from "../lib/library-search";
@@ -18,13 +20,21 @@ export function meta({ loaderData }: Route.MetaArgs) { return pageMeta({ title: 
 export function headers() { return { "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=30" }; }
 export default function AllPage() {
   const { data } = useLoaderData<typeof loader>();
+  // Hydration is reported as POP too. Only the first document render may
+  // autofocus on POP, including when paging leaves this route mounted.
+  const clientMount = useEntrance();
+  const [initialDocument, setInitialDocument] = useState(!clientMount);
+  useEffect(() => { setInitialDocument(false); }, []);
+  const action = useNavigationType();
+  const { search } = useLocation();
+  const focusSearch = (initialDocument || action !== "POP") && new URLSearchParams(search).get("search") === "1";
   const { params, loading } = useReaderNavigation("/all");
   const stalePage = !data.items.length && data.total > 0 && data.page > data.pageCount;
   const keep = librarySearchScope(params);
   const filters = loading ? librarySearchFields(params) : data.filters;
   const pageHref = (p: number) => { const sp = new URLSearchParams(params); sp.delete("cursor"); sp.delete("search"); p > 1 ? sp.set("page",String(p)) : sp.delete("page"); return "/all" + (sp.size ? "?" + sp : ""); };
   return <div className="library-page">
-    <header className="reader-page-header"><div><h1>资料库</h1><p>按研究环节、专题、证据与发表日期组合检索</p></div><SearchField variant="bar" defaultValue={data.filters.q || ""} keep={keep} autoFocus={params.get("search") === "1"} /></header>
+    <header className="reader-page-header"><div><h1>资料库</h1><p>按研究环节、专题、证据与发表日期组合检索</p></div><SearchField variant="bar" defaultValue={data.filters.q || ""} keep={keep} autoFocus={focusSearch} /></header>
     <div className="library-layout"><aside className="library-filter-panel"><FacetFilters /><details className="library-date-panel" open><summary>发表日期</summary><PublicationRange /></details></aside><div className="library-results">
     <div className="library-toolbar"><span aria-live="polite">{data.filters.q && <>“{data.filters.q}” · </>}找到 <strong className="num">{data.total >= 2000 ? "2000+" : data.total}</strong> 条资料</span><nav aria-label="结果排序">
       <Link to={hrefWith("/all",params,{sort:null,tab:null})} aria-current={filters.sort !== "oldest" && filters.tab !== "relevance" ? "true" : undefined}>发表最新</Link>
