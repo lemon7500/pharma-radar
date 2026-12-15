@@ -69,7 +69,9 @@ export async function enrichResearchMaterial(articleId: string, fetchPmc: typeof
   // The research extraction has its own source-support record and receipt; publication hashes include it.
   // Preserve a better existing day, including a publisher date just read above.
   // Read it on the updated row, not from the snapshot before the network lookup.
-  await sql`UPDATE articles SET bibliography = CASE WHEN ${hasOnlyPmcIssueMonth(match)} AND bibliography->>'publishedDate' IS NOT NULL
+  // A lookup by DOI must not silently undo a conflict held by the owning MED listing.
+  await sql`UPDATE articles SET bibliography = CASE WHEN
+      (${hasOnlyPmcIssueMonth(match)} OR backfill_reason = 'pmc-issue-month') AND bibliography->>'publishedDate' IS NOT NULL
       THEN jsonb_set(${sql.json(bibliography as never)}::jsonb, '{publishedDate}', bibliography->'publishedDate')
       ELSE ${sql.json(bibliography as never)}::jsonb END,
     research_abstract = CASE WHEN ${!!useful} THEN ${abstract} ELSE research_abstract END,

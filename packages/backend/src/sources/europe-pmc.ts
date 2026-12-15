@@ -88,9 +88,10 @@ function consolidatePages(candidates: Candidate[]): Candidate[] {
     const material = rows.find(r => materialBasis(r) === "abstract")
       ?? rows.find(r => r.bodyText?.trim() || r.excerpt?.trim()) ?? first;
     const authored = rows.find(r => r.bibliography!.authors.length) ?? first;
-    const { backfill: _firstBackfill, ...base } = first;
+    const { backfill: _firstBackfill, confirmedPmcDay: _firstConfirmation, ...base } = first;
     resolved.set(url, {
       ...base, ...(dated.backfill ? { backfill: dated.backfill } : {}),
+      ...(dated.confirmedPmcDay ? { confirmedPmcDay: true } : {}),
       publishedAt: dated.publishedAt, raw: dated.raw,
       bodyText: material.bodyText, bodyStatus: material.bodyStatus, excerpt: material.excerpt,
       author: authored.author,

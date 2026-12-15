@@ -164,7 +164,7 @@ export function jsonListCandidates(source: SourceRow, data: unknown): Candidate[
     if (!title || !url) continue;
     const externalId = c.externalIdPath ? getPath(item, c.externalIdPath) : null;
     const summary = firstString(item, c.summaryPaths);
-    const raw = item && typeof item === "object" ? { ...(item as Record<string, unknown>) } : { value: item };
+    const raw: Record<string, unknown> = item && typeof item === "object" ? { ...(item as Record<string, unknown>) } : { value: item };
     for (const k of c.rawDropKeys ?? []) delete (raw as Record<string, unknown>)[k];
     const summaryIsBody = c.summaryIsBody === true && !!summary;
     const isEuropePmc = isEuropePmcSource(source);
@@ -175,6 +175,9 @@ export function jsonListCandidates(source: SourceRow, data: unknown): Candidate[
     out.push({
       // Keep the paper searchable without treating an uncertain old issue as breaking news.
       ...(issueMonth ? { backfill: "pmc-issue-month" } : {}),
+      ...(isEuropePmc && c.publishedAtPath === "firstPublicationDate" && raw.source === "MED"
+        && typeof publishedValue === "string" && publishedValue === raw.electronicPublicationDate && publishedAt
+        ? { confirmedPmcDay: true } : {}),
       url,
       title: collapseWhitespace(scientificText(title)),
       author: firstString(item, c.authorPaths),
