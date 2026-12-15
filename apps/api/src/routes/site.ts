@@ -185,9 +185,10 @@ export function registerSite(app: FastifyInstance) {
   }));
 
   app.get("/api/site/items/availability", siteHandler(async (req, reply) => {
-    const ids = (looseQuery(req).ids ?? "").split(",").filter(Boolean);
+    const query = looseQuery(req);
+    const ids = (query.ids ?? "").split(",").filter(Boolean);
     reply.header("Cache-Control", "no-store");
-    return reply.send(await itemAvailability(ids));
+    return reply.send(await itemAvailability(ids, query.dates === "1"));
   }));
 
   app.get("/api/site/topics", siteHandler(async (req, reply) => {

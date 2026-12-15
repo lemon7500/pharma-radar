@@ -17,9 +17,10 @@ test("500 maximum-length saved IDs use ten bounded requests with at most two in 
     assert.ok(String(input).length < 4_200, "URL fits comfortably inside the default 16 KiB HTTP header limit");
     return Response.json(Object.fromEntries(batch.map(id => [id, "public"])));
   }) as typeof fetch });
+  assert.ok(paths.every(path => path.endsWith("&dates=1")));
   assert.equal(paths.length, 10); assert.equal(peak, 2);
   assert.deepEqual(Object.keys(result).sort(), ids.slice().sort());
-  assert.ok(Object.values(result).every(value => value === "public"));
+  assert.ok(Object.values(result).every(value => value.status === "public"));
 });
 
 test("partial failures leave only confirmed states and never turn missing or invalid states into withdrawal", async () => {
@@ -31,7 +32,7 @@ test("partial failures leave only confirmed states and never turn missing or inv
     if (first === 150) return new Response("not JSON");
     return Response.json({ [batch[0]!]: "unavailable", [batch[1]!]: "summary-only", [batch[2]!]: "public", [batch[3]!]: "bad-state", unexpected: "unavailable" });
   }) as typeof fetch });
-  assert.deepEqual({ ...result }, { [ids[0]!]: "unavailable", [ids[1]!]: "summary-only", [ids[2]!]: "public" });
+  assert.deepEqual({ ...result }, { [ids[0]!]: {status:"unavailable"}, [ids[1]!]: {status:"summary-only"}, [ids[2]!]: {status:"public"} });
   for (const id of ids.slice(3)) assert.equal(result[id], undefined);
 });
 
@@ -53,4 +54,33 @@ test("each stalled request has a deadline and its unconfirmed articles stay unse
     init!.signal!.addEventListener("abort", () => { aborted = true; reject(new DOMException("Timeout", "AbortError")); }, { once: true });
   })) as typeof fetch });
   assert.equal(aborted, true); assert.deepEqual({ ...result }, {});
+});
+
+test("current public dates replace stale saved times, including explicit unknowns, without exposing other fields", async () => {
+  const day = { precision: "day", date: "2024-02-29", time: null };
+  const exact = { ...day, precision: "time", time: "00:00" };
+  const unknown = { precision: "unknown", date: null, time: null };
+  const result = await loadBookmarkAvailability(["day", "clock", "missing", "legacy", "summary", "__proto__", "absent"], {
+    fetcher: async () => Response.json({
+      day: {status:"public", publicationTime:{...day, extra:"ignored"}},
+      clock: {status:"public", publicationTime:exact}, missing: {status:"public", publicationTime:unknown},
+      legacy: "public", summary: {status:"summary-only", publicationTime:day},
+      ["__proto__"]: {status:"unavailable", publicationTime:day}, unrelated: {status:"public", publicationTime:day},
+    }),
+  });
+  assert.deepEqual({...result}, {
+    day: {status:"public", publicationTime:day}, clock: {status:"public", publicationTime:exact},
+    missing: {status:"public", publicationTime:unknown}, legacy: {status:"public"},
+    summary: {status:"summary-only"}, ["__proto__"]: {status:"unavailable"},
+  });
+});
+
+test("invalid or future dates and clocks do not replace a saved date or negate valid status", async () => {
+  const day = { precision: "day", date: "2024-01-02", time: null };
+  const invalid = [null, [], {}, {...day,date:"2024-02-30"}, {...day,date:"9999-12-31"},
+    {...day,time:"09:35"}, {...day,precision:"unknown"}, {...day,precision:"time",time:"24:00"}];
+  const ids = longIds(invalid.length);
+  const result = await loadBookmarkAvailability(ids, { fetcher:async () =>
+    Response.json(Object.fromEntries(ids.map((id,i) => [id,{status:"public",publicationTime:invalid[i]}]))) });
+  for (const id of ids) assert.deepEqual(result[id], {status:"public"});
 });
