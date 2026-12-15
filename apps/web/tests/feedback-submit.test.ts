@@ -288,3 +288,109 @@ test("automatic feedback context excludes other origins, credentials, queries an
     assert.equal(feedbackOriginPath(input, site), "");
   }
 });
+
+test("the first plain edit saves a random retry key that survives a quota error on submit", async () => {
+  const storage = slot();
+  const store = new FeedbackDraftStore("test");
+  store.open(() => storage, draft.pageUrl);
+  const client = new FeedbackSubmission();
+  assert.equal(client.saveEdit(store, draft), "ok");
+  const prior = storage.getItem()!;
+  const key = JSON.parse(prior).submissionId;
+  assert.match(key, /^[a-f0-9-]{14}4[a-f0-9-]{21}$/);
+  storage.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };
+  assert.equal(store.save(draft, false, client.prepareText(draft)), "unavailable");
+  assert.equal(storage.getItem(), prior);
+  const seen = new Set<string>();
+  const send: typeof fetch = async (_, init) => {
+    const fields = init!.body as FormData;
+    assert.deepEqual([...fields.keys()].sort(), ["content", "email", "pageUrl", "submissionId"]);
+    seen.add(String(fields.get("submissionId")));
+    return Response.json({ id: 1 });
+  };
+  await client.send(draft, null, send);
+  for (const page of ["", draft.pageUrl]) {
+    const restored = new FeedbackDraftStore("test").open(() => storage, page)!;
+    const other = new FeedbackSubmission();
+    other.restore(restored.draft, restored.submissionId);
+    await tryFeedbackSend(async () => { await other.send(restored.draft, null, send); }, {});
+  }
+  assert.deepEqual([...seen], [key]);
+  assert.equal(new FeedbackDraftStore("test").open(() => storage, draft.pageUrl + "-other"), null);
+});
+
+test("new intents do not inherit an old text key and image drafts only retain the attachment seed", () => {
+  const storage = slot();
+  const store = new FeedbackDraftStore("test");
+  store.open(() => storage, "");
+  const client = new FeedbackSubmission();
+  const saved = () => JSON.parse(storage.getItem()!);
+  client.saveEdit(store, draft);
+  const first = saved().submissionId;
+  client.saveEdit(store, { ...draft });
+  assert.equal(saved().submissionId, first);
+  for (const field of ["content", "email", "pageUrl"]) {
+    const previous = saved().submissionId;
+    client.saveEdit(store, { ...draft, [field]: "different" });
+    assert.notEqual(saved().submissionId, previous);
+    client.saveEdit(store, draft);
+    assert.notEqual(saved().submissionId, previous);
+  }
+  const last = saved().submissionId;
+  client.saveEdit(store, { ...draft, content: "" });
+  assert.equal(storage.getItem(), null);
+  client.saveEdit(store, draft);
+  assert.notEqual(saved().submissionId, last);
+  const priorImage = saved().submissionId;
+  client.saveEdit(store, draft, true);
+  assert.equal(saved().submissionId, undefined);
+  assert.notEqual(saved().attachmentSeed, priorImage);
+  assert.equal(saved().attachmentSeed, client.attachmentSeed());
+  client.saveEdit(store, draft, true, true);
+  assert.equal(saved().attachmentSeed, undefined);
+  assert.equal(saved().submissionId, undefined);
+  client.complete();
+  client.saveEdit(store, draft);
+  assert.notEqual(saved().submissionId, priorImage);
+  assert.notEqual(new FeedbackSubmission().prepareText(draft), saved().submissionId);
+});
+
+test("opening unkeyed v1 text leaves it unchanged and an explicit edit upgrades it", () => {
+  for (const submissionId of [undefined, "broken"]) {
+    const raw = JSON.stringify({ ...draft, submissionId });
+    const storage = slot(raw);
+    const store = new FeedbackDraftStore("test");
+    const previous = store.open(() => storage, draft.pageUrl)!;
+    assert.equal(previous.submissionId, undefined);
+    assert.equal(storage.getItem(), raw);
+    const client = new FeedbackSubmission();
+    client.restore(previous.draft, previous.submissionId);
+    client.saveEdit(store, { ...draft, email: "example@example.invalid" });
+    assert.match(JSON.parse(storage.getItem()!).submissionId, /^[a-f0-9-]{14}4[a-f0-9-]{21}$/);
+  }
+});
+
+test("undoing a temporary edit or removing an attachment restores the last uncertain plain submission", async () => {
+  const storage = slot();
+  const store = new FeedbackDraftStore("test");
+  store.open(() => storage, draft.pageUrl);
+  const client = new FeedbackSubmission();
+  client.saveEdit(store, draft);
+  const id = JSON.parse(storage.getItem()!).submissionId;
+  await assert.rejects(client.send(draft, null, async () => { throw new TypeError("response lost"); }));
+  const restored = new FeedbackSubmission();
+  restored.restore(draft, id);
+  for (const cursor of [client, restored]) {
+    cursor.saveEdit(store, { ...draft, content: "temporary" });
+    assert.notEqual(JSON.parse(storage.getItem()!).submissionId, id);
+    assert.ok(!storage.getItem()!.includes(id));
+    cursor.saveEdit(store, draft);
+    assert.equal(JSON.parse(storage.getItem()!).submissionId, id);
+    cursor.saveEdit(store, draft, true);
+    assert.ok(!storage.getItem()!.includes(id));
+    cursor.saveEdit(store, draft);
+    assert.equal(JSON.parse(storage.getItem()!).submissionId, id);
+    cursor.complete();
+    assert.notEqual(cursor.prepareText(draft), id);
+  }
+});
