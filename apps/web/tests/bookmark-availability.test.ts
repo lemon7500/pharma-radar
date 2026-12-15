@@ -84,3 +84,61 @@ test("invalid or future dates and clocks do not replace a saved date or negate v
     Response.json(Object.fromEntries(ids.map((id,i) => [id,{status:"public",publicationTime:invalid[i]}]))) });
   for (const id of ids) assert.deepEqual(result[id], {status:"public"});
 });
+
+test("a withdrawal is visible before a slower sibling finishes and only validated IDs are reported", async () => {
+  const ids = longIds(51);
+  const batches: unknown[] = [];
+  let resume!: (r: Response) => void;
+  const slow = new Promise<Response>(resolve => { resume = resolve; });
+  const done = loadBookmarkAvailability(ids, {
+    fetcher: async input => requestedIds(input).length === 1 ? slow : Response.json({
+      [ids[0]!]: "unavailable", [ids[1]!]: "invalid", [ids[50]!]: "unavailable", other: "public",
+    }),
+    onBatch: batch => batches.push(batch),
+  });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const early = batches.slice();
+  resume(Response.json({[ids[50]!]: "summary-only"}));
+  const result = await done;
+  assert.equal(early.length, 1);
+  assert.deepEqual({...(early[0] as object)}, {[ids[0]!]: {status:"unavailable"}});
+  assert.deepEqual({...(batches[1] as object)}, {[ids[50]!]: {status:"summary-only"}});
+  assert.equal(batches.length, 2);
+  assert.deepEqual({...result}, {[ids[0]!]: {status:"unavailable"}, [ids[50]!]: {status:"summary-only"}});
+});
+
+test("a late response after navigation cannot publish another batch or start more requests", async () => {
+  const abort = new AbortController();
+  const ids = longIds(112);
+  const delivered: string[] = [];
+  let calls = 0;
+  const result = await loadBookmarkAvailability(ids, {
+    signal: abort.signal,
+    fetcher: async input => {
+      calls++;
+      return Response.json({[requestedIds(input)[0]!]: "public"});
+    },
+    onBatch: batch => { delivered.push(...Object.keys(batch)); abort.abort(); },
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(delivered, [ids[0]!]);
+  assert.deepEqual(Object.keys(result), delivered);
+});
+
+test("failed and empty batches leave the pending count intact and do not report a false update", async () => {
+  const ids = longIds(103);
+  const seen: string[] = [];
+  let updates = 0;
+  const result = await loadBookmarkAvailability(ids, {
+    fetcher: async input => {
+      const first = requestedIds(input)[0]!;
+      if (first === ids[0]) return new Response(null, {status:503});
+      if (first === ids[50]) return Response.json({});
+      return Response.json({[first]: {status:"public", publicationTime:{precision:"unknown", date:null, time:null}}});
+    },
+    onBatch: batch => { updates++; seen.push(...Object.keys(batch)); },
+  });
+  assert.equal(updates, 1);
+  assert.deepEqual(seen, [ids[100]!]);
+  assert.deepEqual(result[ids[100]!]?.publicationTime, {precision:"unknown", date:null, time:null});
+});
