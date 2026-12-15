@@ -1,9 +1,9 @@
 import { SITE } from "@aihot/industry/site";
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import { Presence } from "../components/ui/Presence";
 import { pageMeta } from "../lib/seo";
-import { backupParts, STARRED_LIMIT, IMPORT_MAX_CHARS, retryLocalReading, useReadingIssues, exportBundle, restoreReading, discardStar, useStarred, useReadSet, recordRead, type ImportReport } from "../lib/local-state";
+import { backupParts, STARRED_LIMIT, IMPORT_MAX_CHARS, retryLocalReading, useReadingIssues, exportBundle, restoreReading, discardStar, useStarred, useReadSet, type ImportReport } from "../lib/local-state";
 import { publicationTime, publicationLabel } from "@aihot/contracts/publication-time";
 import { fullDateTime, shortSourceName } from "../lib/format";
 import { IconBookmark, IconDownload, IconClose } from "../components/icons";
@@ -32,7 +32,19 @@ export default function StarredPage() {
   const read = useReadSet();
   const issues = useReadingIssues();
   const partial = !!(issues.read || issues.starred);
-  const [sort,setSort] = useState("saved"); const [unread,setUnread] = useState(false);
+  // Keep the view on this history entry, including when a detail fails to load.
+  // Do not send preferences or item IDs in the URL.
+  const { pathname, search, hash, state } = useLocation();
+  const navigate = useNavigate();
+  const sort = state?.readingList?.sort === "published" ? "published" : "saved";
+  const unread = state?.readingList?.unread === true;
+  function updateView(next: { sort?: string; unread?: boolean }) {
+    void navigate({ pathname, search, hash }, {
+      replace: true,
+      preventScrollReset: true,
+      state: { ...state, readingList: { sort, unread, ...next } },
+    });
+  }
   const timeOf = (s:typeof starred[number]) => s.publicationTime ?? publicationTime({publishedAt:s.publishedAt,research:s.publishedDate ? {bibliography:{publishedDate:s.publishedDate}} : null});
   const visible = starred.filter(s => issues.read || !unread || !read.has(s.id)).slice().sort((a,b) => {
     if(sort === "saved") return Date.parse(b.savedAt) - Date.parse(a.savedAt);
@@ -154,7 +166,7 @@ export default function StarredPage() {
           <button type="button" className={action} onClick={() => { retryLocalReading(); setNotice(null); }}>重新读取</button>
         </div>
       )}
-      {mounted && starred.length > 0 && <div className="reading-list-toolbar"><span>{visible.length} 条资料</span><label>排序<select value={sort} onChange={e => setSort(e.target.value)}><option value="saved">最近收藏</option><option value="published">最近发表</option></select></label><label><input type="checkbox" disabled={!!issues.read} checked={!issues.read && unread} onChange={e => setUnread(e.target.checked)} /> 仅看未读</label></div>}
+      {mounted && starred.length > 0 && <div className="reading-list-toolbar"><span>{visible.length} 条资料</span><label>排序<select value={sort} onChange={e => updateView({ sort: e.target.value })}><option value="saved">最近收藏</option><option value="published">最近发表</option></select></label><label><input type="checkbox" disabled={!!issues.read} checked={!issues.read && unread} onChange={e => updateView({ unread: e.target.checked })} /> 仅看未读</label></div>}
       {mounted && starred.length > 0 && (
         <div className="mt-2 text-[12.5px] text-ink-3">
           <p>使用资料编号核验公开状态，收藏标题、摘要和已读记录留在本机。<Link to="/privacy" className="underline">查看隐私说明</Link></p>
@@ -208,7 +220,7 @@ export default function StarredPage() {
                   {unavailable ? (
                     s.title
                   ) : (
-                    <Link to={`/items/${s.id}`} onClick={() => recordRead(s.id)} className="transition-colors after:absolute after:inset-0 after:content-[''] hover:text-accent">
+                    <Link to={`/items/${s.id}`} className="transition-colors after:absolute after:inset-0 after:content-[''] hover:text-accent">
                       {s.title}
                     </Link>
                   )}
