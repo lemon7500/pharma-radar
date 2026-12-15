@@ -115,8 +115,17 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   if (resume && !validProgress(saved, String(source.config.url))) throw new FetchError("Europe PMC invalid saved progress");
   const state: EuropePmcCursor = resume ? structuredClone(saved) : { version: 1, queryKey, windows: [], queuedThrough: today };
   const makeWindow = (start: string, end: string): Window => ({ from: start, to: end, query: europePmcQuery(String(source.config.url), start, end), cursor: "*", read: 0, hitCount: 0 });
-  if (!state.windows.length) { state.windows.push(makeWindow(from, today)); state.queuedThrough = today; }
-  else if (state.queuedThrough < today) {
+  if (!state.windows.length) {
+    const recent = makeWindow(from, today);
+    // A completed chain still has a coverage boundary. A long outage can
+    // leave dates before the newest page's range, even with no pending token.
+    if (state.queuedThrough < from) {
+      const gap = makeWindow(state.queuedThrough, from);
+      if (gap.query !== recent.query) state.windows.push(gap);
+    }
+    state.windows.push(recent);
+    state.queuedThrough = today;
+  } else if (state.queuedThrough < today) {
     // Date boundaries overlap deliberately: a repeated paper is a discovery, never a missing day.
     state.windows.push(makeWindow(state.queuedThrough, today)); state.queuedThrough = today;
   }
@@ -165,10 +174,17 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   const latestQuery = europePmcQuery(String(source.config.url), from, today);
   const latest = await fetchPage(latestQuery, "*");
   // Reuse this page when it is exactly the start of the pending window.
-  if (state.windows[0]?.query === latestQuery && state.windows[0]?.cursor === "*") advance(state.windows[0], latest);
-  while (pages < 3 && state.windows.length) {
+  // A gap can end on request three. Reusing the page once costs no extra request.
+  let canReuseLatest = true;
+  while (state.windows.length) {
     const window = state.windows[0]!;
-    advance(window, await fetchPage(window.query, window.cursor, window.read));
+    if (canReuseLatest && window.query === latestQuery && window.cursor === "*") {
+      canReuseLatest = false;
+      advance(window, latest);
+    } else {
+      if (pages >= 3) break;
+      advance(window, await fetchPage(window.query, window.cursor, window.read));
+    }
   }
   const unique = consolidatePages(candidates);
   return { candidates: unique, cursor: state, detail: {
