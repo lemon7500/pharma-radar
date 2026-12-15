@@ -124,8 +124,8 @@ export function dateMark(kind: ReportKind, key: string): { figure: string; top: 
   return { figure: key.slice(5, 7), top: `${key.slice(0, 4)} 年`, bottom: `${Number(key.slice(5, 7))} 月` };
 }
 
-/** When each kind comes out (F10), for the masthead. */
-export const EDITION: Record<ReportKind, string> = { daily: "每天 08:00 出刊", weekly: "每周一出刊", monthly: "每月 1 日出刊" };
+/** Cadence only. The issue shows its actual compilation time. */
+export const EDITION: Record<ReportKind, string> = { daily: "按日汇编", weekly: "按周汇编", monthly: "按月汇编" };
 
 /** The masthead's figures, in the order a reader wants them; zero model releases is left out. */
 const METRICS: Array<[key: string, unit: string]> = [
@@ -164,7 +164,7 @@ export function dateLine(kind: ReportKind, key: string): string {
 }
 
 /** What each kind is, under its nameplate. */
-export const MOTTO: Record<ReportKind, string> = { daily: "人工智能 · 每日要闻", weekly: "人工智能 · 每周综述", monthly: "人工智能 · 每月盘点" };
+export const MOTTO: Record<ReportKind, string> = { daily: "药学研究 · 每日进展", weekly: "药学研究 · 每周回顾", monthly: "药学研究 · 每月盘点" };
 
 export interface PeriodCell {
   key: string | null;

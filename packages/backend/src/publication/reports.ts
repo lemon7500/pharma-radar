@@ -66,16 +66,25 @@ export async function unavailableIds(ids: string[]): Promise<Set<string>> {
 
 /** Directory/feed metadata only: citation summaries and full report prose stay in the detail read. */
 export async function reportIndexRows(kind: ReportKind, limit: number) {
-  return sql<{ key: string; content: Record<string, any>; generated_at: Date }[]>`
-    SELECT key, generated_at, jsonb_build_object(
+  return sql<{ key: string; content: Record<string, any>; generated_at: Date; has_public_items: boolean }[]>`
+    SELECT key, generated_at,
+      EXISTS (
+        SELECT 1 FROM jsonb_array_elements(refs.items || jsonb_path_query_array(content, '$.flashes[*]')) AS ref(item)
+        JOIN publications p ON p.article_id = ref.item->>'itemId'
+        JOIN sources s ON s.id = p.source_id
+        WHERE p.visibility = 'public' AND p.eligible AND s.participation_mode = 'editorial'
+      ) AS has_public_items,
+      jsonb_build_object(
       'lead', content->'lead', 'headline', content->'headline', 'title', content->'title',
       CASE WHEN kind = 'daily' THEN 'sections' ELSE 'themes' END,
       jsonb_build_array(jsonb_build_object(CASE WHEN kind = 'daily' THEN 'items' ELSE 'storyRefs' END,
         (SELECT coalesce(jsonb_agg(jsonb_build_object('itemId', item->'itemId', 'title', item->'title') ORDER BY ord), '[]'::jsonb)
-         FROM jsonb_array_elements(jsonb_path_query_array(content,
-           CASE WHEN kind = 'daily' THEN '$.sections[*].items[*]'::jsonpath ELSE '$.themes[*].storyRefs[*]'::jsonpath END
-         )) WITH ORDINALITY AS cited(item, ord))))) AS content
-    FROM reports WHERE kind = ${kind} ORDER BY key DESC LIMIT ${limit}`;
+         FROM jsonb_array_elements(refs.items) WITH ORDINALITY AS cited(item, ord))))) AS content
+    FROM (SELECT kind, key, generated_at, content FROM reports WHERE kind = ${kind} ORDER BY key DESC LIMIT ${limit}) issues
+    CROSS JOIN LATERAL (SELECT jsonb_path_query_array(content,
+      CASE WHEN kind = 'daily' THEN '$.sections[*].items[*]'::jsonpath ELSE '$.themes[*].storyRefs[*]'::jsonpath END
+    ) AS items) refs
+    ORDER BY key DESC`;
 }
 
 /**
@@ -298,6 +307,7 @@ export async function listReports(kind: ReportKind, limit = INDEX_LIMIT): Promis
       title: reportHeadline(r.content, shape, gone),
       generatedAt: r.generated_at.toISOString(),
       count: items.length,
+      ...(r.has_public_items ? { hasPublicItems: true } : {}),
     };
   });
 }
@@ -373,6 +383,7 @@ export { siteUrl };
 export function reportNavigation(kind: ReportKind, index: ReportIndexEntry[], key: string): ReportNavigationEntry[] {
   const at = index.findIndex((e) => e.key === key);
   return index.map((entry, n) => ({ key: entry.key,
+    ...(entry.hasPublicItems ? { hasPublicItems: true } : {}),
     ...(kind !== "daily" || entry.key.slice(0, 7) === key.slice(0, 7) || n < 3 || Math.abs(n - at) <= 1 ? { title: entry.title } : {}),
   }));
 }

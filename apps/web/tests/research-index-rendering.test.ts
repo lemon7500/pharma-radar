@@ -229,14 +229,14 @@ const citation: Citation = {
   role: null, storyPublicId: null, available: true,
 };
 const withdrawn: Citation = { ...citation, itemId: "withdrawn", sourceUrl: "", summary: null, title: "Old study", available: false };
-function issue(overrides: Partial<Issue> = {}) {
+function issue(overrides: Partial<Issue> = {}, index: import("@aihot/contracts/site").ReportNavigationEntry[] = []) {
   const report: Issue = {
     kind: "daily", key: "2026-12-12", title: "Test", revision: 1, generatedAt: "2026-12-12T00:00:00Z",
     windowStart: "2026-12-11T00:00:00Z", windowEnd: "2026-12-12T00:00:00Z",
     highlights: [], sections: [], flashes: [], stories: [], metrics: {}, readingMinutes: 1,
     lead: null, overview: null, cover: null, prev: null, next: null, ...overrides,
   };
-  return render(createElement(ReportPaper, { report, index: [] }));
+  return render(createElement(ReportPaper, { report, index }));
 }
 
 test("empty issues link back to the library without promising nonexistent citations or history", () => {
@@ -305,4 +305,31 @@ test("legacy same-title citations keep distinct originals while collapsing true 
   const second = { ...first, sourceUrl: "https://other.example/same-title" };
   const html = issue({ sections: [{ label: "Notes", summary: null, items: [first, second, first] }] });
   for (const c of [first, second]) assert.equal(html.split('href="' + c.sourceUrl + '"').length - 1, 1);
+});
+
+test("empty briefs offer an earlier issue with a public item, keeping the requested edition", () => {
+  for (const [kind, key, newer, withdrawn, prior, old] of [
+    ["daily", "2026-12-12", "2026-12-13", "2026-12-11", "2026-11-30", "2026-10-30"],
+    ["weekly", "2026-W50", "2026-W51", "2026-W49", "2026-W46", "2026-W45"],
+    ["monthly", "2026-12", "2027-01", "2026-11", "2025-12", "2025-10"],
+  ] as const) {
+    const index = [
+      { key: newer, hasPublicItems: true }, { key, hasPublicItems: true },
+      { key: withdrawn, count: 9, title: "Essay", hasPublicItems: false },
+      { key: prior, hasPublicItems: true }, { key: old, hasPublicItems: true },
+    ];
+    const html = issue({ kind, key, prev: withdrawn }, index);
+    assert.match(html, /药学研究 · /);
+    assert.match(html, /编制于 /);
+    assert.match(html, /按[日周月]汇编/);
+    assert.doesNotMatch(html, /人工智能 ·|每天 08:00|周一出刊|1 日出刊/);
+    assert.match(html, /本期没有入选内容/);
+    assert.match(html, /href="\/all"/);
+    assert.ok(html.includes('href="/' + kind + '/' + withdrawn + '"'));
+    assert.ok(html.includes('href="/' + kind + '/' + prior + '"') && html.includes("查看往期"));
+    assert.match(html, new RegExp('href="/' + kind + '/' + prior + '"[^>]*>查看往期'));
+    assert.doesNotMatch(issue({ kind, key }, index.slice(0, 3)), /查看往期/);
+    assert.doesNotMatch(issue({ kind, key }, [{ key: prior, title: "Legacy", count: 1 }]), /查看往期/);
+    assert.doesNotMatch(issue({ kind, key, flashes: [citation] }, index), /查看往期/);
+  }
 });

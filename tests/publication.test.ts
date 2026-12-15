@@ -653,3 +653,46 @@ test("warmed public caches and conditional requests observe source permission ch
     await sql`DELETE FROM topics WHERE slug=${topic}`;
   }
 });
+
+test("brief navigation distinguishes live citations from headings, old references and withdrawn items", async () => {
+  const open = await article(), gone = await article();
+  await publishArticle(open, released());
+  await publishArticle(gone, released());
+  await setVisibility(gone, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  const ref = (itemId: string) => ({ itemId, title: "Fixture", summary: "Body", sourceUrl: "https://example.com/ref" });
+  const fixtures = [
+    ["daily", "2098-11-17", { lead: { title: "Intro" }, sections: [{ items: [ref(gone)] }] }, false],
+    ["daily", "2098-11-16", { sections: [{ items: [ref(gone), ref(open)] }] }, true],
+    ["daily", "2098-11-15", { flashes: [ref(open)] }, true],
+    ["daily", "2098-11-14", { sections: [{ items: [ref("not-in-this-edition")] }] }, false],
+    ["weekly", "2098-W46", { themes: [{ storyRefs: [ref(open)] }] }, true],
+    ["monthly", "2098-11", { themes: [{ storyRefs: [ref(gone)] }] }, false],
+    ["monthly", "2098-10", { overview: "Intro" }, false],
+  ] as const;
+  const inserted: [string, string][] = [];
+  try {
+    for (const [kind, key, content] of fixtures) {
+      await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+        VALUES (${kind},${key},now()-interval '1 day',now(),${sql.json(content as never)},now(),'manual')`;
+      inserted.push([kind, key]);
+    }
+    for (const mode of ["isolated", "editorial"] as const) {
+      await changeSourcePermission({ participation_mode: mode });
+      for (const [kind, key, , expected] of fixtures) {
+        const nav = await get(`/api/site/reports/${kind}/navigation/${key}`);
+        assert.equal(nav.status, 200);
+        const entry = JSON.parse(nav.body).items.find((row: { key: string }) => row.key === key);
+        assert.equal(!!entry.hasPublicItems, expected && mode === "editorial", key);
+        assert.ok(!nav.body.includes(open) && !nav.body.includes(gone));
+      }
+    }
+    const latest = JSON.parse((await get("/api/site/reports/daily/latest-page")).body);
+    assert.equal(latest.index.find((e: { key: string }) => e.key === "2098-11-16").hasPublicItems, true);
+    const items = JSON.parse((await get("/api/site/reports/daily")).body).items;
+    assert.equal(items.find((e: { key: string }) => e.key === "2098-11-17").count, 1);
+    assert.equal(items.find((e: { key: string }) => e.key === "2098-11-15").count, 0);
+  } finally {
+    await changeSourcePermission({ participation_mode: "editorial" });
+    for (const [kind, key] of inserted) await sql`DELETE FROM reports WHERE kind=${kind} AND key=${key}`;
+  }
+});
