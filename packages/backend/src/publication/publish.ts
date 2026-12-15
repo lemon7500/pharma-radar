@@ -7,7 +7,7 @@ import { SITE } from "@aihot/industry/site";
 import { toPublicApiCategory } from "@aihot/contracts/taxonomy";
 import { config } from "../config.ts";
 import { one, sql, type Tx } from "../db.ts";
-import { sha256, stableJson } from "../lib/ids.ts";
+import { newShortId, sha256, stableJson } from "../lib/ids.ts";
 import { collapseWhitespace, stripTags } from "../lib/text.ts";
 import { itemUrl } from "./links.ts";
 import { enqueue, QUEUES, shutdownSignal } from "../jobs/queue.ts";
@@ -384,6 +384,15 @@ export async function publishArticleTx(tx: Tx, articleId: string, options: Publi
       (previous!.visibility === "public" && visibility !== "public") ||
       (previous!.selected && !selected) ||
       (previous!.body_mode === "full" && bodyMode !== "full"));
+  // Report indexes also contain editorial text derived from citations. Change a
+  // separate marker in this transaction so another process won't serve an old
+  // lead or 304 after a withdrawal. Selected snapshot cursors remain independent.
+  // A missing publication is a legacy citation, readable until known restricted.
+  const wasReadable = !previous || (previous.visibility === "public" && previous.eligible);
+  if (wasReadable !== (visibility === "public" && eligible)) {
+    await tx`INSERT INTO settings (key, value) VALUES ('report_visibility_epoch', ${tx.json({ epoch: newShortId() })})
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
+  }
   return { articleId, changed, selected, visibility, ledger, reduced };
 }
 

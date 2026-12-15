@@ -27,7 +27,8 @@ async function readPermissions(): Promise<void> {
   const [row] = await sql<{ fingerprint: string }[]>`
     SELECT md5(coalesce(string_agg(concat_ws(':', id, participation_mode, site_fulltext::text,
       syndicate_fulltext::text, updated_at::text), ',' ORDER BY id), '') ||
-      coalesce((SELECT value::text FROM settings WHERE key='selected_ledger_epoch'), '')) AS fingerprint FROM sources`;
+      coalesce((SELECT value::text FROM settings WHERE key='selected_ledger_epoch'), '') || ':' ||
+      coalesce((SELECT value::text FROM settings WHERE key='report_visibility_epoch'), '')) AS fingerprint FROM sources`;
   if (!row) throw new Error("source permissions unavailable");
   if (fingerprint !== row.fingerprint) {
     for (const reset of resets) reset();

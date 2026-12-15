@@ -1,15 +1,19 @@
 // Deletes sources with all their articles (e.g. sources that can no longer be collected).
-//   node --env-file=.env scripts/delete-sources.ts "<reason>" <source-id>...
+//   node --env-file=.env scripts/delete-sources.ts --offline "<reason>" <source-id>...
+// Maintenance only. Stop and drain readers, generators and all writers before
+// confirming offline mode. A report composed before this transaction could
+// otherwise be saved afterwards with a stale citation.
 // Items that were ever selected are withdrawn first, so sync clients get a removal; reports stop citing
 // the deleted items (a report cites ids it cannot find as published).
 import { audit } from "@aihot/backend/admin/auth";
 import { setVisibility } from "@aihot/backend/admin/content";
 import { closeDb, sql } from "@aihot/backend/db";
+import { pruneReport } from "@aihot/backend/publication/reports";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 
 const ACTOR = "ops-script";
-const [reason, ...ids] = process.argv.slice(2);
-if (!reason || ids.length === 0) throw new Error('usage: delete-sources.ts "<reason>" <source-id>...');
+const [mode, reason, ...ids] = process.argv.slice(2);
+if (mode !== "--offline" || !reason || ids.length === 0) throw new Error('usage: delete-sources.ts --offline "<reason>" <source-id>...');
 
 const sources = await sql<{ id: string; name: string }[]>`SELECT id, name FROM sources WHERE id IN ${sql(ids)}`;
 for (const missing of ids.filter((id) => !sources.some((s) => s.id === id))) console.log(`${missing}: no such source`);
@@ -20,25 +24,30 @@ const selected = await sql<{ article_id: string; version: number | null }[]>`
   WHERE p.source_id IN ${sql(ids)} AND p.selected_ready_at IS NOT NULL AND p.visibility <> 'withdrawn'`;
 for (const s of selected) await setVisibility(s.article_id, { visibility: "withdrawn", reason, version: s.version ?? 0 }, ACTOR);
 
-/** Drops array entries and clears fields that point at a deleted item. */
-function prune(node: unknown, gone: Set<string>): unknown {
-  if (Array.isArray(node)) return node.filter((x) => !(x && typeof x === "object" && gone.has((x as { itemId?: string }).itemId ?? ""))).map((x) => prune(x, gone));
-  if (node && typeof node === "object") {
-    return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, v && typeof v === "object" && !Array.isArray(v) && gone.has((v as { itemId?: string }).itemId ?? "") ? null : prune(v, gone)]));
-  }
-  return node;
-}
 const gone = new Set(articleIds);
 let reports = 0;
-for (const r of await sql<{ kind: string; key: string; content: unknown }[]>`SELECT kind, key, content FROM reports`) {
-  const text = JSON.stringify(r.content);
-  if (![...gone].some((id) => text.includes(id))) continue;
-  await sql`UPDATE reports SET content = ${sql.json(prune(r.content, gone) as never)} WHERE kind = ${r.kind} AND key = ${r.key}`;
-  reports += 1;
-}
-
 await sql.begin(async (tx) => {
-  await tx`DELETE FROM articles WHERE source_id IN ${tx(ids)}`;
+  // Source row locks exclude new article references through the source FK.
+  // Abort on any change since selection. Prior withdrawals stay in force on abort.
+  const locked = await tx<{ id: string }[]>`SELECT id FROM sources WHERE id IN ${tx(ids)} ORDER BY id FOR UPDATE`;
+  const expected = new Set(sources.map(s => s.id));
+  if (locked.length !== expected.size || locked.some(s => !expected.has(s.id))) throw new Error("Source set changed");
+  const articles = await tx<{ id: string }[]>`SELECT id FROM articles WHERE source_id IN ${tx(ids)} ORDER BY id FOR UPDATE`;
+  if (articles.length !== gone.size || articles.some(a => !gone.has(a.id))) throw new Error("Article set changed");
+  const [pending] = await tx`SELECT 1 FROM publications WHERE source_id IN ${tx(ids)}
+    AND selected_ready_at IS NOT NULL AND visibility <> 'withdrawn' LIMIT 1`;
+  if (pending) throw new Error("Selected articles still require withdrawal");
+  if (gone.size) {
+    const rows = await tx<{ id: string; content: Record<string, unknown> }[]>`SELECT id, content FROM reports ORDER BY id FOR UPDATE`;
+    for (const r of rows) {
+      const next = pruneReport(r.content, gone);
+      if (next === r.content) continue;
+      await tx`UPDATE reports SET content = ${tx.json(next as never)}, revision = revision + 1, updated_at = now() WHERE id = ${r.id}`;
+      reports += 1;
+    }
+    const deleted = await tx`DELETE FROM articles WHERE id IN ${tx(articleIds)} AND source_id IN ${tx(ids)}`;
+    if (deleted.count !== gone.size) throw new Error("Incomplete article removal");
+  }
   await tx`DELETE FROM sources WHERE id IN ${tx(ids)}`;
 });
 for (const s of sources) await audit(ACTOR, "source.delete", `source:${s.id}`, reason, { name: s.name }, null);

@@ -19,6 +19,7 @@ import { updateSource } from "@aihot/backend/admin/sources";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle, republishSource } from "@aihot/backend/publication/publish";
+import { pruneReport } from "@aihot/backend/publication/reports";
 import { computeHotRanking } from "@aihot/backend/events/hot";
 import { latestHotRanking } from "@aihot/backend/events/hot-read";
 import { effectiveWatermark } from "@aihot/backend/publication/v1";
@@ -120,10 +121,44 @@ test("revoking a source's licence takes its articles off every exit", async () =
   await sql`UPDATE sources SET participation_mode = 'editorial', site_fulltext = true, syndicate_fulltext = true WHERE id = ${SOURCE}`;
 });
 
+test("maintenance drops summaries together with their citations and never alters an unrelated issue", () => {
+  const drop = { itemId: "remove", title: "sensitive" }, keep = { itemId: "stay", title: "safe" };
+  const summary = { title: "sensitive", lead: { title: "sensitive", leadParagraph: "sensitive" }, headline: "sensitive", overview: "sensitive" };
+  const gone = new Set(["remove"]);
+  for (const body of [{ sections: [{ items: [keep, drop] }] }, { flashes: [drop, keep] }, { themes: [{ storyRefs: [keep, drop] }] }]) {
+    const issue = { ...summary, ...body, highlights: ["remove", "stay"], storyOrder: ["stay", "remove"] };
+    const next = pruneReport(issue, gone);
+    assert.doesNotMatch(JSON.stringify(next), /remove|sensitive/);
+    assert.match(JSON.stringify(next), /safe/);
+    assert.deepEqual(next.highlights, ["stay"]);
+    assert.deepEqual(next.storyOrder, ["stay"]);
+    assert.equal(pruneReport(next, gone), next);
+    assert.equal(pruneReport(issue, new Set(["other"])), issue);
+    assert.equal(issue.lead.title, "sensitive");
+  }
+});
+
+test("source pruning honors reference positions without matching text or identifiers", () => {
+  const gone = new Set(["same"]);
+  const safe = { itemId: "other", title: "same", sourceId: "same", extra: ["same"] };
+  const group = { label: "same", items: [safe], summary: "same" };
+  const issue = { title: "same", notes: ["same"], sections: [group], generator: { model: "same" } };
+  assert.equal(pruneReport(issue, gone), issue);
+  const next = pruneReport({ ...issue, themes: [{ heading: "same", summary: "private", storyRefs: [safe, { itemId: "same" }] }] }, gone);
+  assert.deepEqual(next.sections, [group]);
+  assert.deepEqual(next.themes, [{ heading: "same", summary: null, storyRefs: [safe] }]);
+  assert.deepEqual(next.notes, issue.notes);
+  assert.deepEqual(next.generator, issue.generator);
+  assert.equal(next.title, null);
+  assert.equal(pruneReport({ ...issue, highlights: ["same"] }, gone).title, null);
+  assert.equal(pruneReport({ ...issue, storyOrder: ["same"] }, gone).title, null);
+});
+
 test("a withdrawn item leaves every report exit", async () => {
   const id = await article();
   await publishArticle(id, released());
   const content = {
+    lead: { title: `EDITOR-${T}`, leadParagraph: `SUMMARY-REPRINT-${T}` },
     sections: [{ label: "模型", items: [{ itemId: id, title: `LEAD-${T}`, summary: `QUOTED-${T}`, sourceUrl: `https://example.com/original-${T}`, sourceName: "Test" }] }],
     flashes: [],
   };
@@ -131,18 +166,46 @@ test("a withdrawn item leaves every report exit", async () => {
             VALUES ('daily', ${REPORT_KEY}, now() - interval '1 day', now(), ${sql.json(content as never)}, now(), 'manual')
             ON CONFLICT (kind, key) DO UPDATE SET content = EXCLUDED.content`;
   assert.ok((await get(`/api/v1/dailies/${REPORT_KEY}`)).body.includes(`QUOTED-${T}`), "the report quotes the item before");
+  const og = await app.inject({ method: "GET", url: `/og/reports/daily/${REPORT_KEY}.png` });
+  assert.equal(og.statusCode, 200);
+  assert.equal(og.headers["cache-control"], "public, no-cache, must-revalidate");
+  assert.equal(og.headers["x-accel-expires"], "0");
+  const conditionalImage = (etag: string) => app.inject({
+    method: "GET", url: `/og/reports/daily/${REPORT_KEY}.png`, headers: { "if-none-match": etag },
+  });
+  const originalTag = String(og.headers.etag);
+  assert.equal((await conditionalImage(originalTag)).statusCode, 304);
+  const previous = new Map<string, string>();
+  for (const url of ["/api/v1/dailies", "/feed/daily.xml"]) {
+    const res = await get(url);
+    assert.ok(res.etag && res.body.includes(`SUMMARY-REPRINT-${T}`), url);
+    previous.set(url, res.etag);
+  }
 
   await setVisibility(id, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  const redacted = await conditionalImage(originalTag);
+  assert.equal(redacted.statusCode, 200);
+  assert.notEqual(redacted.headers.etag, originalTag);
+  assert.notDeepEqual(redacted.rawPayload, og.rawPayload);
   for (const url of [`/api/v1/dailies/${REPORT_KEY}`, `/api/site/reports/daily/${REPORT_KEY}`]) {
     const res = await get(url);
     assert.equal(res.status, 200, url);
+    assert.ok(!res.body.includes(`EDITOR-${T}`) && !res.body.includes(`SUMMARY-REPRINT-${T}`), url);
+    assert.ok(!res.body.includes(`LEAD-${T}`), url);
     assert.ok(!res.body.includes(`QUOTED-${T}`) && !res.body.includes(`original-${T}`), `${url} still quotes the withdrawn item`);
   }
-  for (const url of ["/api/v1/dailies"]) {
-    const res = await get(url);
+  for (const [url, etag] of previous) {
+    const res = await get(url, { "if-none-match": etag });
+    assert.equal(res.status, 200, url);
+    assert.ok(!res.body.includes(`EDITOR-${T}`) && !res.body.includes(`SUMMARY-REPRINT-${T}`), url);
     assert.ok(res.body.includes(REPORT_KEY), `${url} lists the report`);
     assert.ok(!res.body.includes(`LEAD-${T}`), `${url} headlines the withdrawn title`);
   }
+  await setVisibility(id, { visibility: "public", reason: "test restore", version: 1 }, "test");
+  const restoredImage = await conditionalImage(String(redacted.headers.etag));
+  assert.equal(restoredImage.statusCode, 200);
+  assert.equal(restoredImage.headers.etag, originalTag);
+  for (const url of previous.keys()) assert.ok((await get(url)).body.includes(`SUMMARY-REPRINT-${T}`), url);
 });
 
 test("a withdrawal takes down only the stories citing it, including secondary memberships", async () => {
@@ -593,7 +656,7 @@ test("warmed public caches and conditional requests observe source permission ch
   await sql`UPDATE publications SET tags=ARRAY[${topicTag}] WHERE article_id IN (${id},${control})`;
   await sql`INSERT INTO topics (slug,name,grp,tags,definition,related,position) VALUES (${topic},'Permission cache','field',ARRAY[${topicTag}],'Fixture','{}',999)`;
   await sql`INSERT INTO reports (kind,key,window_start,window_end,content,generated_at,origin)
-    VALUES ('daily',${reportKey},now()-interval '1 day',now(),${sql.json({ sections:[{label:'Fixture',items:[
+    VALUES ('daily',${reportKey},now()-interval '1 day',now(),${sql.json({ lead: { title:'CACHE-RESTRICTED-HEADLINE', leadParagraph:'REPRINT-OF-RESTRICTED-SUMMARY' }, sections:[{label:'Fixture',items:[
       { itemId:id,title:'CACHE-RESTRICTED-HEADLINE',summary:'CACHE-RESTRICTED-SUMMARY',sourceUrl:'https://example.com/restricted',sourceName:'Test' },
       { itemId:control,title:'CACHE-CONTROL-HEADLINE',summary:'CACHE-CONTROL-SUMMARY',sourceUrl:'https://example.com/control',sourceName:'Control' },
     ]}],flashes:[] } as never)},now(),'manual')`;
@@ -638,6 +701,7 @@ test("warmed public caches and conditional requests observe source permission ch
     const topics = await get('/api/site/topics', {'if-none-match':warmedTopics.etag!});
     assert.equal(topics.status,200); assert.equal(JSON.parse(topics.body).topics.find((t:any)=>t.slug===topic).total,1);
     const reports = await get('/api/v1/dailies', {'if-none-match':warmedReports.etag!});
+    assert.ok(!reports.body.includes('REPRINT-OF-RESTRICTED-SUMMARY'));
     assert.equal(reports.status,200); assert.ok(!reports.body.includes('CACHE-RESTRICTED-HEADLINE') && reports.body.includes('CACHE-CONTROL-HEADLINE'));
     const stats = await get('/api/site/stats', {'if-none-match':warmedStats.etag!});
     assert.equal(stats.status,200); assert.ok(!stats.body.includes(id) && stats.body.includes(control));
