@@ -155,6 +155,8 @@ export interface OutlineEntry {
 export interface ItemDetail extends ItemSummary {
   researchSources?: Array<{ name:string; url:string }>;
   canonicalId?: string | null;
+  /** Only for a public DOI main record. Null means its publication day is unknown. */
+  canonicalPublicationDate?: string | null;
   readingMode: "full" | "summary-only";
   author: string | null;
   language: string | null;
