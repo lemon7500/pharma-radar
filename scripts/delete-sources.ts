@@ -17,11 +17,16 @@ if (mode !== "--offline" || !reason || ids.length === 0) throw new Error('usage:
 
 const sources = await sql<{ id: string; name: string }[]>`SELECT id, name FROM sources WHERE id IN ${sql(ids)}`;
 for (const missing of ids.filter((id) => !sources.some((s) => s.id === id))) console.log(`${missing}: no such source`);
-const articleIds = (await sql<{ id: string }[]>`SELECT id FROM articles WHERE source_id IN ${sql(ids)}`).map((r) => r.id);
+const matchedIds = sources.map(s => s.id);
+if (matchedIds.length === 0) {
+  await closeDb();
+  process.exit(0);
+}
+const articleIds = (await sql<{ id: string }[]>`SELECT id FROM articles WHERE source_id IN ${sql(matchedIds)}`).map((r) => r.id);
 
 const selected = await sql<{ article_id: string; version: number | null }[]>`
   SELECT p.article_id, o.version FROM publications p LEFT JOIN editorial_overrides o ON o.article_id = p.article_id
-  WHERE p.source_id IN ${sql(ids)} AND p.selected_ready_at IS NOT NULL AND p.visibility <> 'withdrawn'`;
+  WHERE p.source_id IN ${sql(matchedIds)} AND p.selected_ready_at IS NOT NULL AND p.visibility <> 'withdrawn'`;
 for (const s of selected) await setVisibility(s.article_id, { visibility: "withdrawn", reason, version: s.version ?? 0 }, ACTOR);
 
 const gone = new Set(articleIds);
@@ -30,11 +35,13 @@ await sql.begin(async (tx) => {
   // Source row locks exclude new article references through the source FK.
   // Abort on any change since selection. Prior withdrawals stay in force on abort.
   const locked = await tx<{ id: string }[]>`SELECT id FROM sources WHERE id IN ${tx(ids)} ORDER BY id FOR UPDATE`;
-  const expected = new Set(sources.map(s => s.id));
+  const expected = new Set(matchedIds);
   if (locked.length !== expected.size || locked.some(s => !expected.has(s.id))) throw new Error("Source set changed");
-  const articles = await tx<{ id: string }[]>`SELECT id FROM articles WHERE source_id IN ${tx(ids)} ORDER BY id FOR UPDATE`;
+  // A requested ID absent at lock time may appear before the final DELETE.
+  const lockedIds = locked.map(s => s.id);
+  const articles = await tx<{ id: string }[]>`SELECT id FROM articles WHERE source_id IN ${tx(lockedIds)} ORDER BY id FOR UPDATE`;
   if (articles.length !== gone.size || articles.some(a => !gone.has(a.id))) throw new Error("Article set changed");
-  const [pending] = await tx`SELECT 1 FROM publications WHERE source_id IN ${tx(ids)}
+  const [pending] = await tx`SELECT 1 FROM publications WHERE source_id IN ${tx(lockedIds)}
     AND selected_ready_at IS NOT NULL AND visibility <> 'withdrawn' LIMIT 1`;
   if (pending) throw new Error("Selected articles still require withdrawal");
   if (gone.size) {
@@ -45,10 +52,11 @@ await sql.begin(async (tx) => {
       await tx`UPDATE reports SET content = ${tx.json(next as never)}, revision = revision + 1, updated_at = now() WHERE id = ${r.id}`;
       reports += 1;
     }
-    const deleted = await tx`DELETE FROM articles WHERE id IN ${tx(articleIds)} AND source_id IN ${tx(ids)}`;
+    const deleted = await tx`DELETE FROM articles WHERE id IN ${tx(articleIds)} AND source_id IN ${tx(lockedIds)}`;
     if (deleted.count !== gone.size) throw new Error("Incomplete article removal");
   }
-  await tx`DELETE FROM sources WHERE id IN ${tx(ids)}`;
+  const removed = await tx`DELETE FROM sources WHERE id IN ${tx(lockedIds)}`;
+  if (removed.count !== lockedIds.length) throw new Error("Incomplete source removal");
 });
 for (const s of sources) await audit(ACTOR, "source.delete", `source:${s.id}`, reason, { name: s.name }, null);
 console.log(`deleted ${sources.length} sources and ${articleIds.length} articles; withdrew ${selected.length} selected first; ${reports} report(s) no longer cite them`);

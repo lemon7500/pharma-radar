@@ -1,3 +1,4 @@
+import { REPORT_CACHE_CONTROL } from "@aihot/contracts/http-policy";
 import { SITE, withSubject } from "@aihot/industry/site";
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/report-latest";
@@ -27,7 +28,7 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
 }
 
 export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=600, stale-while-revalidate=300" };
+  return { "Cache-Control": REPORT_CACHE_CONTROL };
 }
 
 export default function ReportLatestPage() {
