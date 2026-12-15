@@ -145,7 +145,8 @@ async function store(sourceId: string, candidates: Candidate[], backfill: string
   const totals = pmc ?? { created: 0, revised: 0 };
   const seen = new Set<string>();
   for (const c of candidates) {
-    const material = { ...c, sourceId, via: "fetch" as const, backfill };
+    const material = { ...c, sourceId, via: "fetch" as const,
+      backfill: backfill ?? (pmc && !c.publishedAt ? c.backfill : null) };
     // A listing that names one article twice (a featured card and its list entry, a feed repeating an
     // item) stores its first entry only; the later ones would otherwise revise it on every fetch.
     const key = identityKeyFor(material);

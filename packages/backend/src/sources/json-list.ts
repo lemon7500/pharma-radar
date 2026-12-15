@@ -3,7 +3,7 @@ import { credential } from "../config.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
 import { collapseWhitespace, stripTags } from "../lib/text.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
-import { europePmcBibliography } from "../research/profile.ts";
+import { europePmcBibliography, hasOnlyPmcIssueMonth } from "../research/profile.ts";
 import { scientificText } from "../research/material.ts";
 import { parseSourcePublishedAt, sourcePublicationTime } from "../editorial/publication-time.ts";
 
@@ -169,9 +169,12 @@ export function jsonListCandidates(source: SourceRow, data: unknown): Candidate[
     const summaryIsBody = c.summaryIsBody === true && !!summary;
     const isEuropePmc = isEuropePmcSource(source);
     const clean = isEuropePmc ? scientificText : stripTags;
-    const publishedValue = getPath(item, c.publishedAtPath);
+    const issueMonth = isEuropePmc && c.publishedAtPath === "firstPublicationDate" && hasOnlyPmcIssueMonth(item);
+    const publishedValue = issueMonth ? null : getPath(item, c.publishedAtPath);
     const publishedAt = toDate(publishedValue, c.publishedAtUnit);
     out.push({
+      // Keep the paper searchable without treating an uncertain old issue as breaking news.
+      ...(issueMonth ? { backfill: "pmc-issue-month" } : {}),
       url,
       title: collapseWhitespace(scientificText(title)),
       author: firstString(item, c.authorPaths),

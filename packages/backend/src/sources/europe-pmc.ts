@@ -83,12 +83,14 @@ function consolidatePages(candidates: Candidate[]): Candidate[] {
     if (bibs.some(b => (b.doi && b.doi !== doi) || (b.pmid && b.pmid !== pmid))) continue;
     // Never splice two abstracts or combine a date with another row's precision.
     // For competing nonempty values prefer the newest page, read first.
-    const dated = rows.find(r => r.publishedAt) ?? rows.find(r => r.bibliography!.publishedDate) ?? first;
+    const dated = rows.find(r => r.publishedAt) ?? rows.find(r => r.bibliography!.publishedDate)
+      ?? rows.find(r => r.backfill === "pmc-issue-month") ?? first;
     const material = rows.find(r => materialBasis(r) === "abstract")
       ?? rows.find(r => r.bodyText?.trim() || r.excerpt?.trim()) ?? first;
     const authored = rows.find(r => r.bibliography!.authors.length) ?? first;
+    const { backfill: _firstBackfill, ...base } = first;
     resolved.set(url, {
-      ...first,
+      ...base, ...(dated.backfill ? { backfill: dated.backfill } : {}),
       publishedAt: dated.publishedAt, raw: dated.raw,
       bodyText: material.bodyText, bodyStatus: material.bodyStatus, excerpt: material.excerpt,
       author: authored.author,

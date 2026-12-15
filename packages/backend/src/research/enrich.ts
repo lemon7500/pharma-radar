@@ -2,7 +2,7 @@ import { load } from "cheerio";
 import { sql } from "../db.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
 import { collapseWhitespace } from "../lib/text.ts";
-import { normalizeDoi, normalizeBibliography, europePmcBibliography } from "./profile.ts";
+import { normalizeDoi, normalizeBibliography, europePmcBibliography, hasOnlyPmcIssueMonth } from "./profile.ts";
 import type { Bibliography } from "@aihot/contracts/research";
 import { scientificText } from "./material.ts";
 export const researchTitleKey = (s: string) => collapseWhitespace(scientificText(s)).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
@@ -23,7 +23,7 @@ export function publisherResearchMaterial(html: string, title: string, url: stri
   return {bibliography,abstract:abstract.length>=100?abstract:null};
 }
 /** Fetches a free source record inside collection jobs only. Never called from a public request. */
-export async function enrichResearchMaterial(articleId: string): Promise<void> {
+export async function enrichResearchMaterial(articleId: string, fetchPmc: typeof guardedFetch = guardedFetch): Promise<void> {
   const [a] = await sql<{ url: string; title: string; body_text: string | null; excerpt: string | null; bibliography: Bibliography | null; revision: number; kind: string }[]>`
     SELECT a.url, a.title, coalesce(a.research_abstract,a.body_text) AS body_text, a.excerpt, a.bibliography, a.revision, s.kind
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
@@ -56,7 +56,7 @@ export async function enrichResearchMaterial(articleId: string): Promise<void> {
   const query = doi ? `DOI:"${doi.replace(/"/g, "")}"` : pmid ? `EXT_ID:${pmid} AND SRC:MED` : `TITLE:"${a.title.replace(/["\\]/g, " ").slice(0, 500)}"`;
   const endpoint = new URL("https://www.ebi.ac.uk/europepmc/webservices/rest/search");
   endpoint.search = new URLSearchParams({ query, format: "json", resultType: "core", pageSize: "5" }).toString();
-  const res = await guardedFetch(endpoint.toString(), { timeoutMs: 15_000 });
+  const res = await fetchPmc(endpoint.toString(), { timeoutMs: 15_000 });
   if (res.status !== 200) throw new Error(`bibliography lookup HTTP ${res.status}`);
   const data = JSON.parse(res.text());
   const matches: Record<string, any>[] = Array.isArray(data.resultList?.result) ? data.resultList.result : [];
@@ -67,7 +67,11 @@ export async function enrichResearchMaterial(articleId: string): Promise<void> {
   const useful = abstract && abstract.length >= 100;
   // The verified source abstract is additive: historical bodies, translations and selection stay intact.
   // The research extraction has its own source-support record and receipt; publication hashes include it.
-  await sql`UPDATE articles SET bibliography = ${sql.json(bibliography as never)},
+  // Preserve a better existing day, including a publisher date just read above.
+  // Read it on the updated row, not from the snapshot before the network lookup.
+  await sql`UPDATE articles SET bibliography = CASE WHEN ${hasOnlyPmcIssueMonth(match)} AND bibliography->>'publishedDate' IS NOT NULL
+      THEN jsonb_set(${sql.json(bibliography as never)}::jsonb, '{publishedDate}', bibliography->'publishedDate')
+      ELSE ${sql.json(bibliography as never)}::jsonb END,
     research_abstract = CASE WHEN ${!!useful} THEN ${abstract} ELSE research_abstract END,
     research_source_url = ${endpoint.toString()},
     research_material_kind = ${bibliography.publicationTypes.some(t=>/news|highlight/i.test(t)) ? "publisher-summary" : "paper-abstract"},
