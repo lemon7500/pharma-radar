@@ -1,6 +1,9 @@
 import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
+import { createServer } from "node:http";
+import { config as runtime } from "@aihot/backend/config";
+import { guardedFetch } from "@aihot/backend/lib/http-fetch";
 import { closeDb, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { collectSource } from "@aihot/backend/sources/collect";
@@ -96,6 +99,43 @@ async function pendingWindow() {
 }
 const listingPage = (result: Record<string, unknown>[]) => ({ hitCount: result.length, resultList: { result } });
 const timedOut = () => new DOMException("do-not-record-test-value", "TimeoutError");
+
+for (const ordinal of [1, 2]) {
+  test(`real deadline at request ${ordinal} records the interrupted step without advancing the cursor`, async t => {
+    const { sid, lead, prev } = await pendingWindow();
+    let hits = 0;
+    const server = createServer((_req, res) => {
+      hits++;
+      if (ordinal === 2) res.write("partial");
+    });
+    const previous = runtime.allowPrivateNetworkFetch;
+    t.after(async () => {
+      runtime.allowPrivateNetworkFetch = previous;
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert(address && typeof address !== "string");
+    runtime.allowPrivateNetworkFetch = true;
+    let calls = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++calls < ordinal) return listingPage([lead]);
+      await guardedFetch(`http://127.0.0.1:${address.port}/?query=private-fixture`, { route: "direct", timeoutMs: 1500 });
+      throw new Error("expected a deadline");
+    } });
+    const expected = ordinal === 1
+      ? "Europe PMC · 第 1 次请求（最新页）· 收到响应头前超时"
+      : "Europe PMC · 第 2 次请求（固定窗口）· 读取响应超时";
+    assert.deepEqual([calls, hits, result.status, result.error, result.created], [ordinal, 1, "failed", expected, ordinal - 1]);
+    const rows = await sql`SELECT s.last_error, r.error, s.cursor, s.last_ok_at, r.new_count
+      FROM sources s JOIN fetch_runs r ON r.source_id=s.id WHERE s.id=${sid} AND r.status='failed'`;
+    assert.equal(rows.length, 1);
+    const row = rows[0]!;
+    assert.deepEqual([row.last_error, row.error, row.cursor, row.last_ok_at, row.new_count],
+      [expected, expected, prev.cursor, prev.last_ok_at, ordinal - 1]);
+  });
+}
 
 for (const ordinal of [2, 3]) {
   test(`timeout at request ${ordinal} retains a displaced complete first-page paper only once`, async () => {

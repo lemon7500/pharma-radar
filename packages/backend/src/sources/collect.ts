@@ -1,6 +1,7 @@
 // Collection run for one source: fetch listing → filter → store material → enqueue processing.
 // A failed fetch never advances the success cursor; the source's health reflects consecutive failures.
 import { sql, type Tx } from "../db.ts";
+import { guardedTimeoutPhase } from "../lib/http-fetch.ts";
 import { identityKeyFor, upsertMaterial } from "../content/materials.ts";
 import { enqueue, ensureQueue, QUEUES } from "../jobs/queue.ts";
 import { queueProcessing } from "../jobs/content.ts";
@@ -40,7 +41,15 @@ function pmcFailure(error: unknown, phase: PmcPhase, ordinal: number): string {
     }
   }
   if (error instanceof Error) {
-    if (error.name === "TimeoutError") return where + "请求超时";
+    if (error.name === "TimeoutError") {
+      switch (guardedTimeoutPhase(error)) {
+        case "check": return where + "地址校验超时";
+        case "headers": return where + "收到响应头前超时";
+        case "redirect": return where + "重定向处理超时";
+        case "body": return where + "读取响应超时";
+        default: return where + "请求超时";
+      }
+    }
     if (error.name === "AbortError") return where + "请求取消";
     const cause = error.cause;
     if (cause instanceof Error && "code" in cause) {

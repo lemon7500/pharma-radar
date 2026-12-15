@@ -72,10 +72,32 @@ function credentialed(url: URL, headers: Headers, body: string | undefined): boo
 /** How the collectors introduce themselves: the site's own crawler name and address (industry/site.ts). */
 export const DEFAULT_UA = `Mozilla/5.0 (compatible; ${SITE.crawlerName}/1.0; +${config.siteUrl}/about)`;
 
+type TimeoutPhase = "check" | "headers" | "redirect" | "body";
+
+// Keep the interrupted step separate from the original exception, without retaining requests.
+const timeoutPhases = new WeakMap<Error, TimeoutPhase>();
+export function guardedTimeoutPhase(error: unknown): TimeoutPhase | undefined {
+  return error instanceof Error ? timeoutPhases.get(error) : undefined;
+}
+
 export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}): Promise<GuardedResponse> {
   // One budget includes DNS, every redirect and the body. Restarting it at each hop allowed a
   // nominal 20 s image request to occupy the API for minutes.
   const signal = AbortSignal.timeout(opts.timeoutMs ?? 20_000);
+  let phase: TimeoutPhase = "check";
+  try {
+    return await fetchWithinDeadline(input, opts, signal, (step) => { phase = step; });
+  } catch (error) {
+    if (signal.aborted && error instanceof Error && error.name === "TimeoutError") {
+      timeoutPhases.set(error, phase);
+    }
+    throw error;
+  }
+}
+
+async function fetchWithinDeadline(
+  input: string, opts: GuardedFetchOptions, signal: AbortSignal, step: (phase: TimeoutPhase) => void,
+): Promise<GuardedResponse> {
   const route = opts.route ?? "egress";
   const check = (target: string) => withinDeadline(
     assertPublicUrl(target, config.allowPrivateNetworkFetch, proxied(new URL(target), route)), signal,
@@ -89,6 +111,7 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
   const sensitive = credentialed(url, headers, requestBody);
   const queryCredentials = credentialQuery(url);
   for (let hop = 0; ; hop++) {
+    step("headers");
     const res = await undiciFetch(url, {
       method,
       headers,
@@ -98,6 +121,7 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
       signal,
     });
     if (REDIRECT_STATUSES.has(res.status) && res.headers.get("location")) {
+      step("redirect");
       // Release the connection even when the next URL is refused or the redirect limit is reached.
       await res.body?.cancel();
       if (hop >= maxRedirects) throw new Error("Too many redirects");
@@ -119,9 +143,11 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
         if (queryCredentials || credentialQuery(next)) throw new Error("Cross-origin redirect with URL credentials refused");
         for (const name of [...headers.keys()]) if (CREDENTIAL_HEADER.test(name)) headers.delete(name);
       }
+      step("check");
       url = await check(next.toString());
       continue;
     }
+    step("body");
     const chunks: Buffer[] = [];
     let size = 0;
     if (res.body) {
