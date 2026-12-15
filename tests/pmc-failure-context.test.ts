@@ -1,4 +1,5 @@
 import { tag } from "./setup.ts";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { config as runtime } from "@aihot/backend/config";
 import { guardedFetch } from "@aihot/backend/lib/http-fetch";
@@ -363,6 +364,66 @@ test("Europe PMC checks the whole matched chain while keeping valid v1 and chang
   assert.equal(urls.length, 1);
   assert.equal(urls[0]!.searchParams.get("cursorMark"), "*");
   assert.match(urls[0]!.searchParams.get("query")!, /^other /);
+});
+
+test("Europe PMC never replaces unrecognizable saved progress with a fresh seven-day search", async t => {
+  const id = "safe-pmc-" + tag(), cursor = { ...initial, europePmc: { ...pending(), version: 2 } };
+  await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes,last_ok_at)
+    VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(dated)},${sql.json(cursor as never)},180,'2024-03-07T00:00:00Z')`;
+  t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${id}`; });
+  let requests = 0;
+  const result = await collectSource(id, { europePmcRead: async () => { requests++; return emptyPage(); } });
+  const expected = "Europe PMC · 已保存的检索进度异常，保留原进度";
+  assert.equal(requests, 0);
+  assert.equal(result.status, "failed");
+  assert.equal(result.error, expected);
+  const [saved] = await sql`SELECT s.cursor, s.last_ok_at = '2024-03-07T00:00:00Z' AS retained,
+      s.next_fetch_at - s.last_fetch_at = interval '360 minutes' AS backoff, s.fail_count, s.last_error, r.status, r.error
+    FROM sources s JOIN fetch_runs r ON r.source_id=s.id WHERE s.id=${id}`;
+  assert.deepEqual({ ...saved }, { cursor, retained: true, backoff: true, fail_count: 1, last_error: expected, status: "failed", error: expected });
+});
+
+test("Europe PMC distinguishes a real query change from a damaged version or query key", async () => {
+  const saved = pending(), source = afterPause(to);
+  for (const europePmc of [
+    false, "invalid", [], {}, { ...saved, version: undefined }, { ...saved, version: "1" },
+    ...[undefined, false, null, "   ", "missing sort"].map(queryKey => ({ ...saved, queryKey })),
+  ]) {
+    let requests = 0;
+    await assert.rejects(fetchEuropePmc({ ...source, cursor: { europePmc } }, {
+      now: Date.parse(to), read: async () => { requests++; return emptyPage(); },
+    }), /Europe PMC invalid saved progress/);
+    assert.equal(requests, 0);
+  }
+});
+
+test("Europe PMC refuses contradictory positions and corrupt cycle history in a pending window", async () => {
+  const source = afterPause(to), window = pending().windows[0]!;
+  const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+  const start = { cursor: "*", read: 0, hitCount: 0 };
+  for (const change of [
+    { cursor: "*" }, { read: 0 }, { hitCount: 0 }, { ...start, hitCount: 3 }, { ...start, recentCursorHashes: [hash("a")] },
+    ...[false, null, "bad", [4], ["abc"], [hash("a").toUpperCase()], [hash("a"), hash("a")],
+      [hash(window.cursor)], Array.from({ length: 9 }, (_, i) => hash(String(i)))].map(recentCursorHashes => ({ recentCursorHashes })),
+  ]) {
+    const europePmc = { ...pending(), windows: [{ ...window, ...change }] };
+    const before = structuredClone(europePmc);
+    let requests = 0;
+    await assert.rejects(fetchEuropePmc({ ...source, cursor: { europePmc } }, {
+      now: Date.parse(to), read: async () => { requests++; return emptyPage(); },
+    }), /Europe PMC invalid saved progress/);
+    assert.equal(requests, 0);
+    assert.deepEqual(europePmc, before);
+  }
+  for (const recentCursorHashes of [undefined, [], Array.from({ length: 8 }, (_, i) => hash(String(i)))]) {
+    const europePmc = { ...pending(), windows: [{ ...window, hitCount: 1, recentCursorHashes }] };
+    const tokens: string[] = [];
+    const result = await fetchEuropePmc({ ...source, cursor: { europePmc } }, {
+      now: Date.parse(to), read: async url => { tokens.push(new URL(url).searchParams.get("cursorMark")!); return emptyPage(); },
+    });
+    assert.deepEqual(tokens, ["*", fixture]);
+    assert.deepEqual(result.cursor.windows, []);
+  }
 });
 
 test("Europe PMC resumes after a short page and accepts a full final page without an extra cursor", async t => {

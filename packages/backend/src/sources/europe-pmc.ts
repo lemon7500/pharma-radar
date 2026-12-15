@@ -15,6 +15,17 @@ export function europePmcQuery(url: string, from: string, to: string): string {
   return `${query.replace(/\s*sort_date:[yn]\b/gi, "").replace(/FIRST_PDATE:\[[^\]]+\]/gi, `FIRST_PDATE:[${from} TO ${to}]`)} sort_date:y`;
 }
 
+// Older v1 windows may have no history. If present it contains only digests
+// of the previous positions in this window, never its current position.
+function validPosition(w: Window): boolean {
+  const { recentCursorHashes: history = [] } = w;
+  if (!Array.isArray(history) || history.length > 8
+    || !history.every(h => typeof h === "string" && /^[a-f0-9]{64}$/.test(h))
+    || new Set(history).size !== history.length) return false;
+  if (w.cursor === "*") return w.read === 0 && w.hitCount === 0 && history.length === 0;
+  return w.read > 0 && w.hitCount > 0 && !history.includes(cursorHash(w.cursor));
+}
+
 /** Validate the entire saved chain before the newest request. Dropping a damaged
  * window or trusting its query could lose earlier pages even if this run succeeds. */
 function validProgress(saved: EuropePmcCursor, url: string): boolean {
@@ -26,7 +37,7 @@ function validProgress(saved: EuropePmcCursor, url: string): boolean {
       || w.query !== europePmcQuery(url, w.from, w.to)
       || typeof w.cursor !== "string" || !w.cursor.trim()
       || !Number.isSafeInteger(w.read) || w.read < 0
-      || !Number.isSafeInteger(w.hitCount) || w.hitCount < 0) return false;
+      || !Number.isSafeInteger(w.hitCount) || w.hitCount < 0 || !validPosition(w)) return false;
     // The total can shrink between reads. A pending token may outlive that change.
     previousEnd = w.to;
   }
@@ -111,7 +122,12 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   const queryKey = europePmcQuery(String(source.config.url), "DATE_FROM", "DATE_TO");
   const saved = source.cursor?.europePmc;
   // A changed source query starts a new bounded window instead of applying an old cursor to it.
-  const resume = saved?.version === 1 && saved.queryKey === queryKey;
+  // All v1 keys include the sort directive. Unknown formats are not evidence
+  // that the user changed the search. Keep the old boundary for inspection.
+  if (saved != null && (saved.version !== 1 || typeof saved.queryKey !== "string" || !saved.queryKey.endsWith(" sort_date:y"))) {
+    throw new FetchError("Europe PMC invalid saved progress");
+  }
+  const resume = saved?.queryKey === queryKey;
   if (resume && !validProgress(saved, String(source.config.url))) throw new FetchError("Europe PMC invalid saved progress");
   const state: EuropePmcCursor = resume ? structuredClone(saved) : { version: 1, queryKey, windows: [], queuedThrough: today };
   const makeWindow = (start: string, end: string): Window => ({ from: start, to: end, query: europePmcQuery(String(source.config.url), start, end), cursor: "*", read: 0, hitCount: 0 });
