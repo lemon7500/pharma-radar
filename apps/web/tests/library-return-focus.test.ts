@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { followOpening, focusVisibleTitle, openingFromList } from "../app/lib/library-return-focus.ts";
+import { libraryPanels, followOpening, focusVisibleTitle, openingFromList } from "../app/lib/library-return-focus.ts";
 
 const list = { key: "page", pathname: "/all", search: "?area=mechanisms&page=2", hash: "" };
 const item = "/items/example-11";
@@ -129,4 +129,50 @@ test("a wrapped title with all lines clipped or covered never receives focus", (
   const { calls, probes } = wrappedTitle(null);
   assert.deepEqual(probes, [60, -12, 50, 12, 40, 36]);
   assert.deepEqual(calls, []);
+});
+
+function makePage(ids: string[], wide: boolean) {
+  const filter = { open: wide }, dates = { open: true };
+  const rows = ids.map(itemId => {
+    const info = { open: false };
+    return { info, dataset: { itemId }, querySelector: () => info };
+  });
+  const page = {
+    querySelector: (selector: string) => selector === ".facet-disclosure" ? filter : dates,
+    querySelectorAll: () => rows,
+  } as unknown as HTMLElement;
+  return { filter, dates, rows, panels: libraryPanels(page, wide)! };
+}
+
+test("library return reads the final panel choices and follows record IDs across a reorder", () => {
+  const old = makePage(["one", "two", "three"], false);
+  old.filter.open = true;
+  old.dates.open = false;
+  old.rows[0].info.open = true;
+  old.rows[2].info.open = true;
+  const state = old.panels.read();
+  old.rows[0].info.open = false;
+  const next = makePage(["two", "one", "four"], false);
+  next.rows[0].info.open = true;
+  next.panels.restore(state);
+  assert.equal(next.filter.open, true);
+  assert.equal(next.dates.open, false);
+  assert.deepEqual(next.rows.map(row => row.info.open), [false, true, false]);
+});
+
+test("a different breakpoint keeps its own filter default on return", () => {
+  for (const wide of [false, true]) {
+    const old = makePage([], wide);
+    old.dates.open = false;
+    const next = makePage([], !wide);
+    // A same-route POP may reuse a disclosure manually toggled on the next page.
+    next.filter.open = wide;
+    next.panels.restore(old.panels.read());
+    assert.equal(next.filter.open, !wide);
+    assert.equal(next.dates.open, false);
+  }
+});
+
+test("an absent filter panel cannot override another route", () => {
+  assert.equal(libraryPanels({ querySelector: () => null } as unknown as HTMLElement, false), undefined);
 });
