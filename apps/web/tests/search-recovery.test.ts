@@ -296,7 +296,53 @@ test("a slow request failing through the real root boundary clears pending statu
 });
 
 const { default: HomePage } = await import("../app/routes/home.tsx");
-const { default: TopicPage } = await import("../app/routes/topic.tsx");
+const { handoffStep, ordinaryVisit } = await import("../app/lib/library-return-focus.ts");
+
+test("a queued library visit follows only its own committed topic history entry", () => {
+  assert.equal(handoffStep("area", "area", "all"), "wait");
+  assert.equal(handoffStep("area", undefined, "area"), "open");
+  assert.equal(handoffStep("area", "other", "area"), "cancel");
+  assert.equal(handoffStep("area", undefined, "all"), "cancel");
+  assert.equal(handoffStep("area", undefined, "same-url-new-key"), "cancel");
+});
+
+test("a topic handoff leaves modified, external-target and already handled clicks alone", () => {
+  function visit(patch: object) {
+    return ordinaryVisit({ button: 0, defaultPrevented: false, metaKey: false, ctrlKey: false, altKey: false,
+      shiftKey: false, currentTarget: { target: "", hasAttribute: () => false }, ...patch });
+  }
+  assert.ok(visit({ detail: 0 }));
+  assert.ok(visit({ detail: 1 }));
+  for (const patch of [{ defaultPrevented: true }, { metaKey: true }, { ctrlKey: true }, { altKey: true },
+    { shiftKey: true }, { button: 1 }, { button: 2 }, { currentTarget: { target: "_blank" } },
+    { currentTarget: { target: "", hasAttribute: () => true } }]) assert.ok(!visit(patch));
+});
+
+const topicRoute = await import("../app/routes/topic.tsx");
+const { default: TopicPage } = topicRoute;
+
+test("topic failures keep the handoff shell mounted and distinguish an unavailable page from a missing one", async () => {
+  const path = "/topics/ai-pharma/page/2?area=mechanisms&from=2026-01-05";
+  for (const status of [503, 404]) {
+    const router = createMemoryRouter([{
+      id: "root", Component: () => createElement("main", null, createElement(Outlet)),
+      ErrorBoundary: () => createElement("p", null, "lost shell"),
+      children: [{ path: "/topics/:slug/page/:page", ErrorBoundary: topicRoute.ErrorBoundary,
+        loader: () => { throw new Response("fixture", { status }); } }],
+    }], { initialEntries: [path + "#day-2026-01-05"] });
+    try {
+      await idle(router);
+      const html = render(router);
+      assert.match(html, /<main>/);
+      assert.equal(html.includes("重新加载此页"), status === 503);
+      if (status === 503) assert.ok(html.includes('href="' + path.replaceAll("&", "&amp;") + '"'));
+      assert.ok(!html.includes("#day-2026-01-05"));
+      const tags = topicRoute.meta({ error: Object.values(router.state.errors!)[0], loaderData: undefined } as Parameters<typeof topicRoute.meta>[0]);
+      assert.match(JSON.stringify(tags), status === 503 ? /暂时无法加载/ : /专题不存在/);
+      assert.equal(topicRoute.headers({ errorHeaders: new Headers() } as Parameters<typeof topicRoute.headers>[0])["Cache-Control"], "no-store");
+    } finally { router.dispose(); }
+  }
+});
 const readerDates = { from: "2026-01-01", to: "2026-10-11" };
 const focusOptions = FACET_GROUPS.find(group => group.param === "focus")!.values;
 const bothFoci = focusOptions.slice(0, 2).map(option => option.key);
