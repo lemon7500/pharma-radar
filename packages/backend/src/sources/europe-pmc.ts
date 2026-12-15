@@ -138,7 +138,16 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     const token = data.nextCursorMark;
     const next = typeof token === "string" && token.trim() && token !== cursor && token !== "*" ? token : null;
     // Count rows in this fixed window only. A short page need not be the last one.
-    if (alreadyRead + count < hitCount && (!next || !count)) throw new FetchError("Europe PMC missing continuation cursor");
+    if (alreadyRead + count < hitCount && (!next || !count)) {
+      // An empty page cannot advance even with a fresh token. Only report a
+      // fixed category, never the upstream token, response or window.
+      if (!count) throw new FetchError("Europe PMC empty page before total");
+      if (token == null) throw new FetchError("Europe PMC missing continuation cursor");
+      if (typeof token !== "string") throw new FetchError("Europe PMC non-string cursor");
+      if (!token.trim()) throw new FetchError("Europe PMC blank cursor");
+      if (token === "*") throw new FetchError("Europe PMC restart cursor");
+      throw new FetchError("Europe PMC unchanged cursor");
+    }
     return { next, hitCount, count };
   };
   const advance = (window: Window, result: Awaited<ReturnType<typeof fetchPage>>) => {
@@ -148,7 +157,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
       // Detect cycles across runs without copying old raw tokens or mixing date windows.
       const recent = Array.isArray(window.recentCursorHashes) ? window.recentCursorHashes.slice(-7) : [];
       if (window.cursor !== "*") recent.push(cursorHash(window.cursor));
-      if (recent.includes(cursorHash(result.next))) throw new FetchError("Europe PMC missing continuation cursor");
+      if (recent.includes(cursorHash(result.next))) throw new FetchError("Europe PMC missing continuation cursor: cycle");
       window.recentCursorHashes = recent;
       window.cursor = result.next;
     }
