@@ -19,7 +19,7 @@ import { updateSource } from "@aihot/backend/admin/sources";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle, republishSource } from "@aihot/backend/publication/publish";
-import { pruneReport, reportNavigation } from "@aihot/backend/publication/reports";
+import { pruneReport, reportIndexRows, reportNavigation } from "@aihot/backend/publication/reports";
 import { computeHotRanking } from "@aihot/backend/events/hot";
 import { latestHotRanking } from "@aihot/backend/events/hot-read";
 import { effectiveWatermark } from "@aihot/backend/publication/v1";
@@ -755,6 +755,53 @@ test("warmed public caches and conditional requests observe source permission ch
     await sql`DELETE FROM hot_rankings WHERE id=${ranking!.id}`;
     await sql`DELETE FROM reports WHERE kind='daily' AND key=${reportKey}`;
     await sql`DELETE FROM topics WHERE slug=${topic}`;
+  }
+});
+
+test("compact report index counts section entries and never uses a flash or restricted lead as a fallback", async () => {
+  const open = await article(), gone = await article();
+  await publishArticle(open, released());
+  await publishArticle(gone, released());
+  await setVisibility(gone, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  const intro = { title: "Old synthesis", leadParagraph: "Old paragraph" };
+  const hidden = { itemId: gone, title: "Withdrawn" };
+  const first = { itemId: open, title: "First available", summary: "No excerpt in index" };
+  const old = { itemId: "outside-import", title: "Earlier edition" };
+  const fixtures = [
+    ["daily", "2097-11-08", { lead: intro, sections: [{ items: [hidden] }, { items: [first, old, first] }] }, 4, "First available", true],
+    ["daily", "2097-11-07", { lead: intro, sections: [{ items: [old, first] }], flashes: [hidden] }, 2, "Earlier edition", true],
+    ["daily", "2097-11-06", { sections: [{ items: [hidden] }], flashes: [first] }, 1, null, true],
+    ["daily", "2097-11-05", { lead: intro, flashes: [hidden] }, 0, null, false],
+    ["daily", "2097-11-04", { sections: [{ items: [{ title: "No id" }, hidden] }] }, 2, "No id", false],
+    ["daily", "2097-11-03", { sections: [{ items: [{ itemId: open }, first] }] }, 2, null, true],
+    ["daily", "2097-11-02", { lead: { title: "New synthesis", leadParagraph: "New paragraph" }, sections: [{ items: [first] }] }, 1, "New synthesis", true],
+    ["weekly", "2097-W45", { headline: "Old synthesis", themes: [{ storyRefs: [hidden, first] }] }, 2, "First available", true],
+    ["monthly", "2097-11", { title: "Fixture 月报 · 2097-11", themes: [{ storyRefs: [old] }] }, 1, "Earlier edition", false],
+    ["monthly", "2097-10", { headline: "New headline", themes: [{ storyRefs: [first] }] }, 1, "New headline", true],
+  ] as const;
+  const inserted: [string, string][] = [];
+  const generated = new Map<string, string>();
+  try {
+    // Insert in the opposite order so the index must explicitly sort by issue key.
+    for (const [i, [kind, key, content]] of [...fixtures].reverse().entries()) {
+      const stamp = new Date(Date.UTC(2026, 0, 1, 0, i, 3, 456));
+      await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+        VALUES (${kind},${key},now()-interval '1 day',now(),${sql.json(content as never)},${stamp},'manual')`;
+      inserted.push([kind, key]);
+      generated.set(key, stamp.toISOString());
+    }
+    for (const kind of ["daily", "weekly", "monthly"] as const) {
+      const rows = await reportIndexRows(kind, 400);
+      const expected = fixtures.filter(([type]) => type === kind)
+        .map(([, key, , count, title, hasPublicItems]) => ({
+          key, generatedAt: generated.get(key), count, title, hasPublicItems,
+          leadParagraph: key === "2097-11-02" ? "New paragraph" : null,
+        }));
+      assert.deepEqual(rows.filter(row => generated.has(row.key)), expected, kind);
+    }
+    assert.deepEqual(await reportIndexRows("daily", 0), []);
+  } finally {
+    for (const [kind, key] of inserted) await sql`DELETE FROM reports WHERE kind=${kind} AND key=${key}`;
   }
 });
 

@@ -91,44 +91,52 @@ export function pruneReport(content: Record<string, any>, gone: Set<string>): Re
   return touched ? publicIssue(next, true) : content;
 }
 
-/** Resolve restrictions and index metadata in one snapshot. No summary or full prose is fetched. */
+/** Only cache each issue's display fields. A restricted flash can invalidate the
+ * lead, but never counts as a section item or supplies the fallback headline.
+ * An older imported reference with no publication can still supply its title. */
 export async function reportIndexRows(kind: ReportKind, limit: number) {
-  const rows = await sql<{ key: string; content: Record<string, any>; generated_at: Date; has_public_items: boolean; restricted_ids: string[] }[]>`
-    SELECT key, generated_at, access.has_public_items, access.restricted_ids,
-      jsonb_build_object(
-      'lead', content->'lead', 'headline', content->'headline', 'title', content->'title',
-      CASE WHEN kind = 'daily' THEN 'sections' ELSE 'themes' END,
-      jsonb_build_array(jsonb_build_object(CASE WHEN kind = 'daily' THEN 'items' ELSE 'storyRefs' END,
-        (SELECT coalesce(jsonb_agg(jsonb_build_object('itemId', item->'itemId', 'title', item->'title') ORDER BY ord), '[]'::jsonb)
-         FROM jsonb_array_elements(refs.items) WITH ORDINALITY AS cited(item, ord))))) AS content
-    FROM (SELECT kind, key, generated_at, content FROM reports WHERE kind = ${kind} ORDER BY key DESC LIMIT ${limit}) issues
+  const rows = await sql<{
+    key: string; generated_at: Date; has_public_items: boolean; item_count: number;
+    lead: { title?: string; leadParagraph?: string } | null; headline: string | null;
+    title: string | null; fallback_title: string | null;
+  }[]>`
+    WITH issues AS (
+      SELECT kind, key, generated_at, content FROM reports WHERE kind = ${kind} ORDER BY key DESC LIMIT ${limit}
+    )
+    SELECT key, generated_at, access.has_public_items, access.item_count, access.fallback_title,
+      CASE WHEN NOT access.restricted THEN content->'lead' END AS lead,
+      CASE WHEN NOT access.restricted THEN content->'headline' END AS headline,
+      CASE WHEN NOT access.restricted THEN content->'title' END AS title
+    FROM issues
     CROSS JOIN LATERAL (SELECT jsonb_path_query_array(content,
       CASE WHEN kind = 'daily' THEN '$.sections[*].items[*]'::jsonpath ELSE '$.themes[*].storyRefs[*]'::jsonpath END
-    ) AS items) refs
+    ) AS items
+      -- Keep this lateral projection per issue. Inlining repeats the JSON path for each citation.
+      OFFSET 0
+    ) refs
     CROSS JOIN LATERAL (
       SELECT coalesce(bool_or(readable), false) AS has_public_items,
-        coalesce(array_agg(article_id) FILTER (WHERE readable IS NOT TRUE), '{}'::text[]) AS restricted_ids
+        coalesce(bool_or(known AND readable IS NOT TRUE), false) AS restricted,
+        count(*) FILTER (WHERE in_section)::int AS item_count,
+        (array_agg(item->'title' ORDER BY ord) FILTER (WHERE in_section AND (NOT known OR readable)))[1] AS fallback_title
       FROM (
-        SELECT p.article_id, p.visibility = 'public' AND p.eligible AND s.participation_mode = 'editorial' AS readable
-        FROM jsonb_array_elements(refs.items || jsonb_path_query_array(content, '$.flashes[*]')) AS ref(item)
-        JOIN publications p ON p.article_id = ref.item->>'itemId'
+        SELECT ref.item, ord, ord <= jsonb_array_length(refs.items) AS in_section,
+          p.article_id IS NOT NULL AS known,
+          p.visibility = 'public' AND p.eligible AND s.participation_mode = 'editorial' AS readable
+        FROM jsonb_array_elements(refs.items || jsonb_path_query_array(content, '$.flashes[*]')) WITH ORDINALITY AS ref(item, ord)
+        LEFT JOIN publications p ON p.article_id = ref.item->>'itemId'
         LEFT JOIN sources s ON s.id = p.source_id
       ) citations
     ) access
     ORDER BY key DESC`;
-  return rows.map(row => ({ ...row, content: publicIssue(row.content, row.restricted_ids.length > 0) }));
-}
-
-/**
- * A report's headline for indexes and feeds: its lead, else the first cited item that is still public.
- * `gone` must cover withdrawn candidates before the first public title.
- */
-export function reportHeadline(content: Record<string, any>, kind: "daily" | "periodic", gone: Set<string>): string | null {
-  if (kind === "daily" && content.lead?.title) return String(content.lead.title);
-  if (kind === "periodic" && periodicHeadline(content)) return periodicHeadline(content);
-  const items: Array<Record<string, any>> = kind === "daily" ? (content.sections ?? []).flatMap((s: any) => s.items ?? []) : (content.themes ?? []).flatMap((t: any) => t.storyRefs ?? []);
-  const first = items.find((i) => !i.itemId || !gone.has(i.itemId));
-  return first?.title ?? null;
+  return rows.map(row => ({
+    key: row.key,
+    generatedAt: row.generated_at.toISOString(),
+    count: row.item_count,
+    hasPublicItems: row.has_public_items,
+    title: (kind === "daily" ? (row.lead?.title ? String(row.lead.title) : null) : periodicHeadline(row)) ?? row.fallback_title,
+    leadParagraph: row.lead?.leadParagraph ?? null,
+  }));
 }
 
 /** A weekly or monthly's own headline; the composer's "<site> 周报 · 2026-W38" names the issue, not its news. */
@@ -290,40 +298,26 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
   };
 }
 
-/**
- * The newest 400 issues of a kind with their withdrawn headline candidates. Every archive, navigation
- * and feed shares this index. Permission changes clear it at the next origin request.
- */
+/** Each archive, navigation and feed shares the most recent issues of its kind.
+ * Permission changes clear this cache at the next origin request. */
 const INDEX_LIMIT = 400;
-const indexes = new Map<ReportKind, Cached<{ rows: Awaited<ReturnType<typeof reportIndexRows>>; gone: Set<string> }>>();
+const indexes = new Map<ReportKind, Cached<Awaited<ReturnType<typeof reportIndexRows>>>>();
 registerPublicCacheReset(() => { for (const entry of indexes.values()) entry.clear(); });
 export function reportIndex(kind: ReportKind) {
   let entry = indexes.get(kind);
   if (!entry) {
-    entry = cached(async () => {
-      const rows = await reportIndexRows(kind, INDEX_LIMIT);
-      return { rows, gone: new Set(rows.flatMap(r => r.restricted_ids)) };
-    }, { freshMs: 60_000, maxStaleMs: 10 * 60_000 });
+    entry = cached(() => reportIndexRows(kind, INDEX_LIMIT), { freshMs: 60_000, maxStaleMs: 10 * 60_000 });
     indexes.set(kind, entry);
   }
   return entry.get();
 }
 
 export async function listReports(kind: ReportKind, limit = INDEX_LIMIT): Promise<ReportIndexEntry[]> {
-  const index = await reportIndex(kind);
-  const rows = index.rows.slice(0, limit);
-  const shape = kind === "daily" ? "daily" : "periodic";
-  const gone = index.gone;
-  return rows.map((r) => {
-    const items = kind === "daily" ? (r.content.sections ?? []).flatMap((s: any) => s.items ?? []) : (r.content.themes ?? []).flatMap((t: any) => t.storyRefs ?? []);
-    return {
-      key: r.key,
-      title: reportHeadline(r.content, shape, gone),
-      generatedAt: r.generated_at.toISOString(),
-      count: items.length,
-      ...(r.has_public_items ? { hasPublicItems: true } : {}),
-    };
-  });
+  const rows = (await reportIndex(kind)).slice(0, limit);
+  return rows.map(({ key, title, generatedAt, count, hasPublicItems }) => ({
+    key, title, generatedAt, count,
+    ...(hasPublicItems ? { hasPublicItems: true } : {}),
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -333,16 +327,14 @@ export async function listReports(kind: ReportKind, limit = INDEX_LIMIT): Promis
 const attribution = (url: string) => ({ name: SITE.name, url });
 
 export async function v1Dailies(limit: number) {
-  const index = await reportIndex("daily");
-  const rows = index.rows.slice(0, limit);
-  const gone = index.gone;
+  const rows = (await reportIndex("daily")).slice(0, limit);
   const items = rows.map((r) => {
     const url = dailyUrl(r.key);
     return {
       date: r.key,
-      generatedAt: r.generated_at.toISOString(),
-      leadTitle: reportHeadline(r.content, "daily", gone),
-      leadParagraph: r.content.lead?.leadParagraph ?? null,
+      generatedAt: r.generatedAt,
+      leadTitle: r.title,
+      leadParagraph: r.leadParagraph,
       links: { aihot: url },
       attribution: attribution(url),
     };
