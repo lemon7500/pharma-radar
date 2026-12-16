@@ -600,3 +600,47 @@ test("outdated pages link to page one without dropping a reader's valid criteria
   const home = await renderReaderPage("/?page=9&focus=ai-pharma&cursor=stale", HomePage, { pool: data, overview });
   assert.match(home, /href="\/\?focus=ai-pharma"[^>]*>返回第 1 页/);
 });
+
+async function failedPage(href: string, status: number | null) {
+  const router = createMemoryRouter([{ id: "root", path: "*", ErrorBoundary, loader: () => {
+    if (status === null) throw new TypeError("offline-fixture");
+    throw new Response("internal-fixture", { status });
+  } }], { initialEntries: [href] });
+  try {
+    await idle(router);
+    return render(router);
+  } finally { router.dispose(); }
+}
+
+test("an interrupted admin read offers a document GET and a separate current-session logout", async () => {
+  for (const status of [502, 503, 504, null]) {
+    for (const path of ["/admin", "/admin/runs", "/admin/sources?view=all&page=2"]) {
+      const html = await failedPage(path, status);
+      assert.ok(html.includes(`href="${path.replaceAll("&", "&amp;")}"`));
+      assert.match(html, /请先核对处理结果/);
+      assert.match(html, /重新读取此页/);
+      assert.match(html, /<form\b(?=[^>]*\bmethod="post")(?=[^>]*\baction="\/api\/auth\/logout")[^>]*>/);
+      assert.equal(html.split("<form").length, 2);
+      assert.doesNotMatch(html, /收藏|浏览资料库|offline-fixture|internal-fixture|logout-all|type="password"/);
+    }
+  }
+});
+
+test("admin access errors distinguish sign-in, rate limits and unavailable pages from reader routes", async () => {
+  const login = await failedPage("/admin/login?return=%2Fadmin%2Fruns", 503);
+  assert.match(login, /重新打开登录页/);
+  assert.match(login, /href="\/admin\/login\?return=%2Fadmin%2Fruns"/);
+  assert.doesNotMatch(login, /<form|退出登录/);
+  const unauthorized = await failedPage("/admin/runs", 401);
+  assert.match(unauthorized, /href="\/admin\/login"/);
+  assert.doesNotMatch(unauthorized, /重新读取此页|<form/);
+  for (const status of [403, 404, 429]) {
+    const html = await failedPage("/admin/runs", status);
+    assert.match(html, status === 429 ? /避免连续刷新/ : /访问权限/);
+    assert.doesNotMatch(html, /重新读取此页|href="\/admin\/runs"|internal-fixture|收藏/);
+    assert.match(html, /退出登录/);
+  }
+  const reader = await failedPage("/administrator", 503);
+  assert.match(reader, /保存在当前浏览器的收藏/);
+  assert.doesNotMatch(reader, /退出登录/);
+});
