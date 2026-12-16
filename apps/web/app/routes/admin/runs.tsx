@@ -7,6 +7,8 @@ import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
 import { budgetClock, budgetTiming, type ModelBudget } from "../../features/admin/budget";
 import { HEALTH_LABEL } from "../../features/admin/labels";
+import type { ResearchWait } from "@aihot/contracts/research-wait";
+import { backfillLabel, waitSummary } from "../../features/admin/research-wait";
 import type { SourceFetch } from "@aihot/contracts/source-fetch";
 import { cleanFetch, fetchLabel } from "../../features/admin/source-fetch";
 import { scheduleNote, sourceIssue, sourceTime, sourceTimes } from "../../features/admin/source-health";
@@ -29,7 +31,7 @@ interface Runs {
   };
   deferredEvents:Array<{queue:string;reason:string;service:string|null;n:number;next:string;oldest:string}>;
   modelBudget: ModelBudget;
-  research:{rejected:number;rejectedFields:Array<{reason:string;count:number}>;processingVersion:string;total:number;ready:number;insufficient:number;waiting:number;retrying:number;attempted:number;database_bytes:string;requests:number;cost:string|null;paused:boolean;pauseReason:string|null};
+  research:{breakdown?:ResearchWait;rejected:number;rejectedFields:Array<{reason:string;count:number}>;processingVersion:string;total:number;ready:number;insufficient:number;waiting:number;retrying:number;attempted:number;database_bytes:string|number;requests:number;cost:string|null;paused:boolean;pauseReason:string|null};
   checkedAt: string;
   processes: Array<{ role: string; pid: number; host: string; release: string; startedAt: string; at: string; alive: boolean; mode?:string; status?:string }>;
   jobs: Row[];
@@ -132,6 +134,37 @@ function SourceChecks({ checks, lagging }: { checks: Runs["sourceChecks"]; laggi
   );
 }
 
+function ResearchWaitPanel({ research, last }: { research: Runs["research"]; last?: Row }) {
+  const summary = waitSummary(research);
+  return (
+    <section className="mt-4 border-t border-line pt-4 text-[13px]" aria-label="研究整理等待明细">
+      <p className="text-ink-2">最近一次旧稿任务{last && <>（{bj(last.started_at, true)} 开始）</>} · {backfillLabel(last)}</p>
+      {!summary ? (
+        <p className="mt-2 text-ink-3">暂无可核对的等待明细。待整理和待重试可能重叠，请勿相加。</p>
+      ) : (
+        <>
+          <h3 className="mt-4 font-semibold">待整理或重试共 {num(summary.unique)} 篇</h3>
+          <p className="mt-1">仅待整理 {num(summary.onlyWaiting)} · 两者均有 {num(summary.both)} · 仅待重试 {num(summary.onlyRetry)}</p>
+          <p className="mt-1 text-ink-3">全部待重试中，已到期 {num(summary.due)} 篇，未到期 {num(summary.later)} 篇。到期后仍需满足其他条件。</p>
+          <details className="mt-2">
+            <summary className="cursor-pointer py-3 font-medium">查看旧稿筛选条件</summary>
+            <p className="text-ink-3">以上 {num(summary.unique)} 篇按首个未满足的条件分列，每篇只计一次。等待重试时间一栏仅统计通过前两项的资料。</p>
+            <dl className="my-2 grid gap-x-8 gap-y-1 sm:grid-cols-2">
+              {summary.gates.map(([name, value]) => (
+                <div key={name} className="flex justify-between gap-2">
+                  <dt>{name}</dt><dd className="num">{num(value)}</dd>
+                </div>
+              ))}
+            </dl>
+            <p>此外还有 {num(summary.routine)} 篇因缺少材料指纹、尚未检查或距上次检查超过 7 天，符合复查条件。</p>
+            <p className="mt-2 text-ink-3">这里显示当前筛选条件。实际执行还受暂停设置、优先任务、模型额度、每日上限和批次时限影响。</p>
+          </details>
+        </>
+      )}
+    </section>
+  );
+}
+
 export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
   const refresh = useFetcher<typeof loader>();
   const r = refresh.data ?? loaderData;
@@ -200,7 +233,9 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
       <ReasonDialog open={researchPause} title={r.research.paused?'恢复渐进回填':'暂停渐进回填'} description="只改变旧稿研究整理的运行状态，正常采集与阅读继续运行；恢复后仍遵守每日 20 篇上限。" confirmLabel="应用" busy={pending==='research-pause'} onClose={()=>setResearchPause(false)} onSubmit={async reason=>(await run('POST','/api/admin/research/backfill',{paused:!r.research.paused,reason},{label:'research-pause',success:'回填状态已更新'}))!==null} />
       <div className="mb-5"><Card title="研究整理与资源用量" right={<Button size="sm" onClick={()=>setResearchPause(true)}>{r.research.paused?'恢复渐进回填':'暂停渐进回填'}</Button>}>
         {r.research.paused && <p className="mb-4 text-[13px] text-hot">已暂停：{r.research.pauseReason || '管理员暂停'}</p>}
-        <div className="grid grid-cols-2 gap-4 text-[13px]"><p>导读已整理 <strong>{r.research.ready}</strong> / {r.research.total}</p><p>材料不足 <strong>{r.research.insufficient}</strong></p><p>未整理或版本待更新 <strong>{r.research.waiting}</strong></p><p>字段有拒收 <strong>{r.research.rejected}</strong></p><p>待重试 <strong>{r.research.retrying}</strong></p><p>24 小时旧稿 <strong>{r.research.attempted}</strong> / 20</p><p>数据库 <strong>{(Number(r.research.database_bytes)/1048576).toFixed(1)}</strong> MiB</p><p>24 小时回填模型请求 <strong>{r.research.requests}</strong> 次</p><p>已记录费用 <strong>{r.research.cost === null ? "服务商未提供" : Number(r.research.cost).toFixed(4)}</strong></p></div><p className="mt-4 text-[12px] text-ink-3">处理版本：{r.research.processingVersion}。各项统计可重叠；“未整理或版本待更新”不包含周期性的来源复查，也不等于本轮可执行数量，重试仍受时间与每日上限限制。请求次数和费用只统计近 24 小时的研究回填，包含重试。完整用量和账单请在服务商核对。暂停后保留正常采集与阅读。</p><Json value={r.research.rejectedFields} label="字段拒收原因统计" />
+        <div className="grid grid-cols-2 gap-4 text-[13px]"><p>导读已整理 <strong>{r.research.ready}</strong> / {r.research.total}</p><p>材料不足 <strong>{r.research.insufficient}</strong></p><p>未整理或版本待更新 <strong>{r.research.waiting}</strong></p><p>字段有拒收 <strong>{r.research.rejected}</strong></p><p>待重试 <strong>{r.research.retrying}</strong></p><p>全库近 24 小时已占名额 <strong>{r.research.attempted}</strong> / 20</p><p>数据库 <strong>{(Number(r.research.database_bytes)/1048576).toFixed(1)}</strong> MiB</p><p>24 小时回填模型请求 <strong>{r.research.requests}</strong> 次</p><p>已记录费用 <strong>{r.research.cost === null ? "服务商未提供" : Number(r.research.cost).toFixed(4)}</strong></p></div>
+        <ResearchWaitPanel research={r.research} last={r.jobs.find(j => j.job === "research.backfill")} />
+        <p className="mt-4 text-[12px] text-ink-3">当前处理版本为 {r.research.processingVersion}。待整理含未整理或版本待更新的资料。请求次数和费用只统计近 24 小时的研究回填，包含重试。完整用量和账单请在服务商核对。暂停后保留正常采集与阅读。</p><Json value={r.research.rejectedFields} label="字段拒收原因统计" />
       </Card></div>
       <div className="mb-5"><Card title="等待额度与回执的事件任务">
         <p className="mb-3 text-[13px] text-ink-3">额度按实际模型请求次数滚动计算。同一篇资料可能用到多次请求，复用已有结果不扣额度。</p>

@@ -1,0 +1,48 @@
+import { tag } from "./setup.ts";
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { closeDb, sql } from "@aihot/backend/db";
+import { researchOverview } from "@aihot/backend/admin/research-overview";
+import { RESEARCH_PROCESSING_VERSION } from "@aihot/backend/research/material";
+
+after(closeDb);
+
+test("admin counts distinct waiting papers at the scanner's exact time boundaries", async () => {
+  assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(new URL(process.env.DATABASE_URL!).hostname));
+  const source = tag(), rollback = new Error("rollback fixtures");
+  await assert.rejects(sql.begin("isolation level repeatable read", async tx => {
+    // Use deltas so existing test fixtures need not be altered. now() is fixed for this transaction.
+    const before = await researchOverview(tx);
+    await tx`INSERT INTO sources(id,name,kind) VALUES(${source},'Research overview','rss')`;
+    await tx`INSERT INTO articles(id,source_id,identity_key,url,title,language,body_text,body_status,
+        discovered_at,timeline_at,processing_state,revision,research_revision,research_processing_version,
+        research_enriched_at,research_material_fingerprint,research_checked_at,research_retry_at,research_backfill_attempted_at)
+      SELECT id,${source},id,'https://example.org/'||id,'研究整理','zh','摘要','ok',now(),now(),
+        CASE WHEN n=1 THEN 'new' ELSE 'analyzed' END,2,CASE WHEN n=2 THEN 1 ELSE 2 END,
+        CASE WHEN n=3 THEN 'legacy' ELSE ${RESEARCH_PROCESSING_VERSION} END,
+        CASE WHEN n IN (1,4,5,11,12,13,14) THEN NULL ELSE now() END,
+        CASE WHEN n=6 THEN NULL ELSE 'fingerprint' END,
+        CASE WHEN n=7 THEN NULL WHEN n=8 THEN now()-interval '7 days'
+          WHEN n IN (9,10) THEN now()-interval '7 days 1 second' ELSE now() END,
+        CASE WHEN n IN (1,2,5) THEN now()+interval '1 hour' WHEN n IN (3,8,9) THEN now() END,
+        CASE WHEN n IN (2,4,12) THEN now()-interval '24 hours' WHEN n=3 THEN now()-interval '24 hours 1 second' END
+      FROM (SELECT n,${source}::text || '-' || n AS id FROM generate_series(1,14) n) fixture`;
+    await tx`UPDATE articles SET canonical_article_id=${source+'-6'} WHERE id=${source+'-11'}`;
+    await tx`INSERT INTO publications(article_id,source_id,title,summary,channel,url,discovered_at,timeline_at,sort_at,
+        eligible,selected,visibility,index_only,first_public_tracking)
+      SELECT id,source_id,title,'摘要','news',url,discovered_at,timeline_at,timeline_at,
+        id<>${source+'-12'},false,CASE WHEN id=${source+'-13'} THEN 'withdrawn' ELSE 'public' END,false,true
+      FROM articles WHERE source_id=${source} AND id<>${source+'-14'}`;
+    const after = await researchOverview(tx);
+    assert.equal(after.total - before.total, 10);
+    assert.equal(after.waiting - before.waiting, 5);
+    assert.equal(after.retrying - before.retrying, 6);
+    assert.equal(after.attempted - before.attempted, 3); // includes ineligible row 12
+    const delta = Object.fromEntries(Object.entries(after.breakdown).map(([key, n]) =>
+      [key, n - before.breakdown[key as keyof typeof before.breakdown]]));
+    // Analysis 1, current 8, future 2 & 5, claim 4, candidates 3 & 9, routine 6, 7 & 10.
+    assert.deepEqual(delta, { both:4, retryDue:3, needsAnalysis:1, current:1, retryLater:2,
+      recentlyClaimed:1, candidates:2, routineCandidates:3 });
+    throw rollback;
+  }), err => err === rollback);
+});
