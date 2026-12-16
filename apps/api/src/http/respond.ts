@@ -1,7 +1,7 @@
 // Shared HTTP helpers: Problem JSON, public API headers, ETag / 304, strict query parsing.
 import { createHash, randomUUID } from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { NO_STORE, PUBLIC_API_CORS } from "@aihot/contracts/http-policy";
+import { NO_STORE, PUBLIC_API_CORS, REPORT_CACHE_CONTROL } from "@aihot/contracts/http-policy";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -85,6 +85,7 @@ export function sendJsonWithEtag(req: FastifyRequest, reply: FastifyReply, body:
   const text = opts.etagOf === undefined ? JSON.stringify(body) : undefined;
   const etag = weakEtag(opts.etagPrefix, text ?? JSON.stringify(opts.etagOf));
   reply.header("ETag", etag).header("Cache-Control", opts.cacheControl).header("Vary", "Accept-Encoding");
+  if (opts.cacheControl === REPORT_CACHE_CONTROL) reply.header("X-Accel-Expires", "0");
   if (etagMatches(req.headers["if-none-match"], etag)) return reply.code(304).send();
   return reply.header("Content-Type", opts.contentType ?? "application/json; charset=utf-8").send(text ?? JSON.stringify(body));
 }
@@ -92,6 +93,7 @@ export function sendJsonWithEtag(req: FastifyRequest, reply: FastifyReply, body:
 export function sendTextWithEtag(req: FastifyRequest, reply: FastifyReply, text: string, opts: { etagPrefix: string; cacheControl: string; contentType: string }) {
   const etag = weakEtag(opts.etagPrefix, text);
   reply.header("ETag", etag).header("Cache-Control", opts.cacheControl).header("Vary", "Accept-Encoding");
+  if (opts.cacheControl === REPORT_CACHE_CONTROL) reply.header("X-Accel-Expires", "0");
   if (etagMatches(req.headers["if-none-match"], etag)) return reply.code(304).send();
   return reply.header("Content-Type", opts.contentType).send(text);
 }
