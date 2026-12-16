@@ -1,9 +1,7 @@
 // Reports through the public read layer: website DTOs and the v1 shapes. Only real reports are
 // listed; a missing date is a 404, never another day. Withdrawn citations are marked, not shown.
-import { registerPublicCacheReset } from "./cache-permissions.ts";
 import type { ReportCitation, ReportDetail, ReportIndexEntry, ReportNavigationEntry, ReportKind } from "@aihot/contracts/site";
 import { sql } from "../db.ts";
-import { cached, type Cached } from "../lib/cache.ts";
 import { proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
 import { dailyUrl, itemUrl, siteUrl } from "./links.ts";
 import { SITE, withSubject } from "@aihot/industry/site";
@@ -61,11 +59,26 @@ function publicIssue(content: Record<string, any>, restricted: boolean): Record<
   return restricted ? { ...content, lead: null, headline: null, title: null, overview: null } : content;
 }
 
+// PostgreSQL's lax JSON paths also accept a singleton object in place of
+// an array. Apply the same rule before checking and rendering old citations.
+function reportEntries(value: unknown): Record<string, any>[] {
+  const entries = Array.isArray(value) ? value : [value];
+  return entries.filter(entry => entry && typeof entry === "object" && !Array.isArray(entry));
+}
+
 // Historical issues can retain article IDs after an editor removes the entry.
 // These IDs can suppress a synthesis, but never add a visible item or title.
-function issueIds(content: Record<string, any>, entries: Array<Record<string, any>>): string[] {
+function issueIds(content: Record<string, any>): string[] {
   const ids = new Set<string>();
-  for (const item of entries) if (typeof item?.itemId === "string" && item.itemId) ids.add(item.itemId);
+  const add = (entry: Record<string, any>) => {
+    if (typeof entry?.itemId === "string" && entry.itemId) ids.add(entry.itemId);
+  };
+  // Older issues can mix daily and periodic groups. Check both even when
+  // only one is rendered. Keep this in sync with reportIndexRows.
+  for (const [group, refs] of [["sections", "items"], ["themes", "storyRefs"]] as const) {
+    for (const section of reportEntries(content[group])) reportEntries(section[refs]).forEach(add);
+  }
+  reportEntries(content.flashes).forEach(add);
   for (const list of [content.highlights, content.storyOrder]) {
     if (Array.isArray(list)) for (const id of list) if (typeof id === "string" && id) ids.add(id);
   }
@@ -88,21 +101,31 @@ export function pruneReport(content: Record<string, any>, gone: Set<string>): Re
   for (const field of ["highlights", "storyOrder"]) {
     if (Array.isArray(content[field])) next[field] = pruneEntries(content[field], true);
   }
-  if (Array.isArray(content.flashes)) next.flashes = pruneEntries(content.flashes);
+  // Match the reader's singleton compatibility. Preserve the original shape
+  // for unaffected entries, including non-citation metadata.
+  const pruneRefs = (value: unknown) => {
+    if (Array.isArray(value)) {
+      const kept = pruneEntries(value);
+      return kept.length === value.length ? value : kept;
+    }
+    return pruneEntries([value]).length ? value : [];
+  };
+  if ("flashes" in content) next.flashes = pruneRefs(content.flashes);
   for (const [group, entries] of [["sections", "items"], ["themes", "storyRefs"]] as const) {
-    if (!Array.isArray(content[group])) continue;
-    next[group] = content[group].map((section: Record<string, unknown>) => {
+    const pruneGroup = (section: Record<string, unknown>) => {
       const refs = section?.[entries];
-      if (!Array.isArray(refs)) return section;
-      const kept = pruneEntries(refs);
-      if (kept.length === refs.length) return section;
+      const kept = pruneRefs(refs);
+      if (kept === refs) return section;
       return { ...section, [entries]: kept, summary: null };
-    });
+    };
+    const groups = content[group];
+    if (Array.isArray(groups)) next[group] = groups.map(pruneGroup);
+    else if (groups && typeof groups === "object") next[group] = pruneGroup(groups);
   }
   return touched ? publicIssue(next, true) : content;
 }
 
-/** Only cache each issue's display fields. A restricted flash can invalidate the
+/** Only return each issue's display fields. A restricted flash can invalidate the
  * lead, but never counts as a section item or supplies the fallback headline.
  * An older imported reference with no publication can still supply its title. */
 export async function reportIndexRows(kind: ReportKind, limit: number) {
@@ -124,7 +147,12 @@ export async function reportIndexRows(kind: ReportKind, limit: number) {
     ) AS items,
       jsonb_path_query_array(content, '$.flashes[*]') AS flashes,
       (CASE WHEN jsonb_typeof(content->'highlights') = 'array' THEN content->'highlights' ELSE '[]'::jsonb END ||
-       CASE WHEN jsonb_typeof(content->'storyOrder') = 'array' THEN content->'storyOrder' ELSE '[]'::jsonb END) AS ordering_ids
+       CASE WHEN jsonb_typeof(content->'storyOrder') = 'array' THEN content->'storyOrder' ELSE '[]'::jsonb END ||
+       CASE
+         WHEN kind = 'daily' AND content ? 'themes' THEN jsonb_path_query_array(content, '$.themes[*].storyRefs[*].itemId')
+         WHEN kind <> 'daily' AND content ? 'sections' THEN jsonb_path_query_array(content, '$.sections[*].items[*].itemId')
+         ELSE '[]'::jsonb
+       END) AS extra_ids
       -- Keep this lateral projection per issue. Inlining repeats the JSON path for each citation.
       OFFSET 0
     ) refs
@@ -138,7 +166,7 @@ export async function reportIndexRows(kind: ReportKind, limit: number) {
           ord <= jsonb_array_length(refs.items) + jsonb_array_length(refs.flashes) AS in_citation,
           p.article_id IS NOT NULL AS known,
           p.visibility = 'public' AND p.eligible AND s.participation_mode = 'editorial' AS readable
-        FROM jsonb_array_elements(refs.items || refs.flashes || refs.ordering_ids) WITH ORDINALITY AS ref(item, ord)
+        FROM jsonb_array_elements(refs.items || refs.flashes || refs.extra_ids) WITH ORDINALITY AS ref(item, ord)
         LEFT JOIN publications p ON p.article_id = CASE
           WHEN ord <= jsonb_array_length(refs.items) + jsonb_array_length(refs.flashes) THEN ref.item->>'itemId'
           WHEN jsonb_typeof(ref.item) = 'string' THEN nullif(ref.item #>> '{}', '')
@@ -254,18 +282,13 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
   const [r] = await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = ${kind} AND key = ${key}`;
   if (!r) return null;
   const stored = r.content;
-  const rawItems: Array<Record<string, any>> = [
-    ...(stored.sections ?? []).flatMap((s: any) => s.items ?? []),
-    ...(stored.flashes ?? []),
-    ...(stored.themes ?? []).flatMap((t: any) => t.storyRefs ?? []),
-  ];
-  const avail = await availability(issueIds(stored, rawItems));
+  const avail = await availability(issueIds(stored));
   const c = publicIssue(stored, [...avail.values()].some(a => !a.available));
   const cite = (raw: Record<string, any>) => citationFrom(raw, avail);
 
   const originalSections = kind === "daily"
-    ? (c.sections ?? []).map((s: any) => ({ label: String(s.label), summary: null, items: (s.items ?? []).map(cite) }))
-    : (c.themes ?? []).map((t: any) => ({ label: String(t.heading), summary: t.summary ?? null, items: (t.storyRefs ?? []).map(cite) }));
+    ? reportEntries(c.sections).map((s: any) => ({ label: String(s.label), summary: null, items: reportEntries(s.items).map(cite) }))
+    : reportEntries(c.themes).map((t: any) => ({ label: String(t.heading), summary: t.summary ?? null, items: reportEntries(t.storyRefs).map(cite) }));
   const grouped = new Map<string,ReportCitation[]>();
   for (const section of originalSections) for (const item of section.items) {
     const a = item.itemId ? avail.get(item.itemId) : undefined;
@@ -283,7 +306,7 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
     ? [...labelled].sort((a, b) => (rank.get(a.itemId ?? "") ?? order.length) - (rank.get(b.itemId ?? "") ?? order.length))
     : labelled;
   const all: ReportCitation[] = labelled;
-  const highlightIds: string[] = c.highlights ?? [];
+  const highlightIds: string[] = Array.isArray(c.highlights) ? c.highlights : [];
   const highlights = highlightIds.length
     ? highlightIds.map((id) => all.find((x: ReportCitation) => x.itemId === id)).filter((x): x is ReportCitation => !!x)
     : all.slice(0, 3);
@@ -307,7 +330,7 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
     highlights,
     sections,
     stories,
-    flashes: (c.flashes ?? []).map(cite),
+    flashes: reportEntries(c.flashes).map(cite),
     cover,
     metrics: c.metrics ?? {},
     readingMinutes: readingMinutes(text),
@@ -316,22 +339,12 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
   };
 }
 
-/** Each archive, navigation and feed shares the most recent issues of its kind.
- * Permission changes clear this cache at the next origin request. */
+// Recheck the projection on every request. A non-selected item can change
+// eligibility without advancing the selected ledger or resetting local caches.
 const INDEX_LIMIT = 400;
-const indexes = new Map<ReportKind, Cached<Awaited<ReturnType<typeof reportIndexRows>>>>();
-registerPublicCacheReset(() => { for (const entry of indexes.values()) entry.clear(); });
-export function reportIndex(kind: ReportKind) {
-  let entry = indexes.get(kind);
-  if (!entry) {
-    entry = cached(() => reportIndexRows(kind, INDEX_LIMIT), { freshMs: 60_000, maxStaleMs: 10 * 60_000 });
-    indexes.set(kind, entry);
-  }
-  return entry.get();
-}
 
 export async function listReports(kind: ReportKind, limit = INDEX_LIMIT): Promise<ReportIndexEntry[]> {
-  const rows = (await reportIndex(kind)).slice(0, limit);
+  const rows = await reportIndexRows(kind, Math.min(limit, INDEX_LIMIT));
   return rows.map(({ key, title, generatedAt, count, hasPublicItems }) => ({
     key, title, generatedAt, count,
     ...(hasPublicItems ? { hasPublicItems: true } : {}),
@@ -345,7 +358,7 @@ export async function listReports(kind: ReportKind, limit = INDEX_LIMIT): Promis
 const attribution = (url: string) => ({ name: SITE.name, url });
 
 export async function v1Dailies(limit: number) {
-  const rows = (await reportIndex("daily")).slice(0, limit);
+  const rows = await reportIndexRows("daily", Math.min(limit, INDEX_LIMIT));
   const items = rows.map((r) => {
     const url = dailyUrl(r.key);
     return {
@@ -365,8 +378,7 @@ export async function v1Daily(date: string | "latest") {
     ? await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = 'daily' ORDER BY key DESC LIMIT 1`
     : await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = 'daily' AND key = ${date}`;
   if (!r) return null;
-  const raw = [...(r.content.sections ?? []).flatMap((s: any) => s.items ?? []), ...(r.content.flashes ?? [])];
-  const avail = await availability(issueIds(r.content, raw));
+  const avail = await availability(issueIds(r.content));
   const c = publicIssue(r.content, [...avail.values()].some(a => !a.available));
   const ok = (i: any) => !i.itemId || (avail.get(i.itemId)?.available ?? true);
   const links = (i: any) => ({ aihot: i.itemId ? itemUrl(i.itemId) : null, original: String(i.sourceUrl ?? "") });
@@ -381,9 +393,9 @@ export async function v1Daily(date: string | "latest") {
       links: { aihot: url },
       attribution: attribution(url),
       lead: c.lead ? { title: String(c.lead.title), leadParagraph: String(c.lead.leadParagraph) } : null,
-      sections: (c.sections ?? []).map((s: any) => ({
+      sections: reportEntries(c.sections).map((s: any) => ({
         label: String(s.label),
-        items: (s.items ?? []).filter(ok).map((i: any) => ({
+        items: reportEntries(s.items).filter(ok).map((i: any) => ({
           title: String(i.title),
           summary: String(i.summary ?? ""),
           source: { name: String(i.sourceName ?? "") },
@@ -391,7 +403,7 @@ export async function v1Daily(date: string | "latest") {
           attribution: attribution(i.itemId ? itemUrl(i.itemId) : url),
         })),
       })),
-      flashes: (c.flashes ?? []).filter(ok).map((i: any) => ({
+      flashes: reportEntries(c.flashes).filter(ok).map((i: any) => ({
         title: String(i.title),
         source: { name: String(i.sourceName ?? "") },
         links: links(i),

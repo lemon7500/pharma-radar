@@ -13,14 +13,14 @@ import { stopBoss } from "@aihot/backend/jobs/queue";
 
 const ACTOR = "ops-script";
 const [mode, reason, ...ids] = process.argv.slice(2);
-if (mode !== "--offline" || !reason || ids.length === 0) throw new Error('usage: delete-sources.ts --offline "<reason>" <source-id>...');
+if (mode !== "--offline" || !reason?.trim() || ids.length === 0 || ids.some(id => !id.trim())) throw new Error('usage: delete-sources.ts --offline "<reason>" <source-id>...');
 
-const sources = await sql<{ id: string; name: string }[]>`SELECT id, name FROM sources WHERE id IN ${sql(ids)}`;
-for (const missing of ids.filter((id) => !sources.some((s) => s.id === id))) console.log(`${missing}: no such source`);
-const matchedIds = sources.map(s => s.id);
-if (matchedIds.length === 0) {
+const requested = new Set(ids);
+const matchedIds = (await sql<{ id: string }[]>`SELECT id FROM sources WHERE id IN ${sql([...requested])}`).map(s => s.id);
+// Fail closed before any withdrawal, including a mixed batch of valid and unknown IDs.
+if (matchedIds.length !== requested.size || matchedIds.some(id => !requested.has(id))) {
   await closeDb();
-  process.exit(0);
+  throw new Error("Unknown source in batch. No changes made.");
 }
 const articleIds = (await sql<{ id: string }[]>`SELECT id FROM articles WHERE source_id IN ${sql(matchedIds)}`).map((r) => r.id);
 
@@ -34,10 +34,8 @@ let reports = 0;
 await sql.begin(async (tx) => {
   // Source row locks exclude new article references through the source FK.
   // Abort on any change since selection. Prior withdrawals stay in force on abort.
-  const locked = await tx<{ id: string }[]>`SELECT id FROM sources WHERE id IN ${tx(ids)} ORDER BY id FOR UPDATE`;
-  const expected = new Set(matchedIds);
-  if (locked.length !== expected.size || locked.some(s => !expected.has(s.id))) throw new Error("Source set changed");
-  // A requested ID absent at lock time may appear before the final DELETE.
+  const locked = await tx<{ id: string; name: string }[]>`SELECT id, name FROM sources WHERE id IN ${tx(matchedIds)} ORDER BY id FOR UPDATE`;
+  if (locked.length !== requested.size || locked.some(s => !requested.has(s.id))) throw new Error("Source set changed");
   const lockedIds = locked.map(s => s.id);
   const articles = await tx<{ id: string }[]>`SELECT id FROM articles WHERE source_id IN ${tx(lockedIds)} ORDER BY id FOR UPDATE`;
   if (articles.length !== gone.size || articles.some(a => !gone.has(a.id))) throw new Error("Article set changed");
@@ -57,8 +55,9 @@ await sql.begin(async (tx) => {
   }
   const removed = await tx`DELETE FROM sources WHERE id IN ${tx(lockedIds)}`;
   if (removed.count !== lockedIds.length) throw new Error("Incomplete source removal");
+  // The deletion and its audit trail must commit together.
+  for (const s of locked) await audit(ACTOR, "source.delete", `source:${s.id}`, reason, { name: s.name }, null, undefined, tx);
 });
-for (const s of sources) await audit(ACTOR, "source.delete", `source:${s.id}`, reason, { name: s.name }, null);
-console.log(`deleted ${sources.length} sources and ${articleIds.length} articles; withdrew ${selected.length} selected first; ${reports} report(s) no longer cite them`);
+console.log(`deleted ${matchedIds.length} sources and ${articleIds.length} articles; withdrew ${selected.length} selected first; ${reports} report(s) no longer cite them`);
 await stopBoss();
 await closeDb();

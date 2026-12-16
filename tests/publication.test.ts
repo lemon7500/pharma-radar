@@ -154,6 +154,87 @@ test("source pruning honors reference positions without matching text or identif
   assert.equal(pruneReport({ ...issue, storyOrder: ["same"] }, gone).title, null);
 });
 
+test("maintenance clears a synthesis even when the only withdrawn citation is a legacy singleton", () => {
+  const gone = new Set(["withdrawn"]);
+  const drop = { itemId: "withdrawn", title: "removed title" };
+  const keep = { itemId: "visible", title: "public title" };
+  const synthesis = { title: "old title", headline: "old headline", lead: { leadParagraph: "old lead" }, overview: "old overview" };
+  const cleared = { title: null, headline: null, lead: null, overview: null };
+  const entries = (value: unknown) => Array.isArray(value) ? value : value == null ? [] : [value];
+  for (const [groups, refs] of [["sections", "items"], ["themes", "storyRefs"]] as const) {
+    for (const singleGroup of [true, false]) {
+      for (const singleRef of [true, false]) {
+        const group = { heading: "stable", summary: "old summary", [refs]: singleRef ? drop : [drop] };
+        const issue = { ...synthesis, [groups]: singleGroup ? group : [group], flashes: [keep] };
+        const before = structuredClone(issue);
+        const next = pruneReport(issue, gone);
+        const remaining = entries(next[groups]);
+        assert.equal(remaining.length, 1);
+        assert.deepEqual({ ...remaining[0], [refs]: entries(remaining[0][refs]) }, { heading: "stable", summary: null, [refs]: [] });
+        assert.deepEqual({ ...next, [groups]: [] }, { ...cleared, [groups]: [], flashes: [keep] });
+        assert.deepEqual(issue, before);
+        assert.equal(pruneReport(next, gone), next);
+      }
+    }
+  }
+  const issue = { ...synthesis, sections: [{ items: [keep], summary: "safe summary" }], flashes: drop };
+  const before = structuredClone(issue);
+  const next = pruneReport(issue, gone);
+  assert.deepEqual({ ...next, flashes: entries(next.flashes) }, { ...cleared, sections: before.sections, flashes: [] });
+  assert.deepEqual(issue, before);
+  assert.equal(pruneReport(next, gone), next);
+});
+
+test("maintenance prunes all mixed citation forms without reordering surviving references or editing unrelated groups", () => {
+  const gone = new Set(["removed-a", "removed-b"]);
+  const a = { itemId: "removed-a" }, b = { itemId: "removed-b" };
+  const first = { itemId: "z", sourceId: "removed-a" }, last = { itemId: "a", title: "removed-b" };
+  const issue = {
+    title: "old", headline: "old", lead: { title: "old" }, overview: "old",
+    sections: [
+      { items: [first, a, a, last], summary: "old" },
+      { items: first, summary: "untouched" },
+      { items: [b, last, first], summary: "old" },
+    ],
+    themes: { heading: "stable", storyRefs: [last, b, first, a], summary: "old" },
+    flashes: [first, b, last, a],
+    highlights: ["z", "removed-a", "a"], storyOrder: ["a", "removed-b", "z"],
+    notes: ["removed-a"],
+  };
+  const before = structuredClone(issue);
+  const next = pruneReport(issue, gone);
+  assert.deepEqual({ ...next, themes: Array.isArray(next.themes) ? next.themes : [next.themes] }, {
+    title: null, headline: null, lead: null, overview: null,
+    sections: [
+      { items: [first, last], summary: null },
+      before.sections[1],
+      { items: [last, first], summary: null },
+    ],
+    themes: [{ heading: "stable", storyRefs: [last, first], summary: null }],
+    flashes: [first, last], highlights: ["z", "a"], storyOrder: ["a", "z"], notes: ["removed-a"],
+  });
+  assert.deepEqual(issue, before);
+  assert.equal(pruneReport(next, gone), next);
+});
+
+test("maintenance never coerces non-string IDs or treats ordinary text as a singleton citation", () => {
+  const gone = new Set(["42", "same"]);
+  const issue = {
+    title: "same", lead: { title: "same" }, overview: "same", headline: "same",
+    sections: { summary: "same", items: { itemId: 42, title: "same" } },
+    themes: [{ storyRefs: [null, "same", { id: "same" }, { itemId: ["same"] }], summary: "same" }],
+    flashes: { sourceId: "same", storyId: "same", title: "same" },
+    highlights: [42, null, { itemId: "same" }], storyOrder: [false, ["same"]],
+  };
+  const before = structuredClone(issue);
+  assert.equal(pruneReport(issue, gone), issue);
+  assert.deepEqual(issue, before);
+  const mixed = { ...issue, highlights: [...issue.highlights, "same"] };
+  const next = pruneReport(mixed, gone);
+  assert.deepEqual(next, { ...before, title: null, lead: null, overview: null, headline: null });
+  assert.equal(pruneReport(next, gone), next);
+});
+
 test("deep links outside the daily index hydrate the entire default month only", () => {
   const index = ["2026-12-15", "2026-12-14", "2026-12-12", "2026-12-10", "2026-11-08"].map((key) => ({
     key, title: key === "2026-12-12" ? null : key, generatedAt: key + "T00:00:00.000Z", count: 1,
@@ -874,7 +955,7 @@ test("report responses require revalidation on GET, HEAD and conditional reuse",
   }
 });
 
-test("summary restrictions include article IDs retained only in highlight and reading-order metadata", async () => {
+test("summary restrictions include legacy groups, highlights and reading-order metadata", async () => {
   const open = await article(), gone = await article();
   await publishArticle(open, released());
   await publishArticle(gone, released());
@@ -882,6 +963,15 @@ test("summary restrictions include article IDs retained only in highlight and re
   const item = { itemId: open, title: "Remaining entry" };
   const lead = { title: "Prior synthesis", leadParagraph: "Prior summary" };
   const issues = [
+    // Legacy issues can combine both shapes. The other format's references
+    // can invalidate the synthesis, but do not count as visible items.
+    ["daily", "2097-09-18", { sections: { items: item }, themes: { storyRefs: { itemId: gone } }, lead }, true, true],
+    ["weekly", "2097-W36", { themes: { storyRefs: item }, sections: { items: { itemId: gone } }, headline: lead.title, overview: lead.leadParagraph }, true, true],
+    ["daily", "2097-09-19", { flashes: { itemId: gone }, lead }, true, false],
+    ["daily", "2097-09-21", { sections: [{ items: [item] }], themes: [{ storyRefs: [{ itemId: gone }] }], lead }, true, true],
+    ["weekly", "2097-W37", { themes: [{ storyRefs: [item] }], sections: [{ items: [{ itemId: gone }] }], headline: lead.title, overview: lead.leadParagraph }, true, true],
+    ["monthly", "2097-08", { sections: [{ items: [{ itemId: gone }, item] }], headline: lead.title, overview: lead.leadParagraph }, true, false],
+    ["daily", "2097-09-22", { themes: [{ storyRefs: [item] }], lead }, false, false],
     ["daily", "2097-09-24", { sections: [{ items: [item] }], highlights: [gone], lead }, true, true],
     ["weekly", "2097-W39", { themes: [{ storyRefs: [item] }], storyOrder: [gone, open], headline: lead.title, overview: lead.leadParagraph }, true, true],
     ["monthly", "2097-09", { storyOrder: [gone, open], headline: lead.title, overview: lead.leadParagraph }, true, false],
@@ -914,5 +1004,47 @@ test("summary restrictions include article IDs retained only in highlight and re
     assert.deepEqual(checks, checks.map(() => true));
   } finally {
     for (const [kind, key] of inserted) await sql`DELETE FROM reports WHERE kind=${kind} AND key=${key}`;
+  }
+});
+
+test("report lists recheck citations and edits before honoring stale validators", async () => {
+  const id = await article();
+  await sql`UPDATE analyses SET selected = false WHERE article_id = ${id}`;
+  await publishArticle(id, released());
+  const key = "2099-12-30";
+  const issue = (marker: string) => ({
+    sections: [{ items: [{ itemId: id, title: "Citation" }] }],
+    lead: { title: marker, leadParagraph: marker },
+  });
+  await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+    VALUES ('daily',${key},now()-interval '1 day',now(),${sql.json(issue("FirstSynthesis"))},now(),'manual')`;
+  try {
+    const urls = [
+      "/api/v1/dailies", "/api/site/reports/daily", "/feed/daily.xml",
+      `/api/site/reports/daily/navigation/${key}`, "/api/site/reports/daily/months/2099-12",
+    ];
+    const previous = new Map<string, string>();
+    async function verify(expected: "FirstSynthesis" | "EditedSynthesis" | null) {
+      for (const url of urls) {
+        const tag = previous.get(url);
+        const res = await get(url, tag ? { "if-none-match": tag } : {});
+        assert.equal(res.status, 200, url);
+        assert.ok(res.etag, url);
+        assert.notEqual(res.etag, tag, url);
+        previous.set(url, res.etag);
+        if (expected) assert.ok(res.body.includes(expected), url);
+        if (expected !== "FirstSynthesis") assert.doesNotMatch(res.body, /FirstSynthesis/, url);
+      }
+    }
+    await verify("FirstSynthesis");
+    // Simulate a separate worker updating eligibility without a local cache reset.
+    await sql`UPDATE publications SET eligible = false WHERE article_id = ${id}`;
+    await verify(null);
+    await sql`UPDATE publications SET eligible = true WHERE article_id = ${id}`;
+    await verify("FirstSynthesis");
+    await sql`UPDATE reports SET content = ${sql.json(issue("EditedSynthesis"))} WHERE kind='daily' AND key=${key}`;
+    await verify("EditedSynthesis");
+  } finally {
+    await sql`DELETE FROM reports WHERE kind='daily' AND key=${key}`;
   }
 });

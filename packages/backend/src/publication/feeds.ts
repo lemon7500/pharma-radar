@@ -7,7 +7,7 @@ import { config } from "../config.ts";
 import { sql } from "../db.ts";
 import { escapeXml } from "../lib/text.ts";
 import { proxyBodyImages } from "../media/imgproxy.ts";
-import { reportIndex } from "./reports.ts";
+import { reportIndexRows } from "./reports.ts";
 import { textToHtml } from "../content/sanitize.ts";
 import { categoryCondition, listedCondition, selectedCondition, xView, type ItemRow } from "./items.ts";
 import { dailyUrl, itemUrl, siteUrl } from "./links.ts";
@@ -158,7 +158,7 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
 }
 
 export async function dailyFeed(): Promise<string> {
-  const rows = (await reportIndex("daily")).slice(0, 30);
+  const rows = await reportIndexRows("daily", 30);
   const m = FEEDS.daily;
   const items = rows.map((r) => {
     const url = dailyUrl(r.key);
