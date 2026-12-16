@@ -19,7 +19,7 @@ import { updateSource } from "@aihot/backend/admin/sources";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle, republishSource } from "@aihot/backend/publication/publish";
-import { reportNavigation } from "@aihot/backend/publication/reports";
+import { loadReport, reportIndexRows, reportNavigation, v1Daily } from "@aihot/backend/publication/reports";
 import { computeHotRanking } from "@aihot/backend/events/hot";
 import { latestHotRanking } from "@aihot/backend/events/hot-read";
 import { effectiveWatermark } from "@aihot/backend/publication/v1";
@@ -135,6 +135,7 @@ test("a withdrawn item leaves every report exit", async () => {
   const id = await article();
   await publishArticle(id, released());
   const content = {
+    lead: { title: `EDITOR-${T}`, leadParagraph: `SUMMARY-REPRINT-${T}` },
     sections: [{ label: "模型", items: [{ itemId: id, title: `LEAD-${T}`, summary: `QUOTED-${T}`, sourceUrl: `https://example.com/original-${T}`, sourceName: "Test" }] }],
     flashes: [],
   };
@@ -142,18 +143,52 @@ test("a withdrawn item leaves every report exit", async () => {
             VALUES ('daily', ${REPORT_KEY}, now() - interval '1 day', now(), ${sql.json(content as never)}, now(), 'manual')
             ON CONFLICT (kind, key) DO UPDATE SET content = EXCLUDED.content`;
   assert.ok((await get(`/api/v1/dailies/${REPORT_KEY}`)).body.includes(`QUOTED-${T}`), "the report quotes the item before");
+  const og = await app.inject({ method: "GET", url: `/og/reports/daily/${REPORT_KEY}.png` });
+  assert.equal(og.statusCode, 200);
+  assert.equal(og.headers["cache-control"], "public, no-cache, must-revalidate");
+  assert.equal(og.headers["x-accel-expires"], "0");
+  const conditionalImage = (etag: string) => app.inject({
+    method: "GET", url: `/og/reports/daily/${REPORT_KEY}.png`, headers: { "if-none-match": etag },
+  });
+  const monthIssue = async () => {
+    const month = await get(`/api/site/reports/daily/months/${REPORT_KEY.slice(0, 7)}`);
+    return JSON.parse(month.body).items.find((entry: { key: string }) => entry.key === REPORT_KEY);
+  };
+  assert.deepEqual(await monthIssue(), { key: REPORT_KEY, title: `EDITOR-${T}`, count: 1, hasPublicItems: true });
+  const originalTag = String(og.headers.etag);
+  assert.equal((await conditionalImage(originalTag)).statusCode, 304);
+  const previous = new Map<string, string>();
+  for (const url of ["/api/v1/dailies", "/feed/daily.xml"]) {
+    const res = await get(url);
+    assert.ok(res.etag && res.body.includes(`SUMMARY-REPRINT-${T}`), url);
+    previous.set(url, res.etag);
+  }
 
   await setVisibility(id, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  assert.deepEqual(await monthIssue(), { key: REPORT_KEY, title: null, count: 1 });
+  const redacted = await conditionalImage(originalTag);
+  assert.equal(redacted.statusCode, 200);
+  assert.notEqual(redacted.headers.etag, originalTag);
+  assert.notDeepEqual(redacted.rawPayload, og.rawPayload);
   for (const url of [`/api/v1/dailies/${REPORT_KEY}`, `/api/site/reports/daily/${REPORT_KEY}`]) {
     const res = await get(url);
     assert.equal(res.status, 200, url);
+    assert.ok(!res.body.includes(`EDITOR-${T}`) && !res.body.includes(`SUMMARY-REPRINT-${T}`), url);
+    assert.ok(!res.body.includes(`LEAD-${T}`), url);
     assert.ok(!res.body.includes(`QUOTED-${T}`) && !res.body.includes(`original-${T}`), `${url} still quotes the withdrawn item`);
   }
-  for (const url of ["/api/v1/dailies"]) {
-    const res = await get(url);
+  for (const [url, etag] of previous) {
+    const res = await get(url, { "if-none-match": etag });
+    assert.equal(res.status, 200, url);
+    assert.ok(!res.body.includes(`EDITOR-${T}`) && !res.body.includes(`SUMMARY-REPRINT-${T}`), url);
     assert.ok(res.body.includes(REPORT_KEY), `${url} lists the report`);
     assert.ok(!res.body.includes(`LEAD-${T}`), `${url} headlines the withdrawn title`);
   }
+  await setVisibility(id, { visibility: "public", reason: "test restore", version: 1 }, "test");
+  const restoredImage = await conditionalImage(String(redacted.headers.etag));
+  assert.equal(restoredImage.statusCode, 200);
+  assert.equal(restoredImage.headers.etag, originalTag);
+  for (const url of previous.keys()) assert.ok((await get(url)).body.includes(`SUMMARY-REPRINT-${T}`), url);
 });
 
 test("a withdrawal takes down only the stories citing it, including secondary memberships", async () => {
@@ -604,7 +639,7 @@ test("warmed public caches and conditional requests observe source permission ch
   await sql`UPDATE publications SET tags=ARRAY[${topicTag}] WHERE article_id IN (${id},${control})`;
   await sql`INSERT INTO topics (slug,name,grp,tags,definition,related,position) VALUES (${topic},'Permission cache','field',ARRAY[${topicTag}],'Fixture','{}',999)`;
   await sql`INSERT INTO reports (kind,key,window_start,window_end,content,generated_at,origin)
-    VALUES ('daily',${reportKey},now()-interval '1 day',now(),${sql.json({ sections:[{label:'Fixture',items:[
+    VALUES ('daily',${reportKey},now()-interval '1 day',now(),${sql.json({ lead: { title:'CACHE-RESTRICTED-HEADLINE', leadParagraph:'REPRINT-OF-RESTRICTED-SUMMARY' }, sections:[{label:'Fixture',items:[
       { itemId:id,title:'CACHE-RESTRICTED-HEADLINE',summary:'CACHE-RESTRICTED-SUMMARY',sourceUrl:'https://example.com/restricted',sourceName:'Test' },
       { itemId:control,title:'CACHE-CONTROL-HEADLINE',summary:'CACHE-CONTROL-SUMMARY',sourceUrl:'https://example.com/control',sourceName:'Control' },
     ]}],flashes:[] } as never)},now(),'manual')`;
@@ -649,6 +684,7 @@ test("warmed public caches and conditional requests observe source permission ch
     const topics = await get('/api/site/topics', {'if-none-match':warmedTopics.etag!});
     assert.equal(topics.status,200); assert.equal(JSON.parse(topics.body).topics.find((t:any)=>t.slug===topic).total,1);
     const reports = await get('/api/v1/dailies', {'if-none-match':warmedReports.etag!});
+    assert.ok(!reports.body.includes('REPRINT-OF-RESTRICTED-SUMMARY'));
     assert.equal(reports.status,200); assert.ok(!reports.body.includes('CACHE-RESTRICTED-HEADLINE') && reports.body.includes('CACHE-CONTROL-HEADLINE'));
     const stats = await get('/api/site/stats', {'if-none-match':warmedStats.etag!});
     assert.equal(stats.status,200); assert.ok(!stats.body.includes(id) && stats.body.includes(control));
@@ -662,6 +698,53 @@ test("warmed public caches and conditional requests observe source permission ch
     await sql`DELETE FROM hot_rankings WHERE id=${ranking!.id}`;
     await sql`DELETE FROM reports WHERE kind='daily' AND key=${reportKey}`;
     await sql`DELETE FROM topics WHERE slug=${topic}`;
+  }
+});
+
+test("compact report index counts section entries and never uses a flash or restricted lead as a fallback", async () => {
+  const open = await article(), gone = await article();
+  await publishArticle(open, released());
+  await publishArticle(gone, released());
+  await setVisibility(gone, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  const intro = { title: "Old synthesis", leadParagraph: "Old paragraph" };
+  const hidden = { itemId: gone, title: "Withdrawn" };
+  const first = { itemId: open, title: "First available", summary: "No excerpt in index" };
+  const old = { itemId: "outside-import", title: "Earlier edition" };
+  const fixtures = [
+    ["daily", "2097-11-08", { lead: intro, sections: [{ items: [hidden] }, { items: [first, old, first] }] }, 4, "First available", true],
+    ["daily", "2097-11-07", { lead: intro, sections: [{ items: [old, first] }], flashes: [hidden] }, 2, "Earlier edition", true],
+    ["daily", "2097-11-06", { sections: [{ items: [hidden] }], flashes: [first] }, 1, null, true],
+    ["daily", "2097-11-05", { lead: intro, flashes: [hidden] }, 0, null, false],
+    ["daily", "2097-11-04", { sections: [{ items: [{ title: "No id" }, hidden] }] }, 2, "No id", false],
+    ["daily", "2097-11-03", { sections: [{ items: [{ itemId: open }, first] }] }, 2, null, true],
+    ["daily", "2097-11-02", { lead: { title: "New synthesis", leadParagraph: "New paragraph" }, sections: [{ items: [first] }] }, 1, "New synthesis", true],
+    ["weekly", "2097-W45", { headline: "Old synthesis", themes: [{ storyRefs: [hidden, first] }] }, 2, "First available", true],
+    ["monthly", "2097-11", { title: "Fixture 月报 · 2097-11", themes: [{ storyRefs: [old] }] }, 1, "Earlier edition", false],
+    ["monthly", "2097-10", { headline: "New headline", themes: [{ storyRefs: [first] }] }, 1, "New headline", true],
+  ] as const;
+  const inserted: [string, string][] = [];
+  const generated = new Map<string, string>();
+  try {
+    // Insert in the opposite order so the index must explicitly sort by issue key.
+    for (const [i, [kind, key, content]] of [...fixtures].reverse().entries()) {
+      const stamp = new Date(Date.UTC(2026, 0, 1, 0, i, 3, 456));
+      await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+        VALUES (${kind},${key},now()-interval '1 day',now(),${sql.json(content as never)},${stamp},'manual')`;
+      inserted.push([kind, key]);
+      generated.set(key, stamp.toISOString());
+    }
+    for (const kind of ["daily", "weekly", "monthly"] as const) {
+      const rows = await reportIndexRows(kind, 400);
+      const expected = fixtures.filter(([type]) => type === kind)
+        .map(([, key, , count, title, hasPublicItems]) => ({
+          key, generatedAt: generated.get(key), count, title, hasPublicItems,
+          leadParagraph: key === "2097-11-02" ? "New paragraph" : null,
+        }));
+      assert.deepEqual(rows.filter(row => generated.has(row.key)), expected, kind);
+    }
+    assert.deepEqual(await reportIndexRows("daily", 0), []);
+  } finally {
+    for (const [kind, key] of inserted) await sql`DELETE FROM reports WHERE kind=${kind} AND key=${key}`;
   }
 });
 
@@ -753,6 +836,100 @@ test("report responses require revalidation on GET, HEAD and conditional reuse",
       method: "GET", url: `/og/reports/daily/${key}.png`, headers: { "if-none-match": etag },
     });
     assert.equal((await conditionalImage(String(og.headers.etag))).statusCode, 304);
+  } finally {
+    await sql`DELETE FROM reports WHERE kind='daily' AND key=${key}`;
+  }
+});
+
+test("summary restrictions include legacy groups, highlights and reading-order metadata", async () => {
+  const open = await article(), gone = await article();
+  await publishArticle(open, released());
+  await publishArticle(gone, released());
+  await setVisibility(gone, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  const item = { itemId: open, title: "Remaining entry" };
+  const lead = { title: "Prior synthesis", leadParagraph: "Prior summary" };
+  const issues = [
+    // Legacy issues can combine both shapes. The other format's references
+    // can invalidate the synthesis, but do not count as visible items.
+    ["daily", "2097-09-18", { sections: { items: item }, themes: { storyRefs: { itemId: gone } }, lead }, true, true],
+    ["weekly", "2097-W36", { themes: { storyRefs: item }, sections: { items: { itemId: gone } }, headline: lead.title, overview: lead.leadParagraph }, true, true],
+    ["daily", "2097-09-19", { flashes: { itemId: gone }, lead }, true, false],
+    ["daily", "2097-09-21", { sections: [{ items: [item] }], themes: [{ storyRefs: [{ itemId: gone }] }], lead }, true, true],
+    ["weekly", "2097-W37", { themes: [{ storyRefs: [item] }], sections: [{ items: [{ itemId: gone }] }], headline: lead.title, overview: lead.leadParagraph }, true, true],
+    ["monthly", "2097-08", { sections: [{ items: [{ itemId: gone }, item] }], headline: lead.title, overview: lead.leadParagraph }, true, false],
+    ["daily", "2097-09-22", { themes: [{ storyRefs: [item] }], lead }, false, false],
+    ["daily", "2097-09-24", { sections: [{ items: [item] }], highlights: [gone], lead }, true, true],
+    ["weekly", "2097-W39", { themes: [{ storyRefs: [item] }], storyOrder: [gone, open], headline: lead.title, overview: lead.leadParagraph }, true, true],
+    ["monthly", "2097-09", { storyOrder: [gone, open], headline: lead.title, overview: lead.leadParagraph }, true, false],
+    ["daily", "2097-09-25", { highlights: [open, "legacy-import"], lead }, false, false],
+    ["weekly", "2097-W38", { themes: [{ storyRefs: [item] }], storyOrder: [open], headline: lead.title, overview: lead.leadParagraph }, false, true],
+    ["daily", "2097-09-26", { sections: [{ items: [item] }], highlights: [open], note: gone, lead }, false, true],
+  ] as const;
+  const inserted: [string, string][] = [];
+  try {
+    const checks: boolean[] = [];
+    for (const [kind, key, content, restricted, hasItems] of issues) {
+      await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+        VALUES (${kind},${key},now()-interval '1 day',now(),${sql.json(content as never)},now(),'manual')`;
+      inserted.push([kind, key]);
+      const row = (await reportIndexRows(kind, 400)).find(entry => entry.key === key);
+      assert.ok(row);
+      assert.equal(row.count, hasItems ? 1 : 0);
+      assert.equal(row.hasPublicItems, hasItems);
+      checks.push(row.title === (restricted ? (hasItems ? item.title : null) : lead.title));
+      checks.push(row.leadParagraph === (kind === "daily" && !restricted ? lead.leadParagraph : null));
+      const detail = await loadReport(kind, key);
+      assert.ok(detail);
+      checks.push(restricted ? detail.lead === null && detail.overview === null : detail.lead?.title === lead.title);
+      if (kind === "daily") {
+        const v1 = await v1Daily(key);
+        assert.ok(v1);
+        checks.push(restricted ? v1.report.lead === null : v1.report.lead?.title === lead.title);
+      }
+    }
+    assert.deepEqual(checks, checks.map(() => true));
+  } finally {
+    for (const [kind, key] of inserted) await sql`DELETE FROM reports WHERE kind=${kind} AND key=${key}`;
+  }
+});
+
+test("report lists recheck citations and edits before honoring stale validators", async () => {
+  const id = await article();
+  await sql`UPDATE analyses SET selected = false WHERE article_id = ${id}`;
+  await publishArticle(id, released());
+  const key = "2099-12-30";
+  const issue = (marker: string) => ({
+    sections: [{ items: [{ itemId: id, title: "Citation" }] }],
+    lead: { title: marker, leadParagraph: marker },
+  });
+  await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+    VALUES ('daily',${key},now()-interval '1 day',now(),${sql.json(issue("FirstSynthesis"))},now(),'manual')`;
+  try {
+    const urls = [
+      "/api/v1/dailies", "/api/site/reports/daily", "/feed/daily.xml",
+      `/api/site/reports/daily/navigation/${key}`, "/api/site/reports/daily/months/2099-12",
+    ];
+    const previous = new Map<string, string>();
+    async function verify(expected: "FirstSynthesis" | "EditedSynthesis" | null) {
+      for (const url of urls) {
+        const tag = previous.get(url);
+        const res = await get(url, tag ? { "if-none-match": tag } : {});
+        assert.equal(res.status, 200, url);
+        assert.ok(res.etag, url);
+        assert.notEqual(res.etag, tag, url);
+        previous.set(url, res.etag);
+        if (expected) assert.ok(res.body.includes(expected), url);
+        if (expected !== "FirstSynthesis") assert.doesNotMatch(res.body, /FirstSynthesis/, url);
+      }
+    }
+    await verify("FirstSynthesis");
+    // Simulate a separate worker updating eligibility without a local cache reset.
+    await sql`UPDATE publications SET eligible = false WHERE article_id = ${id}`;
+    await verify(null);
+    await sql`UPDATE publications SET eligible = true WHERE article_id = ${id}`;
+    await verify("FirstSynthesis");
+    await sql`UPDATE reports SET content = ${sql.json(issue("EditedSynthesis"))} WHERE kind='daily' AND key=${key}`;
+    await verify("EditedSynthesis");
   } finally {
     await sql`DELETE FROM reports WHERE kind='daily' AND key=${key}`;
   }

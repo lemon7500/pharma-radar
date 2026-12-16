@@ -1,9 +1,7 @@
 // Reports through the public read layer: website DTOs and the v1 shapes. Only real reports are
 // listed; a missing date is a 404, never another day. Withdrawn citations are marked, not shown.
-import { registerPublicCacheReset } from "./cache-permissions.ts";
 import type { ReportCitation, ReportDetail, ReportIndexEntry, ReportNavigationEntry, ReportKind } from "@aihot/contracts/site";
 import { sql } from "../db.ts";
-import { cached, type Cached } from "../lib/cache.ts";
 import { proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
 import { dailyUrl, itemUrl, siteUrl } from "./links.ts";
 import { SITE, withSubject } from "@aihot/industry/site";
@@ -54,49 +52,97 @@ async function availability(ids: string[]): Promise<Map<string, Availability>> {
   return out;
 }
 
-/** Ids among `ids` that are no longer public. Ids absent from this database stay cited as published. */
-export async function unavailableIds(ids: string[]): Promise<Set<string>> {
-  const unique = [...new Set(ids.filter(Boolean))];
-  if (!unique.length) return new Set();
-  const rows = await sql<{ id: string }[]>`
-    SELECT p.article_id AS id FROM publications p JOIN sources s ON s.id = p.source_id
-    WHERE p.article_id = ANY(${unique}::text[]) AND (p.visibility <> 'public' OR NOT p.eligible OR s.participation_mode <> 'editorial')`;
-  return new Set(rows.map((r) => r.id));
+// Leads, headlines and overviews can paraphrase *any* citation, including a flash.
+// Stored issues have no sentence-level provenance. Suppress the synthesis as a unit
+// on a known restriction, keeping independent notes and legacy imports intact.
+function publicIssue(content: Record<string, any>, restricted: boolean): Record<string, any> {
+  return restricted ? { ...content, lead: null, headline: null, title: null, overview: null } : content;
 }
 
-/** Directory/feed metadata only: citation summaries and full report prose stay in the detail read. */
+// PostgreSQL's lax JSON paths also accept a singleton object in place of
+// an array. Apply the same rule before checking and rendering old citations.
+function reportEntries(value: unknown): Record<string, any>[] {
+  const entries = Array.isArray(value) ? value : [value];
+  return entries.filter(entry => entry && typeof entry === "object" && !Array.isArray(entry));
+}
+
+// Historical issues can retain article IDs after an editor removes the entry.
+// These IDs can suppress a synthesis, but never add a visible item or title.
+function issueIds(content: Record<string, any>): string[] {
+  const ids = new Set<string>();
+  const add = (entry: Record<string, any>) => {
+    if (typeof entry?.itemId === "string" && entry.itemId) ids.add(entry.itemId);
+  };
+  // Older issues can mix daily and periodic groups. Check both even when
+  // only one is rendered. Keep this in sync with reportIndexRows.
+  for (const [group, refs] of [["sections", "items"], ["themes", "storyRefs"]] as const) {
+    for (const section of reportEntries(content[group])) reportEntries(section[refs]).forEach(add);
+  }
+  reportEntries(content.flashes).forEach(add);
+  for (const list of [content.highlights, content.storyOrder]) {
+    if (Array.isArray(list)) for (const id of list) if (typeof id === "string" && id) ids.add(id);
+  }
+  return [...ids];
+}
+
+/** Only return each issue's display fields. A restricted flash can invalidate the
+ * lead, but never counts as a section item or supplies the fallback headline.
+ * An older imported reference with no publication can still supply its title. */
 export async function reportIndexRows(kind: ReportKind, limit: number) {
-  return sql<{ key: string; content: Record<string, any>; generated_at: Date; has_public_items: boolean }[]>`
-    SELECT key, generated_at,
-      EXISTS (
-        SELECT 1 FROM jsonb_array_elements(refs.items || jsonb_path_query_array(content, '$.flashes[*]')) AS ref(item)
-        JOIN publications p ON p.article_id = ref.item->>'itemId'
-        JOIN sources s ON s.id = p.source_id
-        WHERE p.visibility = 'public' AND p.eligible AND s.participation_mode = 'editorial'
-      ) AS has_public_items,
-      jsonb_build_object(
-      'lead', content->'lead', 'headline', content->'headline', 'title', content->'title',
-      CASE WHEN kind = 'daily' THEN 'sections' ELSE 'themes' END,
-      jsonb_build_array(jsonb_build_object(CASE WHEN kind = 'daily' THEN 'items' ELSE 'storyRefs' END,
-        (SELECT coalesce(jsonb_agg(jsonb_build_object('itemId', item->'itemId', 'title', item->'title') ORDER BY ord), '[]'::jsonb)
-         FROM jsonb_array_elements(refs.items) WITH ORDINALITY AS cited(item, ord))))) AS content
-    FROM (SELECT kind, key, generated_at, content FROM reports WHERE kind = ${kind} ORDER BY key DESC LIMIT ${limit}) issues
+  const rows = await sql<{
+    key: string; generated_at: Date; has_public_items: boolean; item_count: number;
+    lead: { title?: string; leadParagraph?: string } | null; headline: string | null;
+    title: string | null; fallback_title: string | null;
+  }[]>`
+    WITH issues AS (
+      SELECT kind, key, generated_at, content FROM reports WHERE kind = ${kind} ORDER BY key DESC LIMIT ${limit}
+    )
+    SELECT key, generated_at, access.has_public_items, access.item_count, access.fallback_title,
+      CASE WHEN NOT access.restricted THEN content->'lead' END AS lead,
+      CASE WHEN NOT access.restricted THEN content->'headline' END AS headline,
+      CASE WHEN NOT access.restricted THEN content->'title' END AS title
+    FROM issues
     CROSS JOIN LATERAL (SELECT jsonb_path_query_array(content,
       CASE WHEN kind = 'daily' THEN '$.sections[*].items[*]'::jsonpath ELSE '$.themes[*].storyRefs[*]'::jsonpath END
-    ) AS items) refs
+    ) AS items,
+      jsonb_path_query_array(content, '$.flashes[*]') AS flashes,
+      (CASE WHEN jsonb_typeof(content->'highlights') = 'array' THEN content->'highlights' ELSE '[]'::jsonb END ||
+       CASE WHEN jsonb_typeof(content->'storyOrder') = 'array' THEN content->'storyOrder' ELSE '[]'::jsonb END ||
+       CASE
+         WHEN kind = 'daily' AND content ? 'themes' THEN jsonb_path_query_array(content, '$.themes[*].storyRefs[*].itemId')
+         WHEN kind <> 'daily' AND content ? 'sections' THEN jsonb_path_query_array(content, '$.sections[*].items[*].itemId')
+         ELSE '[]'::jsonb
+       END) AS extra_ids
+      -- Keep this lateral projection per issue. Inlining repeats the JSON path for each citation.
+      OFFSET 0
+    ) refs
+    CROSS JOIN LATERAL (
+      SELECT coalesce(bool_or(in_citation AND readable), false) AS has_public_items,
+        coalesce(bool_or(known AND readable IS NOT TRUE), false) AS restricted,
+        count(*) FILTER (WHERE in_section)::int AS item_count,
+        (array_agg(item->'title' ORDER BY ord) FILTER (WHERE in_section AND (NOT known OR readable)))[1] AS fallback_title
+      FROM (
+        SELECT ref.item, ord, ord <= jsonb_array_length(refs.items) AS in_section,
+          ord <= jsonb_array_length(refs.items) + jsonb_array_length(refs.flashes) AS in_citation,
+          p.article_id IS NOT NULL AS known,
+          p.visibility = 'public' AND p.eligible AND s.participation_mode = 'editorial' AS readable
+        FROM jsonb_array_elements(refs.items || refs.flashes || refs.extra_ids) WITH ORDINALITY AS ref(item, ord)
+        LEFT JOIN publications p ON p.article_id = CASE
+          WHEN ord <= jsonb_array_length(refs.items) + jsonb_array_length(refs.flashes) THEN ref.item->>'itemId'
+          WHEN jsonb_typeof(ref.item) = 'string' THEN nullif(ref.item #>> '{}', '')
+        END
+        LEFT JOIN sources s ON s.id = p.source_id
+      ) citations
+    ) access
     ORDER BY key DESC`;
-}
-
-/**
- * A report's headline for indexes and feeds: its lead, else the first cited item that is still public.
- * `gone` must cover withdrawn candidates before the first public title (see {@link unavailableHeadlineIds}).
- */
-export function reportHeadline(content: Record<string, any>, kind: "daily" | "periodic", gone: Set<string>): string | null {
-  if (kind === "daily" && content.lead?.title) return String(content.lead.title);
-  if (kind === "periodic" && periodicHeadline(content)) return periodicHeadline(content);
-  const items: Array<Record<string, any>> = kind === "daily" ? (content.sections ?? []).flatMap((s: any) => s.items ?? []) : (content.themes ?? []).flatMap((t: any) => t.storyRefs ?? []);
-  const first = items.find((i) => !i.itemId || !gone.has(i.itemId));
-  return first?.title ?? null;
+  return rows.map(row => ({
+    key: row.key,
+    generatedAt: row.generated_at.toISOString(),
+    count: row.item_count,
+    hasPublicItems: row.has_public_items,
+    title: (kind === "daily" ? (row.lead?.title ? String(row.lead.title) : null) : periodicHeadline(row)) ?? row.fallback_title,
+    leadParagraph: row.lead?.leadParagraph ?? null,
+  }));
 }
 
 /** A weekly or monthly's own headline; the composer's "<site> 周报 · 2026-W38" names the issue, not its news. */
@@ -105,33 +151,15 @@ function periodicHeadline(content: Record<string, any>): string | null {
   return text && !/^.+ [周月]报 · \d{4}-/.test(text) ? text : null;
 }
 
-/** Check only the first possible headline of each report; advance reports whose candidate was withdrawn. */
-export async function unavailableHeadlineIds(rows: Array<{ content: Record<string, any> }>, kind: "daily" | "periodic"): Promise<Set<string>> {
-  const reports = rows
-    .filter((r) => (kind === "daily" ? !r.content.lead?.title : !periodicHeadline(r.content)))
-    .map((r): Array<{ itemId?: string | null }> => kind === "daily"
-      ? (r.content.sections ?? []).flatMap((s: any) => s.items ?? [])
-      : (r.content.themes ?? []).flatMap((t: any) => t.storyRefs ?? []));
-  const gone = new Set<string>();
-  const checked = new Set<string>();
-  while (true) {
-    const candidates = reports.map((items) => items.find((i) => !i.itemId || !gone.has(i.itemId))?.itemId)
-      .filter((id): id is string => !!id && !checked.has(id));
-    if (!candidates.length) return gone;
-    for (const id of await unavailableIds(candidates)) gone.add(id);
-    for (const id of candidates) checked.add(id);
-  }
-}
-
 function citationFrom(raw: Record<string, any>, avail: Map<string, Availability>): ReportCitation {
   const id = raw.itemId ?? null;
   const a = id ? avail.get(id) : undefined;
   // Items absent from this database (older than the imported window) stay cited as they were published.
   const available = id ? (a ? a.available : true) : true;
   if (!available) {
-    // Withdrawn since: the reader sees a marked title; the summary and links are not sent at all.
+    // Keep the removal notice and citation position without the withdrawn text.
     return {
-      itemId: id, title: String(raw.title ?? ""), summary: null, sourceName: "", sourceUrl: "", sourceId: null, sourceIconUrl: null,
+      itemId: id, title: "此条资料暂不可用", summary: null, sourceName: "", sourceUrl: "", sourceId: null, sourceIconUrl: null,
       firstParty: false, role: raw.role ?? null, storyPublicId: null, publishedAt: null, available: false,
     };
   }
@@ -213,18 +241,14 @@ async function neighbors(kind: ReportKind, key: string): Promise<{ prev: string 
 export async function loadReport(kind: ReportKind, key: string): Promise<ReportDetail | null> {
   const [r] = await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = ${kind} AND key = ${key}`;
   if (!r) return null;
-  const c = r.content;
-  const rawItems: Array<Record<string, any>> = [
-    ...(c.sections ?? []).flatMap((s: any) => s.items ?? []),
-    ...(c.flashes ?? []),
-    ...(c.themes ?? []).flatMap((t: any) => t.storyRefs ?? []),
-  ];
-  const avail = await availability([...new Set(rawItems.map((i) => i.itemId).filter(Boolean))]);
+  const stored = r.content;
+  const avail = await availability(issueIds(stored));
+  const c = publicIssue(stored, [...avail.values()].some(a => !a.available));
   const cite = (raw: Record<string, any>) => citationFrom(raw, avail);
 
   const originalSections = kind === "daily"
-    ? (c.sections ?? []).map((s: any) => ({ label: String(s.label), summary: null, items: (s.items ?? []).map(cite) }))
-    : (c.themes ?? []).map((t: any) => ({ label: String(t.heading), summary: t.summary ?? null, items: (t.storyRefs ?? []).map(cite) }));
+    ? reportEntries(c.sections).map((s: any) => ({ label: String(s.label), summary: null, items: reportEntries(s.items).map(cite) }))
+    : reportEntries(c.themes).map((t: any) => ({ label: String(t.heading), summary: t.summary ?? null, items: reportEntries(t.storyRefs).map(cite) }));
   const grouped = new Map<string,ReportCitation[]>();
   for (const section of originalSections) for (const item of section.items) {
     const a = item.itemId ? avail.get(item.itemId) : undefined;
@@ -242,7 +266,7 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
     ? [...labelled].sort((a, b) => (rank.get(a.itemId ?? "") ?? order.length) - (rank.get(b.itemId ?? "") ?? order.length))
     : labelled;
   const all: ReportCitation[] = labelled;
-  const highlightIds: string[] = c.highlights ?? [];
+  const highlightIds: string[] = Array.isArray(c.highlights) ? c.highlights : [];
   const highlights = highlightIds.length
     ? highlightIds.map((id) => all.find((x: ReportCitation) => x.itemId === id)).filter((x): x is ReportCitation => !!x)
     : all.slice(0, 3);
@@ -266,7 +290,7 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
     highlights,
     sections,
     stories,
-    flashes: (c.flashes ?? []).map(cite),
+    flashes: reportEntries(c.flashes).map(cite),
     cover,
     metrics: c.metrics ?? {},
     readingMinutes: readingMinutes(text),
@@ -275,41 +299,16 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
   };
 }
 
-/**
- * The newest 400 issues of a kind with their withdrawn headline candidates. Every archive, navigation
- * and feed of that kind reads this; it is rebuilt at most once a minute per process (a new issue or a
- * withdrawal shows within a minute, like the pages' own caches).
- */
+// Recheck the projection on every request. A non-selected item can change
+// eligibility without advancing the selected ledger or resetting local caches.
 const INDEX_LIMIT = 400;
-const indexes = new Map<ReportKind, Cached<{ rows: Awaited<ReturnType<typeof reportIndexRows>>; gone: Set<string> }>>();
-registerPublicCacheReset(() => { for (const entry of indexes.values()) entry.clear(); });
-export function reportIndex(kind: ReportKind) {
-  let entry = indexes.get(kind);
-  if (!entry) {
-    entry = cached(async () => {
-      const rows = await reportIndexRows(kind, INDEX_LIMIT);
-      return { rows, gone: await unavailableHeadlineIds(rows, kind === "daily" ? "daily" : "periodic") };
-    }, { freshMs: 60_000, maxStaleMs: 10 * 60_000 });
-    indexes.set(kind, entry);
-  }
-  return entry.get();
-}
 
 export async function listReports(kind: ReportKind, limit = INDEX_LIMIT): Promise<ReportIndexEntry[]> {
-  const index = await reportIndex(kind);
-  const rows = index.rows.slice(0, limit);
-  const shape = kind === "daily" ? "daily" : "periodic";
-  const gone = index.gone;
-  return rows.map((r) => {
-    const items = kind === "daily" ? (r.content.sections ?? []).flatMap((s: any) => s.items ?? []) : (r.content.themes ?? []).flatMap((t: any) => t.storyRefs ?? []);
-    return {
-      key: r.key,
-      title: reportHeadline(r.content, shape, gone),
-      generatedAt: r.generated_at.toISOString(),
-      count: items.length,
-      ...(r.has_public_items ? { hasPublicItems: true } : {}),
-    };
-  });
+  const rows = await reportIndexRows(kind, Math.min(limit, INDEX_LIMIT));
+  return rows.map(({ key, title, generatedAt, count, hasPublicItems }) => ({
+    key, title, generatedAt, count,
+    ...(hasPublicItems ? { hasPublicItems: true } : {}),
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -319,16 +318,14 @@ export async function listReports(kind: ReportKind, limit = INDEX_LIMIT): Promis
 const attribution = (url: string) => ({ name: SITE.name, url });
 
 export async function v1Dailies(limit: number) {
-  const index = await reportIndex("daily");
-  const rows = index.rows.slice(0, limit);
-  const gone = index.gone;
+  const rows = await reportIndexRows("daily", Math.min(limit, INDEX_LIMIT));
   const items = rows.map((r) => {
     const url = dailyUrl(r.key);
     return {
       date: r.key,
-      generatedAt: r.generated_at.toISOString(),
-      leadTitle: reportHeadline(r.content, "daily", gone),
-      leadParagraph: r.content.lead?.leadParagraph ?? null,
+      generatedAt: r.generatedAt,
+      leadTitle: r.title,
+      leadParagraph: r.leadParagraph,
       links: { aihot: url },
       attribution: attribution(url),
     };
@@ -341,9 +338,8 @@ export async function v1Daily(date: string | "latest") {
     ? await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = 'daily' ORDER BY key DESC LIMIT 1`
     : await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = 'daily' AND key = ${date}`;
   if (!r) return null;
-  const c = r.content;
-  const raw = [...(c.sections ?? []).flatMap((s: any) => s.items ?? []), ...(c.flashes ?? [])];
-  const avail = await availability([...new Set(raw.map((i: any) => i.itemId).filter(Boolean))] as string[]);
+  const avail = await availability(issueIds(r.content));
+  const c = publicIssue(r.content, [...avail.values()].some(a => !a.available));
   const ok = (i: any) => !i.itemId || (avail.get(i.itemId)?.available ?? true);
   const links = (i: any) => ({ aihot: i.itemId ? itemUrl(i.itemId) : null, original: String(i.sourceUrl ?? "") });
   const url = dailyUrl(r.key);
@@ -357,9 +353,9 @@ export async function v1Daily(date: string | "latest") {
       links: { aihot: url },
       attribution: attribution(url),
       lead: c.lead ? { title: String(c.lead.title), leadParagraph: String(c.lead.leadParagraph) } : null,
-      sections: (c.sections ?? []).map((s: any) => ({
+      sections: reportEntries(c.sections).map((s: any) => ({
         label: String(s.label),
-        items: (s.items ?? []).filter(ok).map((i: any) => ({
+        items: reportEntries(s.items).filter(ok).map((i: any) => ({
           title: String(i.title),
           summary: String(i.summary ?? ""),
           source: { name: String(i.sourceName ?? "") },
@@ -367,7 +363,7 @@ export async function v1Daily(date: string | "latest") {
           attribution: attribution(i.itemId ? itemUrl(i.itemId) : url),
         })),
       })),
-      flashes: (c.flashes ?? []).filter(ok).map((i: any) => ({
+      flashes: reportEntries(c.flashes).filter(ok).map((i: any) => ({
         title: String(i.title),
         source: { name: String(i.sourceName ?? "") },
         links: links(i),
