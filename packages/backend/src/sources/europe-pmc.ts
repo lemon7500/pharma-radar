@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 import { fetchJsonData, jsonListCandidates } from "./json-list.ts";
 import { materialBasis } from "../research/profile.ts";
@@ -136,9 +137,9 @@ async function consolidatePages(candidates: Candidate[], readOwners?: ReadOwners
   return [...unique.values()];
 }
 
-// An incomplete scan cannot resolve conflicts across pages. Keep only isolated
-// first-page identities with their own dated MED abstract, never a merged row.
-function standaloneLatest(rows: Candidate[], count: number, now: number): Candidate[] {
+// Keep the newest page's own dated MED abstract, never a merged row. A
+// different date query may confirm it once, without changing any field.
+function standaloneLatest(rows: Candidate[], count: number, now: number, overlap?: { from: string; to: string }): Candidate[] {
   return rows.slice(0, count).filter((row, i) => {
     const b = row.bibliography;
     if (!b?.doi || !b.pmid || !/^[1-9]\d{0,11}$/.test(b.pmid) || b.isPreprint
@@ -146,8 +147,12 @@ function standaloneLatest(rows: Candidate[], count: number, now: number): Candid
       || !row.title.trim() || !row.publishedAt || !b.publishedDate
       || !(row.publishedAt.getTime() <= now) || row.publishedAt.toISOString().slice(0, 10) !== b.publishedDate
       || !row.bodyText || materialBasis(row) !== "abstract") return false;
-    return !rows.some((other, j) => j !== i && (other.url === row.url
+    const matches = rows.filter((other, j) => j !== i && (other.url === row.url
       || other.bibliography?.doi === b.doi || other.bibliography?.pmid === b.pmid));
+    if (!matches.length) return true;
+    return !!overlap && matches.length === 1 && rows.indexOf(matches[0]) >= count
+      && overlap.from <= b.publishedDate && b.publishedDate <= overlap.to
+      && isDeepStrictEqual(row, matches[0]);
   });
 }
 
@@ -186,6 +191,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   const read = options.read ?? (url => fetchJsonData(source, url));
   let pages = 0, seen = 0, latestCount = 0;
   let latestHasUnread = false;
+  let secondWindow: Window | undefined;
   const candidates: Candidate[] = [];
   const fetchPage = async (query: string, cursor: string, alreadyRead = 0) => {
     const url = pageUrl(source, query, cursor);
@@ -202,11 +208,19 @@ export async function fetchEuropePmc(source: SourceRow, options: {
         && saved.queuedThrough <= today && query === latestQuery && cursor !== "*"
         && active && alreadyRead > 0 && alreadyRead < active.hitCount;
       if (latestCount && resume && (saved.windows.length || freshContinuation) && canKeepLatestAfter(error)) {
-        options.onContinuationInterruption?.(standaloneLatest(candidates, latestCount, now));
+        // Only a third request continuing the same, still-unread second
+        // window can corroborate the first page. Repeats within one query,
+        // an exhausted window or an unrelated next request remain ambiguous.
+        const overlap = pages === 2 && active && active === secondWindow && query !== latestQuery
+          && cursor !== "*" && alreadyRead > 0 && alreadyRead < active.hitCount
+          ? { from: active.from > from ? active.from : from, to: active.to < today ? active.to : today }
+          : undefined;
+        options.onContinuationInterruption?.(standaloneLatest(candidates, latestCount, now, overlap));
       }
       throw error;
     }
     pages++;
+    if (pages === 2) secondWindow = state.windows[0];
     if (!Array.isArray(data?.resultList?.result)) throw new FetchError("Europe PMC missing result list");
     const mapped = jsonListCandidates(source, data);
     if (mapped.length !== data.resultList.result.length) throw new FetchError("Europe PMC unmapped records; cursor retained");

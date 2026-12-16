@@ -528,6 +528,81 @@ function pages(...items: Record<string, unknown>[]) {
 }
 const fetchPages = (...items: Record<string, unknown>[]) => fetchEuropePmc(listing, { read: pages(...items) });
 
+// The rolling page and yesterday's fixed window can both contain the same MED
+// paper. Only a single, complete, identical record on both sides is eligible.
+for (const variant of ["timeout", "503", "same query", "different third window", "second duplicate",
+  "third identity", "sparse", "body conflict", "author conflict", "date conflict", "mirror",
+  "before overlap", "after overlap", "exhausted", "first duplicate", "partial page"]) {
+  test(`interrupted overlap: ${variant}`, async () => {
+    const now = Date.parse("2026-01-09T12:00:00Z");
+    const saved = await fetchEuropePmc(listing, {
+      now: variant === "same query" ? now : now - 86_400_000, read: pages(index, index, index, index, index, index, index),
+    });
+    const before = structuredClone(saved.cursor);
+    const lead = { ...paper, pubTypeList: { pubType: ["Journal Article"] },
+      firstPublicationDate: variant === "before overlap" ? "2026-01-01" : variant === "after overlap" ? "2026-01-09" : "2026-01-08" };
+    const copy = structuredClone(lead);
+    const repeat = variant === "sparse" ? { ...copy, abstractText: "" }
+      : variant === "body conflict" ? { ...copy, abstractText: copy.abstractText + " A correction." }
+      : variant === "author conflict" ? { ...copy, authorString: "Second Author" }
+      : variant === "date conflict" ? { ...copy, firstPublicationDate: "2026-01-07" }
+      : variant === "mirror" ? { ...copy, id: "PMC37105", source: "PMC", pmid: lead.id } : copy;
+    const second = variant === "second duplicate" ? [repeat, copy]
+      : variant === "third identity" ? [repeat, { ...copy, id: "37106" }]
+      : variant === "partial page" ? [repeat, {}] : [repeat];
+    const calls: URL[] = [];
+    const retained: string[][] = [];
+    const fault = variant === "503" ? new FetchError("unavailable", 503) : timedOut();
+    await assert.rejects(fetchEuropePmc({ ...listing, cursor: { europePmc: saved.cursor } }, {
+      now, onContinuationInterruption: rows => retained.push(rows.map(r => r.url)),
+      read: async url => {
+        calls.push(new URL(url));
+        if (calls.length === 1) return listingPage(variant === "first duplicate" ? [lead, lead] : [lead]);
+        if (calls.length === 2) return { ...listingPage(second),
+          hitCount: variant === "exhausted" || variant === "different third window" ? 4 : 7,
+          nextCursorMark: variant === "different third window" ? null : "p4" };
+        throw fault;
+      },
+    }), err => variant === "partial page" ? err instanceof FetchError && /unmapped/.test(err.message) : err === fault);
+    assert.deepEqual(saved.cursor, before);
+    assert.deepEqual(calls.map(u => u.searchParams.get("cursorMark")), variant === "partial page" ? ["*", "p3"]
+      : ["*", "p3", variant === "different third window" ? "*" : "p4"]);
+    assert.equal(calls[0].searchParams.get("query") === calls[1].searchParams.get("query"), variant === "same query");
+    assert.deepEqual(retained.flat(), variant === "timeout" || variant === "503" ? ["https://europepmc.org/article/MED/" + lead.id] : []);
+  });
+}
+
+test("interrupted overlap is stored once and never advances the fixed window", async () => {
+  const { sid, id, lead, prev } = await pendingWindow();
+  const before = await snapshot(id);
+  // Shift the saved scan back a day without changing its progress.
+  const cursor = structuredClone(prev.cursor);
+  const window = cursor.europePmc.windows[0];
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  window.query = window.query.replace(window.to, yesterday);
+  window.to = cursor.europePmc.queuedThrough = yesterday;
+  await sql`UPDATE sources SET cursor=${sql.json(cursor)} WHERE id=${sid}`;
+  const entry = { ...lead, firstPublicationDate: yesterday };
+  for (const created of [1, 0]) {
+    let n = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++n === 1) return listingPage([entry]);
+      if (n === 2) return { ...listingPage([structuredClone(entry)]), hitCount: 6, nextCursorMark: "p4" };
+      throw timedOut();
+    } });
+    assert.deepEqual([n, result.status, result.created, result.revised], [3, "failed", created, 0]);
+    const [state] = await sql`SELECT cursor,last_ok_at,fail_count FROM sources WHERE id=${sid}`;
+    assert.deepEqual([state!.cursor, state!.last_ok_at, state!.fail_count], [cursor, prev.last_ok_at, 2 - created]);
+  }
+  const kept = await sql`SELECT id FROM articles WHERE source_id=${sid} AND bibliography->>'doi'=${lead.doi}`;
+  assert.equal(kept.length, 1);
+  assert.equal(Number((await snapshot(kept[0]!.id)).jobs), 1);
+  assert.deepEqual(await snapshot(id), before);
+  const recovered = await read(sid, entry);
+  assert.deepEqual([recovered.status, recovered.created], ["ok", 0]);
+  assert.equal(Number((await snapshot(kept[0]!.id)).jobs), 1);
+});
+
 test("a sparse repeat cannot erase the abstract, date evidence or preprint status, in either order", async () => {
   const expected = (await fetchPages(paper)).candidates;
   for (const pair of [[paper, index], [index, paper]]) {
