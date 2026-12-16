@@ -1,5 +1,5 @@
 import { Link, useLoaderData, useLocation, useNavigationType, useSearchParams } from "react-router";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useEntrance } from "../lib/hydration";
 import type { Route } from "./+types/all";
 import type { PoolResponse } from "@aihot/contracts/site";
@@ -18,6 +18,29 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 export function meta({ loaderData }: Route.MetaArgs) { return pageMeta({ title: loaderData?.data.filters.q ? "检索：" + loaderData.data.filters.q : "资料库", description: "按研究环节、重点专题、内容形式和证据阶段检索药学资料。", path: "/all", noindex: !!loaderData?.data.filters.q }); }
 export function headers() { return { "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=30" }; }
+// A busy redirect saves the scroll position again after the pending filters
+// have rendered. A shorter page (especially an empty result on mobile) can
+// clamp that offset. Reserve the last committed height only during the wait.
+function useLibraryHeight(loading: boolean) {
+  const page = useRef<HTMLDivElement>(null);
+  const height = useRef(0);
+  useLayoutEffect(() => {
+    const node = page.current;
+    if (!node) return;
+    if (loading) {
+      if (height.current) node.style.minHeight = height.current + "px";
+      return () => { node.style.minHeight = ""; };
+    }
+    const measure = () => { height.current = node.offsetHeight; };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [loading]);
+  return page;
+}
+
 export default function AllPage() {
   const { data } = useLoaderData<typeof loader>();
   // Hydration is reported as POP too. Only the first document render may
@@ -32,8 +55,9 @@ export default function AllPage() {
   const stalePage = !data.items.length && data.total > 0 && data.page > data.pageCount;
   const keep = librarySearchScope(params);
   const filters = loading ? librarySearchFields(params) : data.filters;
-  const pageHref = (p: number) => { const sp = new URLSearchParams(params); sp.delete("cursor"); sp.delete("search"); p > 1 ? sp.set("page",String(p)) : sp.delete("page"); return "/all" + (sp.size ? "?" + sp : ""); };
-  return <div className="library-page">
+  const pageHref = (p: number) => { const sp = new URLSearchParams(search); sp.delete("cursor"); sp.delete("search"); p > 1 ? sp.set("page",String(p)) : sp.delete("page"); return "/all" + (sp.size ? "?" + sp : ""); };
+  const page = useLibraryHeight(loading);
+  return <div className="library-page" ref={page} style={loading ? { overflowAnchor: "none" } : undefined}>
     <header className="reader-page-header"><div><h1>资料库</h1><p>按研究环节、专题、证据与发表日期组合检索</p></div><SearchField variant="bar" defaultValue={data.filters.q || ""} keep={keep} autoFocus={focusSearch} /></header>
     <div className="library-layout"><aside className="library-filter-panel"><FacetFilters /><details className="library-date-panel" open><summary>发表日期</summary><PublicationRange /></details></aside><div className="library-results">
     <div className="library-toolbar"><span aria-live="polite">{data.filters.q && <>“{data.filters.q}” · </>}找到 <strong className="num">{data.total >= 2000 ? "2000+" : data.total}</strong> 条资料</span><nav aria-label="结果排序">
@@ -41,16 +65,23 @@ export default function AllPage() {
       <Link to={hrefWith("/all",params,{sort:"oldest",tab:null})} aria-current={filters.sort === "oldest" ? "true" : undefined}>发表最早</Link>
       {filters.q && <Link to={hrefWith("/all",params,{tab:"relevance",sort:null})} aria-current={filters.tab === "relevance" ? "true" : undefined}>相关度</Link>}
     </nav></div>
-    {loading && <p role="status" className="mb-3 text-[13px] text-ink-3">正在加载检索结果，下面暂时保留上一次的结果。</p>}
+    {/* Keep the progress message outside the result flow and disable stale page links. */}
+    {loading && <p role="status" className="pointer-events-none fixed inset-x-4 bottom-24 z-40 mx-auto w-fit max-w-[calc(100%-2rem)] rounded-md border border-line-strong bg-surface px-3 py-2 text-[13px] text-ink shadow-sm">正在加载检索结果，暂时保留上一次的结果。</p>}
     <div aria-busy={loading} className={loading ? "opacity-60" : ""}>
       {data.items.length ? <ResearchList items={data.items} /> : loading ? null : stalePage ? (
         <div className="library-empty"><h2>这一页已超出当前结果范围</h2><Link to={pageHref(1)}>返回第 1 页，保留检索条件 →</Link></div>
       ) : <div className="library-empty"><h2>暂时没有匹配的资料</h2><p>可以减少筛选条件、换一个关键词，或浏览全部已收录内容。研究结构尚未补齐的资料可能暂不匹配证据筛选。</p><Link to="/all">清除条件，浏览资料库 →</Link></div>}
-    </div>{!loading && !stalePage && <Pagination page={data.page} pageCount={data.pageCount} href={pageHref} />}</div></div>
+    </div>
+    {!stalePage && data.pageCount > 1 && (!loading || data.items.length > 0) &&
+      <div inert={loading} className={loading ? "invisible" : undefined}>
+        <Pagination page={data.page} pageCount={data.pageCount} href={pageHref} />
+      </div>}
+    </div></div>
   </div>;
 }
 export function SearchBusy() {
   const [params] = useSearchParams();
   const retry = safeLibraryRetryHref(params.get("retry"));
-  return <div className="library-empty"><h1>检索暂时繁忙</h1><p>请稍后按原条件重试，或浏览全部已收录资料。</p><div className="flex flex-wrap gap-x-6"><Link to={retry}>按原条件重试 →</Link><Link to="/all">浏览全部资料 →</Link></div></div>;
+  // One search should occupy a single history entry, even after multiple retries.
+  return <div className="library-empty"><h1>检索暂时繁忙</h1><p>请稍后按原条件重试，或浏览全部已收录资料。</p><div className="flex flex-wrap gap-x-6"><Link to={retry} replace>按原条件重试 →</Link><Link to="/all">浏览全部资料 →</Link></div></div>;
 }

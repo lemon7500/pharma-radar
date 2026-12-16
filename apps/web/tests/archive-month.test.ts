@@ -51,7 +51,7 @@ test("reject bad responses without partially displaying foreign, duplicate or in
   const valid = { key: day, title: "OK" };
   let payload: unknown;
   t.mock.method(globalThis, "fetch", async () => Response.json({ items: payload }));
-  for (payload of [null, {}, "bad", [null], [valid, valid], [valid, { ...valid, key: "2026-10-01" }],
+  for (payload of [null, {}, "bad", [null], [valid, valid], [valid, { ...valid, key: "2026-11-09" }], [valid, { ...valid, key: "2026-10-01" }],
     [{ ...valid, key: "2026-11-31" }], [{ ...valid, key: day + "/more" }], [{ key: day }],
     [{ ...valid, title: {} }], [{ ...valid, count: -1 }], [{ ...valid, hasPublicItems: "true" }]]) {
     await assert.rejects(loadDailyMonth(month, new AbortController().signal), /Invalid/);
@@ -69,4 +69,17 @@ test("a failed month request stays retryable and forwards cancellation", async (
   await assert.rejects(loadDailyMonth(month, controller.signal), /unavailable/);
   controller.abort();
   await assert.rejects(loadDailyMonth(month, controller.signal), (reason) => reason === controller.signal.reason);
+});
+
+test("cancelling during body decoding keeps late titles out of the archive", async (t) => {
+  const outer = new AbortController();
+  t.mock.method(globalThis, "fetch", async (_: string, init: RequestInit) => ({
+    ok: true,
+    json: async () => {
+      outer.abort();
+      assert.equal(init.signal?.aborted, true);
+      return { items: old.slice(1, 3) };
+    },
+  }));
+  await assert.rejects(loadDailyMonth(month, outer.signal), (reason) => reason === outer.signal.reason);
 });

@@ -60,7 +60,9 @@ export function restoreRetryAnchor(view: Window = window) {
   }
 }
 
-export function PageLoadError({ status, retryHref }: { status: number; retryHref: string }) {
+type Retry = { pending: boolean; onClick: (event: MouseEvent<HTMLAnchorElement>) => void };
+
+export function PageLoadError({ status, retryHref, retry }: { status: number; retryHref: string; retry?: Retry }) {
   const notFound = status === 404;
   return <div className="flex min-h-[70vh] items-center justify-center px-2 py-16">
     <div className="max-w-sm text-center">
@@ -71,7 +73,10 @@ export function PageLoadError({ status, retryHref }: { status: number; retryHref
         {notFound ? "你访问的页面不存在，或内容已不再公开。" : "本页暂时无法加载，请稍后重新加载此页。保存在当前浏览器的收藏不会因服务加载失败而被删除。"}
       </p>
       <div className="mt-6 flex flex-wrap justify-center gap-2.5">
-        {!notFound && <Link to={retryHref} reloadDocument onClick={reloadCurrentAnchor} className={buttonClass("primary")}>重新加载此页</Link>}
+        {!notFound && <Link to={retryHref} reloadDocument onClick={retry?.onClick ?? reloadCurrentAnchor}
+          aria-busy={retry?.pending || undefined} className={buttonClass("primary")}>
+          {retry?.pending ? "正在重新加载…" : "重新加载此页"}
+        </Link>}
         <Link to="/" className={buttonClass(notFound ? "primary" : "secondary")}>回到导读</Link>
         <Link to="/all" className={buttonClass("secondary")}>浏览资料库</Link>
       </div>

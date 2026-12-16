@@ -6,10 +6,18 @@ import type { Route } from "./+types/runs";
 import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
 import { budgetClock, budgetTiming, type ModelBudget } from "../../features/admin/budget";
+import { HEALTH_LABEL } from "../../features/admin/labels";
+import { scheduleNote, sourceIssue, sourceTimes } from "../../features/admin/source-health";
 import { ago, bj, duration, num } from "../../features/admin/format";
-import { AdminPage, Badge, Button, Card, DataTable, Dot, Empty, Field, Json, ReasonDialog, Select, Stat, Time } from "../../features/admin/ui";
+import { AdminPage, Badge, Button, Card, DataTable, Dot, Empty, Field, healthTone, Json, ReasonDialog, Select, Stat, Time } from "../../features/admin/ui";
 
 type Row = Record<string, any>;
+interface SourceRow {
+  id: string; name: string; health: string; fail_count: number;
+  last_fetch_at: string | null; last_ok_at: string | null; next_fetch_at: string | null; last_error: string | null;
+  attention?: boolean; stale?: boolean; overdue?: boolean;
+}
+
 interface Runs {
   publicationLatency:{
     waiting:{count:number;recentCount:number;historicalOrUnknownCount:number;oldestDiscoveredAt:string|null;oldestWaitMinutes:number|null};
@@ -25,7 +33,8 @@ interface Runs {
   timeline: Row[];
   queues: Array<{ name: string; state: string; n: number; oldest: string }>;
   failedJobs: Row[];
-  lagging: Row[];
+  lagging: SourceRow[];
+  sourceChecks?: { total: number; attention: number; rows: SourceRow[] };
   receipts: { counts: Record<string, number>; unknownTotal?: number; issues: Row[] };
   deliveries: Row[];
   errors: Row[];
@@ -36,7 +45,13 @@ interface Runs {
 
 
 export async function loader({ request }: Route.LoaderArgs) {
-  return adminGet<Runs>(request, "/api/admin/runs");
+  const runs = await adminGet<Runs>(request, "/api/admin/runs");
+  // Older API versions sent the original message in lagging. Filter before serialization.
+  const safe = (s: SourceRow) => ({ ...s, last_error: sourceIssue(s.last_error, true) });
+  return {
+    ...runs, lagging: runs.lagging.map(safe),
+    sourceChecks: runs.sourceChecks && { ...runs.sourceChecks, rows: runs.sourceChecks.rows.map(safe) },
+  };
 }
 
 export const meta: Route.MetaFunction = () => [{ title: `运行 · ${SITE.name} 后台` }];
@@ -51,6 +66,56 @@ function attemptTime(value?: string | null) {
   const time = value ? Date.parse(value) : NaN;
   if (!Number.isFinite(time)) return "未记录";
   return new Date(time + 8 * 3600_000).toISOString().slice(0, 23).replace("T", " ");
+}
+
+function SourceChecks({ checks, lagging }: { checks: Runs["sourceChecks"]; lagging: SourceRow[] }) {
+  const rows = checks?.rows ?? lagging;
+  return (
+    <Card title="信源采集" right={<Link className="text-accent" to="/admin/sources">全部信源</Link>} pad={false}>
+      <div className="border-b border-line px-4 py-3 text-[12.5px] leading-relaxed text-ink-3">
+        {checks ? (
+          <p className="mb-1 font-semibold text-ink">
+            需关注 {checks.attention} / {checks.total}
+            {checks.total > rows.length && ` · 仅列出前 ${rows.length} 个，需关注的排在前面`}
+          </p>
+        ) : <p>当前仅有部分异常记录，请到信源页逐项核对。</p>}
+        <p>这里列出已启用的 RSS、网页列表、JSON 和 X 信源。实际采集范围取决于任务配置，批次结束不代表每个信源都已更新。</p>
+        <p>{scheduleNote}</p>
+      </div>
+      {!rows.length ? <Empty>{checks ? "当前范围内没有启用的信源" : "暂无异常记录"}</Empty> : (
+        <ul className="divide-y divide-line">
+          {rows.map(s => {
+            const showWarning = s.attention !== false && s.health === "ok";
+            const notes = [
+              !s.last_fetch_at ? "暂无尝试记录" : !s.last_ok_at ? "暂无成功记录" : s.stale ? "长期未成功" : "",
+              !s.next_fetch_at ? "未设置调度时间" : s.overdue ? "超过调度时间 30 分钟" : "",
+            ].filter(Boolean).join(" · ");
+            return (
+              <li key={s.id} className="grid items-center gap-3 px-4 py-3 text-[13px] sm:grid-cols-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Link className="font-semibold break-all text-ink hover:text-accent" to={`/admin/sources/${encodeURIComponent(s.id)}`}>{s.name}</Link>
+                    <Badge tone={showWarning ? "warn" : healthTone(s.health)}>{showWarning ? "需关注" : HEALTH_LABEL[s.health] ?? "未检查"}</Badge>
+                    {s.fail_count > 0 && <span>连续失败 {s.fail_count} 次</span>}
+                  </div>
+                  {s.last_error && <p className="mt-1 break-words text-ink-2">{s.last_error}</p>}
+                  {notes && <p className="mt-1 text-[12px] text-ink-3">{notes}</p>}
+                </div>
+                <dl className="grid gap-1">
+                  {sourceTimes({ ...s, enabled: true }).map(([label, value]) => (
+                    <div key={label} className="flex flex-wrap justify-between gap-x-2">
+                      <dt className="text-ink-3">{label}</dt>
+                      <dd className="num">{value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Card>
+  );
 }
 
 export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
@@ -238,22 +303,8 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
         </Card>
       </div>
 
-      <div className="mt-5 grid gap-5 xl:grid-cols-2">
-        <Card title="延迟或失败的信源" right={<Link className="text-accent" to="/admin/sources?health=failing">全部失败信源</Link>} pad={false}>
-          <DataTable
-            dense
-            rows={r.lagging}
-            rowKey={(s) => s.id}
-            empty="信源都按时采集"
-            columns={[
-              { key: "n", label: "信源", render: (s) => <Link className="text-ink hover:text-accent" to={`/admin/sources/${encodeURIComponent(s.id)}`}>{s.name}</Link> },
-              { key: "h", label: "健康", render: (s) => <Badge tone={s.health === "failing" ? "bad" : s.health === "degraded" ? "warn" : "muted"}>{s.health}</Badge> },
-              { key: "ok", label: "上次成功", render: (s) => <Time at={s.last_ok_at} /> },
-              { key: "nx", label: "应抓", render: (s) => <Time at={s.next_fetch_at} /> },
-              { key: "e", label: "错误", render: (s) => <span className="line-clamp-1 text-[12px] text-ink-3" title={s.last_error ?? ""}>{s.last_error}</span> },
-            ]}
-          />
-        </Card>
+      <div className="mt-5 grid gap-5">
+        <SourceChecks checks={r.sourceChecks} lagging={r.lagging} />
         <Card
           title="处理失败（30 天，按错误归类）"
           right={

@@ -176,30 +176,6 @@ test("a withdrawn item leaves every report exit", async () => {
             VALUES ('daily', ${REPORT_KEY}, now() - interval '1 day', now(), ${sql.json(content as never)}, now(), 'manual')
             ON CONFLICT (kind, key) DO UPDATE SET content = EXCLUDED.content`;
   assert.ok((await get(`/api/v1/dailies/${REPORT_KEY}`)).body.includes(`QUOTED-${T}`), "the report quotes the item before");
-  const reportPaths = [
-    "/api/v1/dailies", "/api/v1/dailies/latest", `/api/v1/dailies/${REPORT_KEY}`, "/feed/daily.xml",
-    "/api/site/reports/daily", "/api/site/reports/daily/latest-page", `/api/site/reports/daily/${REPORT_KEY}`,
-    `/api/site/reports/daily/navigation/${REPORT_KEY}`, `/api/site/reports/daily/months/${REPORT_KEY.slice(0, 7)}`,
-  ];
-  for (const url of reportPaths) {
-    const tag = (await get(url)).etag;
-    assert.ok(tag, url);
-    for (const method of ["GET", "HEAD"] as const) {
-      for (const conditional of [false, true]) {
-        const res: import("fastify").LightMyRequestResponse = await app.inject({ method, url, headers: conditional ? { "if-none-match": tag } : {} });
-        assert.equal(res.statusCode, conditional ? 304 : 200, url);
-        assert.equal(res.headers.etag, tag, url);
-        assert.equal(res.headers["cache-control"], "public, no-cache, must-revalidate", url);
-        assert.equal(res.headers["x-accel-expires"], "0", url);
-        if (conditional || method === "HEAD") assert.equal(res.body, "", url);
-      }
-    }
-  }
-  for (const url of ["/feed.xml", "/feed/all.xml", "/api/v1/items"]) {
-    const res = await app.inject({ method: "GET", url });
-    assert.match(String(res.headers["cache-control"]), /max-age=[1-9]/, url);
-    assert.equal(res.headers["x-accel-expires"], undefined, url);
-  }
   const og = await app.inject({ method: "GET", url: `/og/reports/daily/${REPORT_KEY}.png` });
   assert.equal(og.statusCode, 200);
   assert.equal(og.headers["cache-control"], "public, no-cache, must-revalidate");
@@ -837,6 +813,13 @@ test("brief navigation distinguishes live citations from headings, old reference
         assert.ok(!nav.body.includes(open) && !nav.body.includes(gone));
       }
     }
+    const month = JSON.parse((await get("/api/site/reports/daily/months/2098-11")).body).items;
+    const row = (key: string) => month.find((entry: { key: string }) => entry.key === key);
+    assert.equal(row("2098-11-16").count, 2);
+    assert.equal(row("2098-11-16").hasPublicItems, true);
+    assert.equal(row("2098-11-15").count, 0);
+    assert.equal(row("2098-11-15").hasPublicItems, true);
+    assert.equal(row("2098-11-17").hasPublicItems, undefined);
     const latest = JSON.parse((await get("/api/site/reports/daily/latest-page")).body);
     assert.equal(latest.index.find((e: { key: string }) => e.key === "2098-11-16").hasPublicItems, true);
     const items = JSON.parse((await get("/api/site/reports/daily")).body).items;
@@ -845,5 +828,48 @@ test("brief navigation distinguishes live citations from headings, old reference
   } finally {
     await changeSourcePermission({ participation_mode: "editorial" });
     for (const [kind, key] of inserted) await sql`DELETE FROM reports WHERE kind=${kind} AND key=${key}`;
+  }
+});
+
+test("report responses require revalidation on GET, HEAD and conditional reuse", async () => {
+  const key = "2097-10-05";
+  const content = { sections: [], flashes: [], lead: { title: "Test report" } };
+  await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+    VALUES ('daily',${key},now()-interval '1 day',now(),${sql.json(content as never)},now(),'manual')`;
+  try {
+    const reportPaths = [
+      "/api/v1/dailies", "/api/v1/dailies/latest", `/api/v1/dailies/${key}`, "/feed/daily.xml",
+      "/api/site/reports/daily", "/api/site/reports/daily/latest-page", `/api/site/reports/daily/${key}`,
+      `/api/site/reports/daily/navigation/${key}`, `/api/site/reports/daily/months/${key.slice(0, 7)}`,
+    ];
+    for (const url of reportPaths) {
+      const tag = (await get(url)).etag;
+      assert.ok(tag, url);
+      for (const method of ["GET", "HEAD"] as const) {
+        for (const conditional of [false, true]) {
+          const res: import("fastify").LightMyRequestResponse = await app.inject({ method, url, headers: conditional ? { "if-none-match": tag } : {} });
+          assert.equal(res.statusCode, conditional ? 304 : 200, url);
+          assert.equal(res.headers.etag, tag, url);
+          assert.equal(res.headers["cache-control"], "public, no-cache, must-revalidate", url);
+          assert.equal(res.headers["x-accel-expires"], "0", url);
+          if (conditional || method === "HEAD") assert.equal(res.body, "", url);
+        }
+      }
+    }
+    for (const url of ["/feed.xml", "/feed/all.xml", "/api/v1/items"]) {
+      const res = await app.inject({ method: "GET", url });
+      assert.match(String(res.headers["cache-control"]), /max-age=[1-9]/, url);
+      assert.equal(res.headers["x-accel-expires"], undefined, url);
+    }
+    const og = await app.inject({ method: "GET", url: `/og/reports/daily/${key}.png` });
+    assert.equal(og.statusCode, 200);
+    assert.equal(og.headers["cache-control"], "public, no-cache, must-revalidate");
+    assert.equal(og.headers["x-accel-expires"], "0");
+    const conditionalImage = (etag: string) => app.inject({
+      method: "GET", url: `/og/reports/daily/${key}.png`, headers: { "if-none-match": etag },
+    });
+    assert.equal((await conditionalImage(String(og.headers.etag))).statusCode, 304);
+  } finally {
+    await sql`DELETE FROM reports WHERE kind='daily' AND key=${key}`;
   }
 });

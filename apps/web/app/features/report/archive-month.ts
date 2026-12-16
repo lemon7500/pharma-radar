@@ -29,21 +29,34 @@ export function updatedIndex(index: ReportNavigationEntry[], updates: MonthUpdat
 }
 
 export async function loadDailyMonth(month: string, signal: AbortSignal): Promise<ReportNavigationEntry[]> {
-  const response = await fetch(`/api/site/reports/daily/months/${month}`, {
-    cache: "no-cache", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(7_000)]),
-  });
-  if (!response.ok) throw new Error("Daily archive unavailable");
-  const items: unknown = (await response.json())?.items;
+  // Keep the deadline active while reading the body, even on browsers without AbortSignal.any.
+  if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  const request = new AbortController();
+  const cancel = () => request.abort(signal.reason);
+  signal.addEventListener("abort", cancel, { once: true });
+  const deadline = setTimeout(() => request.abort(), 7_000);
+  let items: unknown;
+  try {
+    const response = await fetch(`/api/site/reports/daily/months/${month}`, {
+      cache: "no-cache", redirect: "error", signal: request.signal,
+    });
+    if (!response.ok) throw new Error("Daily archive unavailable");
+    items = (await response.json())?.items;
+    if (request.signal.aborted) throw request.signal.reason ?? new DOMException("Aborted", "AbortError");
+  } finally {
+    clearTimeout(deadline);
+    signal.removeEventListener("abort", cancel);
+  }
   if (!Array.isArray(items) || items.length > 31) throw new Error("Invalid archive");
-  const seen = new Set<string>();
+  let previous: string | undefined;
   return items.map((item) => {
-    if (typeof item?.key !== "string" || !isValidDate(item.key) || item.key.slice(0, 7) !== month || seen.has(item.key)
+    if (typeof item?.key !== "string" || !isValidDate(item.key) || item.key.slice(0, 7) !== month || (previous !== undefined && item.key >= previous)
         || (item.title !== null && typeof item.title !== "string")
         || (item.count !== undefined && (!Number.isSafeInteger(item.count) || item.count < 0))
         || (item.hasPublicItems !== undefined && typeof item.hasPublicItems !== "boolean")) {
       throw new Error("Invalid daily issue");
     }
-    seen.add(item.key);
+    previous = item.key;
     return { key: item.key, title: item.title, count: item.count, hasPublicItems: item.hasPublicItems };
   });
 }
