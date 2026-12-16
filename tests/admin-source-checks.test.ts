@@ -85,3 +85,78 @@ test("source totals cover the full population, prioritize failures and exclude n
     await sql`DELETE FROM sources WHERE name = ${id}`;
   }
 });
+
+test("the latest run is source-scoped, deterministic and checked at database precision", async () => {
+  const id = tag(), other = tag();
+  const load = async () => {
+    const view = await runsOverview();
+    const row = view.sourceChecks.rows.find(s => s.id === id);
+    assert.ok(row);
+    assert.ok(!JSON.stringify([view.sourceChecks, view.lagging]).includes("private-marker"));
+    return row.latestFetch;
+  };
+  try {
+    await sql`INSERT INTO sources (id, name, kind, health, interval_minutes, last_ok_at, last_fetch_at, next_fetch_at, config)
+      VALUES (${id}, 'test', 'json_list', 'ok', 180, now() - interval '1 minute', now() - interval '1 minute',
+        now() - interval '1 hour', '{"url":"https://www.ebi.ac.uk/europepmc/webservices/rest/search?private-marker"}'),
+        (${other}, 'other', 'rss', 'ok', 180, now(), now(), now() + interval '1 hour', '{}')`;
+    await sql`INSERT INTO fetch_runs (source_id, status, finished_at) VALUES (${other}, 'ok', now())`;
+    assert.equal(await load(), null);
+    await sql`INSERT INTO fetch_runs (source_id, started_at, finished_at, status, found_count, new_count, detail)
+      SELECT id, last_fetch_at - interval '30 seconds', last_fetch_at, 'ok', 15, 2,
+        '{"provider":"europe-pmc","truncated":true,"pages":3,"pendingWindows":[{"cursor":"private-marker"}]}'::jsonb
+      FROM sources WHERE id = ${id}`;
+    const first = await load();
+    assert.ok(first?.state === "ok" && first.pending);
+    assert.deepEqual(first.counts, { found: 15, added: 2 });
+    await sql`UPDATE sources SET kind = 'rss' WHERE id = ${id}`;
+    assert.equal((await load())?.state, "unverified");
+    await sql`UPDATE sources SET kind = 'json_list' WHERE id = ${id}`;
+    await sql`UPDATE fetch_runs SET detail = detail - 'provider' WHERE source_id = ${id}`;
+    assert.equal((await load())?.state, "unverified");
+    await sql`UPDATE fetch_runs SET detail = jsonb_set(detail, '{provider}', '"europe-pmc"') WHERE source_id = ${id}`;
+    await sql`UPDATE sources SET last_fetch_at = last_fetch_at + interval '1 microsecond',
+      last_ok_at = last_ok_at + interval '1 microsecond' WHERE id = ${id}`;
+    assert.equal((await load())?.state, "unverified");
+    await sql`INSERT INTO fetch_runs (source_id, started_at)
+      SELECT source_id, started_at FROM fetch_runs WHERE source_id = ${id}`;
+    assert.equal((await load())?.state, "unfinished");
+    await sql`UPDATE fetch_runs SET status = 'skipped', finished_at = now() WHERE source_id = ${id} AND status = 'running'`;
+    assert.equal((await load())?.state, "skipped");
+  } finally {
+    await sql`DELETE FROM sources WHERE id IN (${id}, ${other})`;
+  }
+});
+
+test("failure summaries preserve partial inserts, wait states and safe errors without exposing provider data", async () => {
+  const id = tag();
+  const load = async () => {
+    const row = (await runsOverview()).sourceChecks.rows.find(s => s.id === id);
+    assert.ok(row);
+    assert.ok(!JSON.stringify(row).includes("private-marker"));
+    return row;
+  };
+  try {
+    await sql`INSERT INTO sources (id, name, kind, interval_minutes, config, fail_count, health, last_error, last_fetch_at)
+      VALUES (${id}, 'test', 'json_list', 180, '{"url":"https://www.ebi.ac.uk/europepmc/webservices/rest/search"}',
+        2, 'degraded', 'Europe PMC · 第 3 次请求（固定窗口）· 收到响应头前超时', now() - interval '2 seconds')`;
+    await sql`INSERT INTO fetch_runs (source_id, started_at, finished_at, status, error, found_count, new_count, detail)
+      SELECT id, last_fetch_at - interval '10 seconds', now(), 'failed', last_error, 12, 1,
+        '{"partialLatest":true,"extra":"private-marker"}'::jsonb FROM sources WHERE id = ${id}`;
+    const partial = await load();
+    assert.equal(partial.last_error, "第 3 次请求（固定窗口）· 收到响应头前超时");
+    assert.ok(partial.latestFetch?.state === "partial");
+    assert.deepEqual(partial.latestFetch.counts, { found: 12, added: 1 });
+    await sql`UPDATE sources SET health = 'ok', fail_count = 0, last_error = 'Europe PMC · 预算等待' WHERE id = ${id}`;
+    assert.equal((await load()).latestFetch?.state, "unverified");
+    await sql`UPDATE fetch_runs SET error = 'Europe PMC · 预算等待', detail = NULL WHERE source_id = ${id}`;
+    assert.equal((await load()).latestFetch?.state, "budget");
+    await sql`UPDATE sources SET health = 'degraded', fail_count = 1, last_error = repeat('private-marker', 20) WHERE id = ${id}`;
+    await sql`UPDATE fetch_runs SET error = repeat('private-marker', 20) WHERE source_id = ${id}`;
+    assert.equal((await load()).latestFetch?.state, "failed");
+    await sql`UPDATE fetch_runs SET error = 'hidden' WHERE source_id = ${id}`;
+    assert.equal((await load()).latestFetch?.state, "unverified");
+  } finally {
+    await sql`DELETE FROM sources WHERE id = ${id}`;
+  }
+});

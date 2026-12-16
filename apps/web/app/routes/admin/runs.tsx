@@ -7,7 +7,9 @@ import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
 import { budgetClock, budgetTiming, type ModelBudget } from "../../features/admin/budget";
 import { HEALTH_LABEL } from "../../features/admin/labels";
-import { scheduleNote, sourceIssue, sourceTimes } from "../../features/admin/source-health";
+import type { SourceFetch } from "@aihot/contracts/source-fetch";
+import { cleanFetch, fetchLabel } from "../../features/admin/source-fetch";
+import { scheduleNote, sourceIssue, sourceTime, sourceTimes } from "../../features/admin/source-health";
 import { ago, bj, duration, num } from "../../features/admin/format";
 import { AdminPage, Badge, Button, Card, DataTable, Dot, Empty, Field, healthTone, Json, ReasonDialog, Select, Stat, Time } from "../../features/admin/ui";
 
@@ -15,6 +17,7 @@ type Row = Record<string, any>;
 interface SourceRow {
   id: string; name: string; health: string; fail_count: number;
   last_fetch_at: string | null; last_ok_at: string | null; next_fetch_at: string | null; last_error: string | null;
+  latestFetch?: SourceFetch | null;
   attention?: boolean; stale?: boolean; overdue?: boolean;
 }
 
@@ -47,7 +50,12 @@ interface Runs {
 export async function loader({ request }: Route.LoaderArgs) {
   const runs = await adminGet<Runs>(request, "/api/admin/runs");
   // Older API versions sent the original message in lagging. Filter before serialization.
-  const safe = (s: SourceRow) => ({ ...s, last_error: sourceIssue(s.last_error, true) });
+  const safe = (s: SourceRow) => ({
+    id: s.id, name: s.name, health: s.health, fail_count: s.fail_count,
+    last_fetch_at: s.last_fetch_at, last_ok_at: s.last_ok_at, next_fetch_at: s.next_fetch_at,
+    attention: s.attention, stale: s.stale, overdue: s.overdue,
+    last_error: sourceIssue(s.last_error, true), latestFetch: cleanFetch(s.latestFetch),
+  });
   return {
     ...runs, lagging: runs.lagging.map(safe),
     sourceChecks: runs.sourceChecks && { ...runs.sourceChecks, rows: runs.sourceChecks.rows.map(safe) },
@@ -75,19 +83,21 @@ function SourceChecks({ checks, lagging }: { checks: Runs["sourceChecks"]; laggi
       <div className="border-b border-line px-4 py-3 text-[12.5px] leading-relaxed text-ink-3">
         {checks ? (
           <p className="mb-1 font-semibold text-ink">
-            需关注 {checks.attention} / {checks.total}
+            信源状态需关注 {checks.attention} / {checks.total}
             {checks.total > rows.length && ` · 仅列出前 ${rows.length} 个，需关注的排在前面`}
           </p>
         ) : <p>当前仅有部分异常记录，请到信源页逐项核对。</p>}
         <p>这里列出已启用的 RSS、网页列表、JSON 和 X 信源。实际采集范围取决于任务配置，批次结束不代表每个信源都已更新。</p>
+        <p>每个信源只显示最近开始的抓取。命中数是筛选前的候选数，新增数是新入库的资料数。分析和公开进度另计。</p>
         <p>{scheduleNote}</p>
       </div>
       {!rows.length ? <Empty>{checks ? "当前范围内没有启用的信源" : "暂无异常记录"}</Empty> : (
         <ul className="divide-y divide-line">
           {rows.map(s => {
+            const run = s.latestFetch;
             const showWarning = s.attention !== false && s.health === "ok";
             const notes = [
-              !s.last_fetch_at ? "暂无尝试记录" : !s.last_ok_at ? "暂无成功记录" : s.stale ? "长期未成功" : "",
+              !s.last_fetch_at ? "信源尚未记录尝试时间" : !s.last_ok_at ? "暂无成功记录" : s.stale ? "长期未成功" : "",
               !s.next_fetch_at ? "未设置调度时间" : s.overdue ? "超过调度时间 30 分钟" : "",
             ].filter(Boolean).join(" · ");
             return (
@@ -95,10 +105,14 @@ function SourceChecks({ checks, lagging }: { checks: Runs["sourceChecks"]; laggi
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <Link className="font-semibold break-all text-ink hover:text-accent" to={`/admin/sources/${encodeURIComponent(s.id)}`}>{s.name}</Link>
-                    <Badge tone={showWarning ? "warn" : healthTone(s.health)}>{showWarning ? "需关注" : HEALTH_LABEL[s.health] ?? "未检查"}</Badge>
+                    <Badge tone={showWarning ? "warn" : healthTone(s.health)}>信源{showWarning ? "需关注" : HEALTH_LABEL[s.health] ?? "未检查"}</Badge>
                     {s.fail_count > 0 && <span>连续失败 {s.fail_count} 次</span>}
                   </div>
-                  {s.last_error && <p className="mt-1 break-words text-ink-2">{s.last_error}</p>}
+                  <p className="mt-1 break-words text-ink">{fetchLabel(run)}</p>
+                  {run?.startedAt && <p className="mt-1 text-[12px] text-ink-3">
+                    {run.finishedAt ? "结束" : "开始"} {sourceTime(run.finishedAt ?? run.startedAt)}
+                  </p>}
+                  {s.last_error && <p className="mt-1 break-words text-ink-2">信源最近记录 · {s.last_error}</p>}
                   {notes && <p className="mt-1 text-[12px] text-ink-3">{notes}</p>}
                 </div>
                 <dl className="grid gap-1">
