@@ -11,7 +11,7 @@ import { breadcrumbLd, pageMeta, titled } from "../lib/seo";
 import { hrefWith, useReaderNavigation } from "../features/feed/Filters";
 import { Pagination } from "../features/feed/DayList";
 import { ResearchList } from "../features/research/ResearchRecord";
-import { PublicationNavigator, PublicationRange, ResearchTimeline } from "../features/research/ResearchTimeline";
+import { usePublicationDays, PublicationNavigator, PublicationRange, ResearchTimeline } from "../features/research/ResearchTimeline";
 interface TopicPageData { topic:{slug:string;name:string;definition:string;total:number;indexable:boolean;related:Array<{slug:string;name:string}>}; items:FeedItemSummary[]; page:number;pageCount:number;filteredTotal:number;area:string|null; }
 export function headers({ errorHeaders }: Route.HeadersArgs) {
   return { "Cache-Control": errorHeaders ? "no-store" : "public, max-age=0, s-maxage=60" };
@@ -47,6 +47,7 @@ export default function TopicPage() {
   const [current] = useSearchParams();
   const handoff = useContext(TopicHandoff);
   const { topic, items, page, pageCount } = data;
+  const days = usePublicationDays();
   const { params, loading } = useReaderNavigation("/topics/" + topic.slug);
   const area = loading ? params.get("area") : data.area;
   const stalePage = !items.length && data.filteredTotal > 0 && page > pageCount;
@@ -71,11 +72,11 @@ export default function TopicPage() {
       <p role="status">仍显示上次结果。更新后将按所选条件打开资料库。</p>
       <button type="button" className="shrink-0 px-2 py-3 underline" onClick={handoff.cancel}>留在专题</button>
     </div> : <p role="status" className="mb-3 text-[13px] text-ink-3">正在更新专题，当前仍显示上一次的结果。</p>)}
-    <div className="reader-home-layout"><div aria-busy={loading}>{byArea ? <><PublicationRange base={`/topics/${topic.slug}`} /><p className="topic-scope">本页资料按研究环节整理，跨环节研究可出现在多个分节。</p>{groups.filter(g => g.items.length).map(g => <section className="topic-section" key={g.key}><div className="section-heading"><h2>{g.label}</h2><span>本页 {g.items.length} 条</span></div><ResearchList items={g.items} /></section>)}</> : <ResearchTimeline items={items} />}
+    <div className="reader-home-layout"><div aria-busy={loading}>{byArea ? <><PublicationRange base={`/topics/${topic.slug}`} /><p className="topic-scope">本页资料按研究环节整理，跨环节研究可出现在多个分节。</p>{groups.filter(g => g.items.length).map(g => <section className="topic-section" key={g.key}><div className="section-heading"><h2>{g.label}</h2><span>本页 {g.items.length} 条</span></div><ResearchList items={g.items} /></section>)}</> : <ResearchTimeline days={days} items={items} />}
     {!loading && stalePage && <div className="library-empty"><h2>这一页已超出当前结果范围</h2><Link to={href(1)}>返回第 1 页，保留筛选条件 →</Link></div>}
     {!loading && !stalePage && !items.length && <div className="library-empty"><h2>这个方向暂时没有匹配资料</h2><p>研究结构会逐步补齐，你可以浏览其他环节或资料库。</p>{area ? <Link to={areaHref(null)}>查看全部环节 →</Link> : params.has("from") || params.has("to") ? <Link to={hrefWith(`/topics/${topic.slug}`,params,{from:null,to:null})}>清除日期范围 →</Link> : <Link to="/all">浏览资料库 →</Link>}</div>}
     {!loading && !stalePage && <Pagination page={page} pageCount={pageCount} href={href} />}
-    </div><aside className="reader-home-rail">{!byArea && <PublicationNavigator items={items} base={`/topics/${topic.slug}`} />}</aside></div>
+    </div><aside className="reader-home-rail">{!byArea && <PublicationNavigator onReveal={days.reveal} items={items} base={`/topics/${topic.slug}`} />}</aside></div>
     {!!topic.related.length && <aside className="related-subjects"><h2>相关方向</h2>{topic.related.map(t => <Link to={`/topics/${t.slug}`} key={t.slug}>{t.name} ↗</Link>)}</aside>}
   </div>;
 }
