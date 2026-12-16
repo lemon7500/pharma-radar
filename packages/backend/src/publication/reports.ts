@@ -382,9 +382,11 @@ export { siteUrl };
 
 export function reportNavigation(kind: ReportKind, index: ReportIndexEntry[], key: string): ReportNavigationEntry[] {
   const at = index.findIndex((e) => e.key === key);
+  // An older deep link outside the index opens the most recent group by default.
+  const openMonth = (at < 0 ? index[0]?.key : key)?.slice(0, 7);
   return index.map((entry, n) => ({ key: entry.key,
     ...(entry.hasPublicItems ? { hasPublicItems: true } : {}),
-    ...(kind !== "daily" || entry.key.slice(0, 7) === key.slice(0, 7) || n < 3 || Math.abs(n - at) <= 1 ? { title: entry.title } : {}),
+    ...(kind !== "daily" || entry.key.slice(0, 7) === openMonth || n < 3 || Math.abs(n - at) <= 1 ? { title: entry.title } : {}),
   }));
 }
 
@@ -393,5 +395,6 @@ export async function loadReportNavigation(kind: ReportKind, key: string) {
 }
 
 export async function loadReportMonth(kind: ReportKind, month: string) {
-  return (await listReports(kind)).filter((e) => e.key.startsWith(month)).map(({ key, title }) => ({ key, title }));
+  return (await listReports(kind)).filter((e) => e.key.startsWith(month))
+    .map(({ key, title, count, hasPublicItems }) => ({ key, title, count, hasPublicItems }));
 }
