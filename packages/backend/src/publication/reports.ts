@@ -61,6 +61,17 @@ function publicIssue(content: Record<string, any>, restricted: boolean): Record<
   return restricted ? { ...content, lead: null, headline: null, title: null, overview: null } : content;
 }
 
+// Historical issues can retain article IDs after an editor removes the entry.
+// These IDs can suppress a synthesis, but never add a visible item or title.
+function issueIds(content: Record<string, any>, entries: Array<Record<string, any>>): string[] {
+  const ids = new Set<string>();
+  for (const item of entries) if (typeof item?.itemId === "string" && item.itemId) ids.add(item.itemId);
+  for (const list of [content.highlights, content.storyOrder]) {
+    if (Array.isArray(list)) for (const id of list) if (typeof id === "string" && id) ids.add(id);
+  }
+  return [...ids];
+}
+
 /** The maintenance script must drop the synthesis before removing its last
  * evidence of a restricted item. Keep this pure so tests need no deletion. */
 export function pruneReport(content: Record<string, any>, gone: Set<string>): Record<string, any> {
@@ -110,21 +121,28 @@ export async function reportIndexRows(kind: ReportKind, limit: number) {
     FROM issues
     CROSS JOIN LATERAL (SELECT jsonb_path_query_array(content,
       CASE WHEN kind = 'daily' THEN '$.sections[*].items[*]'::jsonpath ELSE '$.themes[*].storyRefs[*]'::jsonpath END
-    ) AS items
+    ) AS items,
+      jsonb_path_query_array(content, '$.flashes[*]') AS flashes,
+      (CASE WHEN jsonb_typeof(content->'highlights') = 'array' THEN content->'highlights' ELSE '[]'::jsonb END ||
+       CASE WHEN jsonb_typeof(content->'storyOrder') = 'array' THEN content->'storyOrder' ELSE '[]'::jsonb END) AS ordering_ids
       -- Keep this lateral projection per issue. Inlining repeats the JSON path for each citation.
       OFFSET 0
     ) refs
     CROSS JOIN LATERAL (
-      SELECT coalesce(bool_or(readable), false) AS has_public_items,
+      SELECT coalesce(bool_or(in_citation AND readable), false) AS has_public_items,
         coalesce(bool_or(known AND readable IS NOT TRUE), false) AS restricted,
         count(*) FILTER (WHERE in_section)::int AS item_count,
         (array_agg(item->'title' ORDER BY ord) FILTER (WHERE in_section AND (NOT known OR readable)))[1] AS fallback_title
       FROM (
         SELECT ref.item, ord, ord <= jsonb_array_length(refs.items) AS in_section,
+          ord <= jsonb_array_length(refs.items) + jsonb_array_length(refs.flashes) AS in_citation,
           p.article_id IS NOT NULL AS known,
           p.visibility = 'public' AND p.eligible AND s.participation_mode = 'editorial' AS readable
-        FROM jsonb_array_elements(refs.items || jsonb_path_query_array(content, '$.flashes[*]')) WITH ORDINALITY AS ref(item, ord)
-        LEFT JOIN publications p ON p.article_id = ref.item->>'itemId'
+        FROM jsonb_array_elements(refs.items || refs.flashes || refs.ordering_ids) WITH ORDINALITY AS ref(item, ord)
+        LEFT JOIN publications p ON p.article_id = CASE
+          WHEN ord <= jsonb_array_length(refs.items) + jsonb_array_length(refs.flashes) THEN ref.item->>'itemId'
+          WHEN jsonb_typeof(ref.item) = 'string' THEN nullif(ref.item #>> '{}', '')
+        END
         LEFT JOIN sources s ON s.id = p.source_id
       ) citations
     ) access
@@ -241,7 +259,7 @@ export async function loadReport(kind: ReportKind, key: string): Promise<ReportD
     ...(stored.flashes ?? []),
     ...(stored.themes ?? []).flatMap((t: any) => t.storyRefs ?? []),
   ];
-  const avail = await availability([...new Set(rawItems.map((i) => i.itemId).filter(Boolean))]);
+  const avail = await availability(issueIds(stored, rawItems));
   const c = publicIssue(stored, [...avail.values()].some(a => !a.available));
   const cite = (raw: Record<string, any>) => citationFrom(raw, avail);
 
@@ -348,7 +366,7 @@ export async function v1Daily(date: string | "latest") {
     : await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = 'daily' AND key = ${date}`;
   if (!r) return null;
   const raw = [...(r.content.sections ?? []).flatMap((s: any) => s.items ?? []), ...(r.content.flashes ?? [])];
-  const avail = await availability([...new Set(raw.map((i: any) => i.itemId).filter(Boolean))] as string[]);
+  const avail = await availability(issueIds(r.content, raw));
   const c = publicIssue(r.content, [...avail.values()].some(a => !a.available));
   const ok = (i: any) => !i.itemId || (avail.get(i.itemId)?.available ?? true);
   const links = (i: any) => ({ aihot: i.itemId ? itemUrl(i.itemId) : null, original: String(i.sourceUrl ?? "") });

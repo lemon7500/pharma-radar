@@ -19,7 +19,7 @@ import { updateSource } from "@aihot/backend/admin/sources";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle, republishSource } from "@aihot/backend/publication/publish";
-import { pruneReport, reportIndexRows, reportNavigation } from "@aihot/backend/publication/reports";
+import { loadReport, pruneReport, reportIndexRows, reportNavigation, v1Daily } from "@aihot/backend/publication/reports";
 import { computeHotRanking } from "@aihot/backend/events/hot";
 import { latestHotRanking } from "@aihot/backend/events/hot-read";
 import { effectiveWatermark } from "@aihot/backend/publication/v1";
@@ -871,5 +871,48 @@ test("report responses require revalidation on GET, HEAD and conditional reuse",
     assert.equal((await conditionalImage(String(og.headers.etag))).statusCode, 304);
   } finally {
     await sql`DELETE FROM reports WHERE kind='daily' AND key=${key}`;
+  }
+});
+
+test("summary restrictions include article IDs retained only in highlight and reading-order metadata", async () => {
+  const open = await article(), gone = await article();
+  await publishArticle(open, released());
+  await publishArticle(gone, released());
+  await setVisibility(gone, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  const item = { itemId: open, title: "Remaining entry" };
+  const lead = { title: "Prior synthesis", leadParagraph: "Prior summary" };
+  const issues = [
+    ["daily", "2097-09-24", { sections: [{ items: [item] }], highlights: [gone], lead }, true, true],
+    ["weekly", "2097-W39", { themes: [{ storyRefs: [item] }], storyOrder: [gone, open], headline: lead.title, overview: lead.leadParagraph }, true, true],
+    ["monthly", "2097-09", { storyOrder: [gone, open], headline: lead.title, overview: lead.leadParagraph }, true, false],
+    ["daily", "2097-09-25", { highlights: [open, "legacy-import"], lead }, false, false],
+    ["weekly", "2097-W38", { themes: [{ storyRefs: [item] }], storyOrder: [open], headline: lead.title, overview: lead.leadParagraph }, false, true],
+    ["daily", "2097-09-26", { sections: [{ items: [item] }], highlights: [open], note: gone, lead }, false, true],
+  ] as const;
+  const inserted: [string, string][] = [];
+  try {
+    const checks: boolean[] = [];
+    for (const [kind, key, content, restricted, hasItems] of issues) {
+      await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+        VALUES (${kind},${key},now()-interval '1 day',now(),${sql.json(content as never)},now(),'manual')`;
+      inserted.push([kind, key]);
+      const row = (await reportIndexRows(kind, 400)).find(entry => entry.key === key);
+      assert.ok(row);
+      assert.equal(row.count, hasItems ? 1 : 0);
+      assert.equal(row.hasPublicItems, hasItems);
+      checks.push(row.title === (restricted ? (hasItems ? item.title : null) : lead.title));
+      checks.push(row.leadParagraph === (kind === "daily" && !restricted ? lead.leadParagraph : null));
+      const detail = await loadReport(kind, key);
+      assert.ok(detail);
+      checks.push(restricted ? detail.lead === null && detail.overview === null : detail.lead?.title === lead.title);
+      if (kind === "daily") {
+        const v1 = await v1Daily(key);
+        assert.ok(v1);
+        checks.push(restricted ? v1.report.lead === null : v1.report.lead?.title === lead.title);
+      }
+    }
+    assert.deepEqual(checks, checks.map(() => true));
+  } finally {
+    for (const [kind, key] of inserted) await sql`DELETE FROM reports WHERE kind=${kind} AND key=${key}`;
   }
 });
