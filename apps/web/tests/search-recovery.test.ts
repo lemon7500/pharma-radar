@@ -469,6 +469,67 @@ function assertSearchScope(html: string, expected: Record<string, string>) {
   assert.deepEqual(fields.sort(), Object.entries(expected).sort());
 }
 
+test("publication range reports a reversed shared link and clears both bounds without losing scope", async () => {
+  const scope = { q: "RNA", focus: "ai-pharma", area: "mechanisms", sort: "oldest", view: "selected" };
+  const query = new URLSearchParams({ ...scope, from: "2026-05-01", to: "2026-04-30", search: "1", cursor: "old", page: "3" });
+  const html = await renderReaderPage("/all?" + query, AllPage, { data: pool(scope.q) });
+  const field = html.match(/<input[^>]*type="date"[^>]*name="to"[^>]*>/)?.[0] ?? "";
+  assert.match(field, /aria-invalid="true"/);
+  const id = field.match(/aria-describedby="([^"]+)"/)?.[1];
+  assert.ok(id && html.includes('id="' + id + '" role="alert"'));
+  assert.match(html, /截止发表日期不能早于起始发表日期/);
+  assertLibraryLink(html, "清除日期", scope);
+});
+
+test("publication range accepts one bound, the same date, a leap day and a chronological interval", async () => {
+  for (const query of ["", "from=2026-01-02", "to=2024-02-29", "from=2026-01-01&to=2026-01-01", "from=2024-12-31&to=2025-01-01"]) {
+    const html = await renderReaderPage("/all?" + query, AllPage, { data: pool("") });
+    assert.doesNotMatch(html, /aria-invalid="true"|role="alert"/);
+    for (const [name, day] of new URLSearchParams(query)) {
+      assert.match(html, new RegExp('type="date"[^>]*name="' + name + '"[^>]*value="' + day + '"'));
+    }
+  }
+});
+
+test("publication range identifies the invalid endpoint of an old link", async () => {
+  for (const [name, day, label] of [["from", "2025-02-29", "起始"], ["to", "broken", "截止"]]) {
+    const html = await renderReaderPage("/all?" + name + "=" + day, AllPage, { data: pool("") });
+    const field = html.match(new RegExp('<input[^>]*type="date"[^>]*name="' + name + '"[^>]*>'))?.[0] ?? "";
+    assert.match(field, /aria-invalid="true"/);
+    const id = field.match(/aria-describedby="([^"]+)"/)?.[1];
+    assert.ok(id && html.includes('id="' + id + '" role="alert"'));
+    assert.ok(html.includes("请填写有效的" + label + "发表日期"));
+    assertLibraryLink(html, "清除日期", {});
+  }
+});
+
+test("publication range follows both bounds of the pending destination in either direction", async () => {
+  const data = { data: pool("") };
+  const bad = "/all?from=2026-04-30&to=2026-04-01", single = "/all?to=2026-04-01";
+  const removed = await inFlight(bad, single, AllPage, data);
+  assert.doesNotMatch(removed, /截止发表日期不能早于|aria-invalid="true"|2026-04-30/);
+  assert.match(removed, /name="to"[^>]*value="2026-04-01"/);
+  const added = await inFlight(single, bad, AllPage, data);
+  assert.match(added, /截止发表日期不能早于/);
+});
+
+test("home and both topic views explain a reversed publication range and retain a way to clear it", async () => {
+  const query = "from=2026-10-02&to=2026-10-01";
+  const home = await renderReaderPage("/?focus=ai-pharma&" + query, HomePage, {
+    overview: { refreshAt: null, hot: null, total: 0, updatedAt: null, foci: [], areas: [] }, pool: pool(""),
+  });
+  assert.match(home, /截止发表日期不能早于/);
+  assert.match(home, /href="\/\?focus=ai-pharma"[^>]*>清除日期</);
+  const topic = { slug: "ai-pharma", name: "Test", definition: "", total: 0, indexable: false, related: [] };
+  for (const view of ["", "&view=areas"]) {
+    const html = await renderReaderPage("/topics/ai-pharma?area=mechanisms&" + query + view, TopicPage, {
+      data: { topic, items: [], page: 1, pageCount: 1, filteredTotal: 0, area: "mechanisms" },
+    });
+    assert.match(html, /截止发表日期不能早于/);
+    assert.ok(html.includes('href="/topics/ai-pharma?area=mechanisms' + view.replace("&", "&amp;") + '"'));
+  }
+});
+
 test("home search and research area links carry the editorial scope, both foci and publication dates without paging", async () => {
   assert.equal(bothFoci.length, 2);
   const scope = { view: "selected", focus: bothFoci.join(","), ...readerDates };
