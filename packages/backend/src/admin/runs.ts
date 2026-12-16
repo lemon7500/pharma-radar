@@ -10,6 +10,7 @@ import { researchBackfillPaused } from "../research/backfill.ts";
 import { RESEARCH_PROCESSING_VERSION } from "../research/material.ts";
 import { readServiceBudget } from "../providers/budget.ts";
 import { sourceFetch, type FetchEvidence } from "./source-fetch.ts";
+import { researchOverview } from "./research-overview.ts";
 import { publicationLatency } from "./publication-latency.ts";
 
 const STALE_HEARTBEAT_MS = 3 * 60_000;
@@ -20,8 +21,9 @@ export async function runsOverview() {
     sql`
       WITH latest AS (
         SELECT DISTINCT ON (job) job, started_at, finished_at, status, left(error, 400) AS error,
-          detail->>'waiting'='true' AS waiting, detail->>'reason' AS waiting_reason, detail->>'retryAt' AS retry_at
-        FROM job_runs ORDER BY job, started_at DESC
+          detail->>'waiting'='true' AS waiting, detail->>'reason' AS waiting_reason, detail->>'retryAt' AS retry_at,
+          CASE WHEN job='research.backfill' THEN detail->'disabled' = 'true'::jsonb END AS backfill_disabled
+        FROM job_runs ORDER BY job, started_at DESC, id DESC
       ), counts AS (
         SELECT job, count(*) FILTER (WHERE status = 'failed')::int AS failed_24h, count(*)::int AS runs_24h
         FROM job_runs WHERE started_at > now() - interval '24 hours' GROUP BY job
@@ -138,15 +140,7 @@ export async function runsOverview() {
     latestFetch: sourceFetch(s.status === null ? null : s),
   }));
   const now = Date.now();
-  const [research] = await sql`SELECT count(*)::int AS total,
-    count(*) FILTER(WHERE p.research->>'status'='ready')::int AS ready,
-    count(*) FILTER(WHERE p.research->>'status'='insufficient')::int AS insufficient,
-    count(*) FILTER(WHERE a.research_enriched_at IS NULL OR a.research_processing_version IS DISTINCT FROM ${RESEARCH_PROCESSING_VERSION} OR a.research_revision IS DISTINCT FROM a.revision)::int AS waiting,
-    count(*) FILTER(WHERE a.research_validation <> '{}'::jsonb)::int AS rejected,
-    count(*) FILTER(WHERE a.research_retry_at IS NOT NULL)::int AS retrying,
-    (SELECT count(*)::int FROM articles WHERE research_backfill_attempted_at >= now()-interval '24 hours') AS attempted,
-    pg_database_size(current_database()) AS database_bytes FROM articles a JOIN publications p ON p.article_id=a.id
-    WHERE p.visibility='public' AND p.eligible AND a.canonical_article_id IS NULL`;
+  const research = await researchOverview();
   const [modelUsage] = await sql<{requests:number;cost:string|null}[]>`SELECT count(*)::int AS requests,sum(a.cost) AS cost FROM receipt_attempts a JOIN receipts r ON r.id=a.receipt_id WHERE r.purpose='research_backfill' AND a.started_at >= now()-interval '24 hours'`;
   const rejectedFields = await sql`SELECT e.value AS reason,count(*)::int AS count FROM articles a CROSS JOIN LATERAL jsonb_each_text(a.research_validation) e GROUP BY e.value ORDER BY count(*) DESC LIMIT 12`;
   const deferredEvents = await sql<{queue:string;reason:string;service:string|null;n:number;next:Date;oldest:Date}[]>`
