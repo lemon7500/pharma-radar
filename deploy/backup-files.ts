@@ -64,11 +64,28 @@ type Manifest = {version:1;format:"PRBK1";at:string;bytes:number;sha256:string;p
 // GitHub restore must not certify another execution's perfectly valid archive.
 export function manualBackupRun(env:NodeJS.ProcessEnv):Run|undefined {
   if(env.GITHUB_ACTIONS!=="true" || env.GITHUB_EVENT_NAME!=="workflow_dispatch") return;
-  const {GITHUB_RUN_ID:runId,GITHUB_RUN_ATTEMPT:attempt}=env;
-  if(!runId || !attempt || !/^[1-9]\d{0,19}$/.test(runId) || !/^[1-9]\d{0,19}$/.test(attempt)) {
+  return requireRun(env.GITHUB_RUN_ID,env.GITHUB_RUN_ATTEMPT);
+}
+function requireRun(runId?:string,attempt?:string):Run {
+  if(typeof runId!=="string" || typeof attempt!=="string" || !/^[1-9]\d{0,19}$/.test(runId) || !/^[1-9]\d{0,19}$/.test(attempt)) {
     throw new BackupError("Missing or invalid manual backup run identity");
   }
   return {runId,attempt};
+}
+
+// Incident reads are local only. Never fall through to a publishing mode
+// on an unrecognised option or on a runner.
+export function verificationMode(args:string[],env:NodeJS.ProcessEnv) {
+  if(args.length) {
+    if(args.length!==3 || args[0]!=="--inspect-pending" || env.GITHUB_ACTIONS || env.CI) {
+      throw new BackupError("Invalid backup inspection options or environment");
+    }
+    return {kind:"inspect",run:requireRun(args[1],args[2])} as const;
+  }
+  const run=manualBackupRun(env);
+  if(run) return {kind:"publish",run} as const;
+  if(env.GITHUB_ACTIONS==="true") throw new BackupError("Manual backup verification requires a run identity");
+  return {kind:"current"} as const;
 }
 
 // A storage error may carry an HTTP status and a separate application code.
@@ -146,7 +163,7 @@ async function checkCurrent(store:BackupReader,expected:string|null) {
     throw new BackupError("Backup manifest readback mismatch");
   }
 }
-async function checkJournal(store:BackupStore,bytes:Buffer) {
+async function checkJournal(store:BackupReader,bytes:Buffer) {
   if(!(await readManifest(store,PENDING))?.equals(bytes)) throw new BackupError("Backup rotation changed");
 }
 async function put(store:BackupStore,name:string,data:string|Buffer) {
@@ -314,6 +331,34 @@ export async function verifyCurrentBackup<T>(store:BackupReader,restore:(payload
   await checkCurrent(store,expected);
   await requireIdle();
   return result;
+}
+
+// A stopped manual rotation may have no usable previous generation. Inspect
+// the staged archive without acquiring a claim, publishing or retiring anything.
+// Writers must be paused: the repeated reads detect changes but are not a lock.
+export async function inspectPendingBackup(
+  store:BackupReader,expected:Run,restore:(payload:Buffer)=>Promise<unknown>,
+) {
+  const run=requireRun(expected.runId,expected.attempt);
+  const bytes=await readManifest(store,PENDING);
+  if(!bytes) throw new BackupError("Missing pending backup");
+  const {before,after}=unpack(bytes);
+  const next=parseManifest(after);
+  matchRun(next,run);
+  const current=await readManifest(store,LATEST,before===null);
+  const published=current?.equals(Buffer.from(after))===true;
+  if(!published && !(before===null ? current===null : current?.equals(Buffer.from(before)))) {
+    throw new BackupError("Unexpected backup pointer during inspection");
+  }
+  const checkState=async()=>{
+    await checkJournal(store,bytes);
+    await checkCurrent(store,published ? after : before);
+  };
+  const payload=await readPayload(store,next);
+  await checkState();
+  await restore(payload);
+  await checkState();
+  return {interruptedBackupInspected:true,latestAtInspection:published ? "after" : before===null ? "absent" : "before"};
 }
 
 // Explicit recovery only. Never silently substitute an older restore point.

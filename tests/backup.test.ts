@@ -5,7 +5,7 @@ import {mkdir,mkdtemp,readFile,readdir,rmdir,writeFile} from "node:fs/promises";
 import path from "node:path";
 import {tmpdir} from "node:os";
 import { randomBytes } from "node:crypto";
-import { encryptBackup,decryptBackup,uploadBackup,downloadBackup,downloadPreviousBackup,verifyCurrentBackup,restoreTarget,verifyPendingBackup,manualBackupRun,withTemporaryDump,type BackupStore } from "../deploy/backup-files.ts";
+import { encryptBackup,decryptBackup,uploadBackup,downloadBackup,downloadPreviousBackup,verifyCurrentBackup,restoreTarget,verifyPendingBackup,verificationMode,inspectPendingBackup,manualBackupRun,withTemporaryDump,type BackupStore } from "../deploy/backup-files.ts";
 function memoryStore() {
   const files=new Map<string,Buffer>();
   let failPart=false;
@@ -497,4 +497,101 @@ test("restore preflight and pg_restore share a single explicit target",()=>{
   for(const input of ["postgres://localhost/pharma_restore",local+"host,other/db",local+"localhost:0/db",local+"localhost/db%3Dother","postgres://"+"runner%00@localhost/db"]) {
     assert.throws(()=>restoreTarget(input),/Invalid restore target/);
   }
+});
+
+test("incident inspection is explicit, local only and cannot fall through to manual publication",()=>{
+  const args=["--inspect-pending",manual.runId,manual.attempt];
+  const gh={GITHUB_ACTIONS:"true",GITHUB_EVENT_NAME:"workflow_dispatch",GITHUB_RUN_ID:manual.runId,GITHUB_RUN_ATTEMPT:manual.attempt};
+  assert.deepEqual(verificationMode(args,{}),{kind:"inspect",run:manual});
+  assert.deepEqual(verificationMode([],{}),{kind:"current"});
+  assert.deepEqual(verificationMode([],gh),{kind:"publish",run:manual});
+  assert.throws(()=>verificationMode([],{...gh,GITHUB_EVENT_NAME:"schedule"}),/identity/);
+  for(const env of [gh,{CI:"true"}]) assert.throws(()=>verificationMode(args,env),/options/);
+  for(const bad of [["--other","1","2"],args.slice(0,2),[...args,"extra"],[args[0],"01","2"],[args[0],"1","0"]]) {
+    assert.throws(()=>verificationMode(bad,{}),/options|identity/);
+  }
+});
+
+for(const [state,first] of [["absent",true],["before",false],["after",false],["after",true]] as const) {
+  test("interrupted manual archive restores with download alone, pointer "+state+", first "+first,async()=>{
+    const {files,store}=memoryStore();
+    if(!first) await uploadBackup(store,sample());
+    const key=randomBytes(32);
+    await uploadBackup(store,encryptBackup(Buffer.from("staged"),key),manual);
+    const journal=JSON.parse(files.get(pending)!.toString());
+    if(journal.before) files.delete(JSON.parse(journal.before).parts[0]); // previous copy unusable
+    if(state==="after") {
+      files.set(latest,Buffer.from(journal.after));
+      files.set(JSON.parse(journal.after).parts[0].replace("part-000.enc","publishing.json"),Buffer.from("owner"));
+    }
+    const before=new Map([...files].map(([k,v])=>[k,Buffer.from(v)] as const));
+    let restores=0;
+    const result=await inspectPendingBackup({download:store.download},manual,async data=>{
+      restores++;
+      assert.equal(decryptBackup(data,key).toString(),"staged");
+      return {cloudBackupRestored:true};
+    });
+    assert.deepEqual(result,{interruptedBackupInspected:true,latestAtInspection:state});
+    assert.equal(restores,1);
+    await assert.rejects(uploadBackup(store,sample()),/Unresolved/);
+    assert.deepEqual(files,before);
+  });
+}
+
+test("incident inspection refuses mismatches, scheduled archives, partial uploads and failed restores",async()=>{
+  const {files,store}=memoryStore();
+  const reader={download:store.download};
+  const never=async()=>assert.fail("must not restore");
+  await assert.rejects(inspectPendingBackup(reader,manual,never),/manifest/);
+  await uploadBackup(store,sample());
+  await uploadBackup(store,sample(),manual);
+  const journal=JSON.parse(files.get(pending)!.toString());
+  const manifest=JSON.parse(journal.after);
+  for(const expected of [{...manual,runId:"1"},{...manual,attempt:"3"}]) {
+    await assert.rejects(inspectPendingBackup(reader,expected,never),/run and attempt/);
+  }
+  await assert.rejects(inspectPendingBackup(reader,manual,async data=>decryptBackup(data,randomBytes(32))),/authentication/);
+  await assert.rejects(inspectPendingBackup(reader,manual,async()=>{throw new Error("restore failed");}),/restore failed/);
+  assert.equal(files.get(latest)!.toString(),journal.before);
+  const key=manifest.parts[0];
+  files.get(key)![33]^=1;
+  await assert.rejects(inspectPendingBackup(reader,manual,never),/integrity/);
+  files.delete(key);
+  await assert.rejects(inspectPendingBackup(reader,manual,never),/part download/);
+  files.delete(latest);
+  await assert.rejects(inspectPendingBackup(reader,manual,never),/manifest/);
+  files.set(latest,Buffer.from("other"));
+  await assert.rejects(inspectPendingBackup(reader,manual,never),/Unexpected backup pointer/);
+  delete manifest.run;
+  files.set(pending,Buffer.from(JSON.stringify({...journal,after:JSON.stringify(manifest)})));
+  await assert.rejects(inspectPendingBackup(reader,manual,never),/run and attempt/);
+});
+
+for(const name of [pending,latest]) {
+  test("incident inspection rejects changes during download and restore of "+name,async()=>{
+    for(const duringDownload of [true,false]) {
+      const {files,store}=memoryStore();
+      await uploadBackup(store,sample(),manual);
+      const change=()=>files.set(name,Buffer.from("changed"));
+      const reader={download:async(key:string)=>{
+        const response=await store.download(key);
+        if(duringDownload && key.endsWith(".enc")) change();
+        return response;
+      }} as unknown as Pick<BackupStore,"download">;
+      let restores=0;
+      await assert.rejects(inspectPendingBackup(reader,manual,async()=>{
+        restores++;
+        change();
+      }),/rotation changed|manifest readback/);
+      assert.equal(restores,duringDownload ? 0 : 1);
+    }
+  });
+}
+
+test("incident inspection stops on ambiguous missing pointer even for a first generation",async()=>{
+  const {store}=memoryStore();
+  await uploadBackup(store,sample(),manual);
+  const reader={download:async(key:string)=>key===latest
+    ? {data:null,error:{statusCode:"404",status:503}} : store.download(key)} as unknown as Pick<BackupStore,"download">;
+  await assert.rejects(inspectPendingBackup(reader,manual,async()=>assert.fail()),/Cannot read/);
 });

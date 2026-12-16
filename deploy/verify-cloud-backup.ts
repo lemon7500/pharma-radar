@@ -5,17 +5,16 @@ import path from "node:path";
 import postgres from "postgres";
 import {checkRestoredDatabase} from "./restore-check.ts";
 import {createClient} from "@supabase/supabase-js";
-import {BackupError,reportBackupFailure,restoreTarget,withTemporaryDump,verifyCurrentBackup,verifyPendingBackup,decryptBackup,manualBackupRun} from "./backup-files.ts";
+import {BackupError,reportBackupFailure,restoreTarget,withTemporaryDump,verifyCurrentBackup,verifyPendingBackup,decryptBackup,verificationMode,inspectPendingBackup} from "./backup-files.ts";
 
 async function main() {
+  const mode=verificationMode(process.argv.slice(2),process.env);
   const target=restoreTarget(process.env.VERIFY_DATABASE_URL || "");
   if(!["localhost","127.0.0.1"].includes(target.hostname) || target.pathname!=="/pharma_restore") {
     throw new BackupError("Verification requires the disposable local pharma_restore database");
   }
   const client=createClient(process.env.SUPABASE_URL!,process.env.SUPABASE_SERVICE_ROLE_KEY!,{auth:{persistSession:false,autoRefreshToken:false}});
   const store=client.storage.from(process.env.SUPABASE_BACKUPS_BUCKET || "pharma-backups");
-  const run=manualBackupRun(process.env);
-  if(process.env.GITHUB_ACTIONS==="true" && !run) throw new BackupError("Manual backup verification requires a run identity");
   async function restore(payload:Buffer) {
     const dump=decryptBackup(payload,Buffer.from(process.env.BACKUP_ENCRYPTION_KEY || "","hex"));
     return withTemporaryDump(path.resolve(".data/backups"),async file=>{
@@ -44,7 +43,13 @@ async function main() {
      } finally {await db.end();}
     });
   }
-  const result=run ? await verifyPendingBackup(store,run,restore) : await verifyCurrentBackup(store,restore);
+  if(mode.kind==="inspect") {
+    console.log(JSON.stringify(await inspectPendingBackup(store,mode.run,restore)));
+    return;
+  }
+  const result=mode.kind==="publish"
+    ? await verifyPendingBackup(store,mode.run,restore)
+    : await verifyCurrentBackup(store,restore);
   console.log(JSON.stringify(result));
 }
 await main().catch(reportBackupFailure);
