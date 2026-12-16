@@ -12,15 +12,16 @@ export async function adminGet<T>(request: Request, path: string): Promise<T> {
     const url = new URL(request.url);
     throw redirect(`/admin/login?${new URLSearchParams({ return: url.pathname + url.search })}`);
   }
-  if (res.status === 404) throw data({ message: "not_found" }, { status: 404 });
   if (!res.ok) {
-    let detail = `api ${res.status}`;
-    try {
-      detail = ((await res.json()) as { detail?: string }).detail ?? detail;
-    } catch {
-      // not JSON
-    }
-    throw data({ message: detail }, { status: res.status >= 500 ? 503 : res.status });
+    // Router errors are serialized into the document and navigation responses.
+    // Leave upstream details out of both, even if no component displays them.
+    await res.body?.cancel().catch(() => {});
+    throw data({ message: res.status === 404 ? "not_found" : "admin_read_failed" }, { status: res.status >= 500 ? 503 : res.status });
   }
-  return (await res.json()) as T;
+  try {
+    return (await res.json()) as T;
+  } catch (error) {
+    if (request.signal.aborted) throw error;
+    throw data({ message: "admin_read_failed" }, { status: 503 });
+  }
 }

@@ -18,11 +18,21 @@ let deadline: number;
 let refreshAt: string;
 let metaDelayMs = 0;
 let statsUnavailable = false;
+let adminFailure: "unavailable" | "malformed" | null = null;
+let optionsAvailable = false;
 const apiCookies: Array<string | undefined> = [];
 const api = createServer((req, res) => {
   const url = new URL(req.url!, "http://api.local");
   apiCookies.push(req.headers.cookie);
   res.setHeader("Content-Type", "application/json");
+  if (optionsAvailable && url.pathname === "/api/auth/options") {
+    return res.end(JSON.stringify({ password: false, feishu: true }));
+  }
+  if (adminFailure && url.pathname.startsWith("/api/admin/")) {
+    if (adminFailure === "malformed") return res.end("private-upstream-fixture");
+    res.statusCode = 503;
+    return res.end(JSON.stringify({ detail: "private-upstream-fixture" }));
+  }
   if (url.pathname === "/api/site/meta") {
     const respond = () => res.end(JSON.stringify({ changelogVersion: "2026-09-28T12:00" }));
     return metaDelayMs ? setTimeout(respond, metaDelayMs) : respond();
@@ -286,4 +296,47 @@ test("browser protections cover public, sign-in, error and proxied responses", a
     assert.match(res.headers.get("Permissions-Policy") ?? "", /camera=\(\)/);
     await res.text();
   }
+});
+
+test("admin outages keep both error documents and navigation data private and free of upstream detail", async () => {
+  try {
+    for (adminFailure of ["unavailable", "malformed"] as const) {
+      for (const path of ["/admin/runs", "/admin/runs.data?_routes=routes%2Fadmin%2Fruns"]) {
+        const response = await fetch(origin + path, { redirect: "error" });
+        assert.equal(response.status, 503);
+        assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+        assert.equal(response.headers.get("X-Accel-Expires"), "0");
+        const body = await response.text();
+        assert.doesNotMatch(body, /private-upstream-fixture/);
+        if (path === "/admin/runs") {
+          assert.match(body, /重新读取此页/);
+          assert.match(body, /action="\/api\/auth\/logout"/);
+        }
+      }
+    }
+  } finally { adminFailure = null; }
+});
+
+test("unavailable sign-in options offer a fresh GET with the admin destination and no submitted data", async () => {
+  const read = async (query: string) => {
+    const res = await fetch(origin + "/admin/login?" + query, { redirect: "error" });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+    return res.text();
+  };
+  // Retry with the same destination when the options endpoint comes back.
+  const html = await read("return=%2Fadmin%2Fruns&error=wrong&extra=unrelated");
+  assert.match(html, /href="\/admin\/login\?return=%2Fadmin%2Fruns"/);
+  assert.match(html, /action="\/api\/auth\/password"/);
+  assert.match(html, /重新检查登录方式/);
+  assert.doesNotMatch(await read("error=too-many"), /重新检查登录方式/);
+  for (const value of ["/administrator", "/admin/../outside", "/admin/%2e%2e/outside"]) {
+    assert.match(await read("return=" + encodeURIComponent(value)), /href="\/admin\/login\?return=%2Fadmin"/);
+  }
+  optionsAvailable = true;
+  try {
+    const restored = await read("return=%2Fadmin%2Fruns");
+    assert.match(restored, /href="\/api\/auth\/feishu\?return=%2Fadmin%2Fruns"/);
+    assert.doesNotMatch(restored, /重新检查登录方式|type="password"/);
+  } finally { optionsAvailable = false; }
 });
