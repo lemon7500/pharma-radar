@@ -185,6 +185,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   }
   const read = options.read ?? (url => fetchJsonData(source, url));
   let pages = 0, seen = 0, latestCount = 0;
+  let latestHasUnread = false;
   const candidates: Candidate[] = [];
   const fetchPage = async (query: string, cursor: string, alreadyRead = 0) => {
     const url = pageUrl(source, query, cursor);
@@ -193,7 +194,14 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     try {
       data = await read(url);
     } catch (error) {
-      if (latestCount && resume && saved.windows.length && canKeepLatestAfter(error)) {
+      // A completed scan leaves no pending window. Its next scan can still
+      // fail after the first page. Only trust a real continuation of that
+      // same latest query, without a gap in the saved coverage.
+      const active = state.windows[0];
+      const freshContinuation = latestHasUnread && resume && !saved.windows.length && saved.queuedThrough >= from
+        && saved.queuedThrough <= today && query === latestQuery && cursor !== "*"
+        && active && alreadyRead > 0 && alreadyRead < active.hitCount;
+      if (latestCount && resume && (saved.windows.length || freshContinuation) && canKeepLatestAfter(error)) {
         options.onContinuationInterruption?.(standaloneLatest(candidates, latestCount, now));
       }
       throw error;
@@ -228,6 +236,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   const latestQuery = europePmcQuery(String(source.config.url), from, today);
   const latest = await fetchPage(latestQuery, "*");
   latestCount = latest.count;
+  latestHasUnread = latest.count < latest.hitCount && !!latest.next;
   // Reuse this page when it is exactly the start of the pending window.
   if (state.windows[0]?.query === latestQuery && state.windows[0]?.cursor === "*") advance(state.windows[0], latest);
   while (pages < 3 && state.windows.length) {

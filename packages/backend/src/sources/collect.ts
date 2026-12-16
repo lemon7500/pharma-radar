@@ -117,6 +117,8 @@ const DAY_MS = 86_400_000;
 const needsTitle = (title: string) => title.length > 100 || /^(read more|learn more|continue reading|more|阅读全文|阅读更多|查看详情|了解更多)$/i.test(title.trim());
 
 interface PmcProgress {
+  config: SourceRow["config"];
+  enabled: boolean;
   partial: boolean;
   runId: number;
   cursor: SourceRow["cursor"];
@@ -131,6 +133,7 @@ interface PmcProgress {
 async function checkProgress(tx: Tx, sourceId: string, progress: PmcProgress) {
   const [owner] = await tx`SELECT 1 FROM sources
     WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${progress.cursor ? tx.json(progress.cursor as never) : null}
+      AND kind = 'json_list' AND enabled = ${progress.enabled} AND config = ${tx.json(progress.config as never)}
     FOR NO KEY UPDATE`;
   if (!owner || (await tx`SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId}
       AND id > ${progress.runId} LIMIT 1`).length) throw new FetchError("source collection superseded");
@@ -304,7 +307,10 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     }
 
     phase = "入库与排队";
-    if (pmc) progress = { runId: run!.id, cursor: source.cursor, conflicts: 0, created: 0, revised: 0, partial: !!interrupted };
+    if (pmc) progress = {
+      runId: run!.id, cursor: source.cursor, config: source.config, enabled: source.enabled,
+      conflicts: 0, created: 0, revised: 0, partial: !!interrupted,
+    };
     ({ created, revised } = await store(sourceId, candidates, firstImport ? "first-import" : null, progress));
     // Only a complete scan may move the fixed cursor or reset the backoff.
     if (interrupted) {
@@ -344,6 +350,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
         next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 ELSE LEAST(interval_minutes * (fail_count + 2), 360) END),
         updated_at = now()
       WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}
+        AND ${pmc ? sql`kind = 'json_list' AND enabled = ${source.enabled} AND config = ${sql.json(source.config as never)}` : sql`true`}
         AND (NOT ${pmc} OR NOT EXISTS (SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId} AND id > ${run!.id}))`;
     const conflictCount = progress?.conflicts;
     const failedDetail = {

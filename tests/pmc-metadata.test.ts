@@ -101,6 +101,130 @@ async function pendingWindow() {
 const listingPage = (result: Record<string, unknown>[]) => ({ hitCount: result.length, resultList: { result } });
 const timedOut = () => new DOMException("do-not-record-test-value", "TimeoutError");
 
+// A previous scan finished normally. A later scan can have more than one
+// page even though there is no unfinished window in the saved cursor.
+async function completedWindow() {
+  const { sid, id, paper } = await fixture();
+  await sql`UPDATE sources SET interval_minutes=180 WHERE id=${sid}`;
+  const [prev] = await sql`SELECT cursor, last_ok_at FROM sources WHERE id=${sid}`;
+  assert.deepEqual(prev!.cursor.europePmc.windows, []);
+  const make = () => ({ ...paper, id: String(10000000000 + Math.floor(Math.random() * 90000000000)), doi: "10.1234/" + tag() });
+  return { sid, id, paper, prev: prev!, lead: make(), tail: make() };
+}
+
+for (const fault of ["timeout", "HTTP 503"]) for (const ordinal of [2, 3]) {
+  test(`fresh scan after a completed window: ${fault} at request ${ordinal} retains only the newest page once`, async () => {
+    const { sid, id, paper, prev, lead, tail } = await completedWindow();
+    const before = await snapshot(id);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const requests: URL[] = [];
+      const result = await collectSource(sid, { europePmcRead: async url => {
+        requests.push(new URL(url));
+        const n = requests.length;
+        if (n === ordinal) throw fault === "timeout" ? timedOut() : new FetchError("opaque", 503);
+        return { ...listingPage([n === 1 ? lead : tail]), hitCount: 4, nextCursorMark: "p" + n };
+      } });
+      assert.deepEqual(requests.map(u => u.searchParams.get("cursorMark")), ["*", "p1", "p2"].slice(0, ordinal));
+      assert.equal(new Set(requests.map(u => u.searchParams.get("query"))).size, 1);
+      assert.deepEqual([result.status, result.created, result.revised], ["failed", attempt === 1 ? 1 : 0, 0]);
+      const [row] = await sql`SELECT s.cursor, s.last_ok_at, s.fail_count,
+        s.next_fetch_at - s.last_fetch_at = interval '360 minutes' AS backoff, r.new_count, r.detail, r.status
+        FROM sources s JOIN fetch_runs r ON r.source_id=s.id WHERE s.id=${sid} ORDER BY r.id DESC LIMIT 1`;
+      assert.deepEqual([row!.cursor, row!.last_ok_at, row!.fail_count, row!.backoff, row!.status, row!.detail.partialLatest, row!.new_count],
+        [prev.cursor, prev.last_ok_at, attempt, true, "failed", true, result.created]);
+      assert.deepEqual(await snapshot(id), before);
+    }
+    const added = await sql`SELECT id, bibliography->>'doi' AS doi FROM articles WHERE source_id=${sid} AND id<>${id}`;
+    assert.deepEqual(added.map(x => x.doi), [lead.doi]);
+    assert.equal(Number((await snapshot(added[0]!.id)).jobs), 1);
+    // The newest paper has fallen off the page by the next successful scan.
+    assert.equal((await read(sid, paper)).status, "ok");
+    const [ok] = await sql`SELECT fail_count, next_fetch_at-last_fetch_at=interval '180 minutes' AS normal FROM sources WHERE id=${sid}`;
+    assert.deepEqual([ok!.fail_count, ok!.normal], [0, true]);
+    assert.equal((await read(sid, lead)).created, 0);
+    assert.equal(Number((await snapshot(added[0]!.id)).jobs), 1);
+  });
+}
+
+for (const kind of ["latest-timeout", "uninitialized", "gap", "future-boundary", "changed-query", "no-unread", "duplicate", "bad-response"]) {
+  test(`no additive recovery in a fresh scan for ${kind}`, async () => {
+    const { sid, lead, prev } = await completedWindow();
+    const cursor = prev.cursor;
+    if (kind === "uninitialized") delete cursor.europePmc;
+    if (kind === "gap") cursor.europePmc.queuedThrough = "2024-02-01";
+    if (kind === "future-boundary") cursor.europePmc.queuedThrough = "2099-02-01";
+    await sql`UPDATE sources SET cursor=${sql.json(cursor)} WHERE id=${sid}`;
+    if (kind === "changed-query") await sql`UPDATE sources SET config=${sql.json({ ...config, url: config.url.replace("drug", "medicine") })} WHERE id=${sid}`;
+    let calls = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++calls === 1 && kind !== "latest-timeout") {
+        return { ...listingPage([lead]), hitCount: kind === "no-unread" ? 1 : 4, nextCursorMark: "p1" };
+      }
+      if (kind === "duplicate" && calls === 2) return { ...listingPage([lead]), hitCount: 4, nextCursorMark: "p2" };
+      if (kind === "bad-response") return {};
+      throw timedOut();
+    } });
+    assert.deepEqual([result.status, result.created, result.revised], ["failed", 0, 0]);
+    const [state] = await sql`SELECT cursor, last_ok_at, (SELECT count(*) FROM articles WHERE source_id=${sid}) AS articles FROM sources WHERE id=${sid}`;
+    assert.deepEqual([state!.cursor, state!.last_ok_at, Number(state!.articles)], [cursor, prev.last_ok_at, 1]);
+  });
+}
+
+for (const mode of ["latest", "continuation", "completed"]) {
+  test(`a configuration edit during a ${mode} request protects the replacement source`, async () => {
+    const { sid, lead, prev } = await completedWindow();
+    let calls = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++calls === 1 && mode === "continuation") return { ...listingPage([lead]), hitCount: 4, nextCursorMark: "p1" };
+      await sql`UPDATE sources SET config=${sql.json({ ...config, url: config.url.replace("drug", "medicine") })},
+        last_error=NULL, fail_count=0, next_fetch_at=last_ok_at WHERE id=${sid}`;
+      if (mode === "completed") return listingPage([lead]);
+      throw timedOut();
+    } });
+    const [state] = await sql`SELECT cursor, last_ok_at, last_error, fail_count, next_fetch_at,
+      (SELECT count(*) FROM articles WHERE source_id=${sid}) AS articles FROM sources WHERE id=${sid}`;
+    assert.deepEqual([result.status, result.created, result.revised], ["failed", 0, 0]);
+    assert.deepEqual([state!.cursor, state!.last_ok_at, state!.last_error, state!.fail_count, state!.next_fetch_at, Number(state!.articles)],
+      [prev.cursor, prev.last_ok_at, null, 0, prev.last_ok_at, 1]);
+  });
+}
+
+for (const failure of ["timeout", "HTTP 503"]) {
+  test(`a later increase in hits cannot retroactively validate an exhausted first page after ${failure}`, async () => {
+    const { sid, lead, tail, prev } = await completedWindow();
+    let calls = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++calls === 1) return { ...listingPage([lead]), nextCursorMark: "p1" };
+      if (calls === 2) return { ...listingPage([tail]), nextCursorMark: "p2", hitCount: 4 };
+      throw failure === "timeout" ? timedOut() : new FetchError("opaque", 503);
+    } });
+    assert.deepEqual([calls, result.status, result.created, result.revised], [3, "failed", 0, 0]);
+    const [state] = await sql`SELECT cursor, last_ok_at, (SELECT count(*) FROM articles WHERE source_id=${sid}) AS articles FROM sources WHERE id=${sid}`;
+    assert.deepEqual([state!.cursor, state!.last_ok_at, Number(state!.articles)], [prev.cursor, prev.last_ok_at, 1]);
+  });
+}
+
+for (const mode of ["latest", "continuation", "completed"]) {
+  test(`a pause during a ${mode} request takes effect before the next write`, async () => {
+    const { sid, lead, prev } = await completedWindow();
+    let calls = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++calls === 1 && mode === "continuation") return { ...listingPage([lead]), hitCount: 4, nextCursorMark: "p1" };
+      await sql`UPDATE sources SET enabled=false, next_fetch_at=NULL WHERE id=${sid}`;
+      if (mode === "completed") return listingPage([lead]);
+      throw timedOut();
+    } });
+    const [state] = await sql`SELECT cursor, last_ok_at, last_error, fail_count, next_fetch_at, enabled,
+      (SELECT count(*) FROM articles WHERE source_id=${sid}) AS articles FROM sources WHERE id=${sid}`;
+    assert.deepEqual([result.status, result.created, result.revised], ["failed", 0, 0]);
+    assert.deepEqual([state!.cursor, state!.last_ok_at, state!.last_error, state!.fail_count, state!.next_fetch_at, state!.enabled, Number(state!.articles)],
+      [prev.cursor, prev.last_ok_at, null, 0, null, false, 1]);
+    assert.equal((await read(sid, lead)).status, "skipped");
+    const forced = await collectSource(sid, { force: true, europePmcRead: async () => listingPage([lead]) });
+    assert.deepEqual([forced.status, forced.created], ["ok", 1]);
+  });
+}
+
 for (const ordinal of [1, 2]) {
   test(`real deadline at request ${ordinal} records the interrupted step without advancing the cursor`, async t => {
     const { sid, lead, prev } = await pendingWindow();
