@@ -51,6 +51,61 @@ function idle(router: ReturnType<typeof createMemoryRouter>): Promise<void> {
   return new Promise(resolve => { const unsubscribe = router.subscribe(state => { if (state.initialized && state.navigation.state === "idle") { unsubscribe(); resolve(); } }); });
 }
 
+test("library revisit links keep only committed search fields on both topics, including empty results", async () => {
+  for (const focus of ["tcm-natural-products", "ai-pharma"]) {
+    const fields = { focus, q: "研究 A+B", area: "mechanisms", from: "2026-01-02", to: "2026-12-10", view: "selected", sort: "oldest", page: "2" };
+    const path = "/all?" + new URLSearchParams(fields) + "&q=ignored&cursor=old&search=1&utm_medium=test&returnTo=other#private";
+    const html = await renderReaderPage(path, AllPage, { data: { ...pool(fields.q), total: 31, page: 2, pageCount: 2 } });
+    assertLibraryLink(html, "打开检索链接", fields);
+    assert.ok(html.includes('aria-label="复制检索链接"'));
+    assert.ok(html.includes("已提交的关键词"));
+  }
+  const html = await renderReaderPage("/all?q=new", AllPage, { data: pool("new") });
+  assertLibraryLink(html, "打开检索链接", { q: "new" });
+  const empty = await renderReaderPage("/all?q=new&page=3#private", AllPage, { data: { ...pool("new"), page: 3 } });
+  assertLibraryLink(empty, "打开检索链接", { q: "new" });
+});
+
+test("pending requests and out-of-range pages cannot share obsolete results", async () => {
+  const pending = await inFlight("/all?q=old", "/all?q=new", AllPage, { data: pool("old") });
+  const stale = await renderReaderPage("/all?q=old&page=2", AllPage, { data: { ...pool("old"), total: 2, page: 2 } });
+  for (const html of [pending, stale]) {
+    assert.ok(!html.includes("复制检索链接"));
+    assert.ok(!html.includes("打开检索链接"));
+  }
+});
+
+test("topic links reach the right RSS cards without carrying filters or promising a custom feed", async () => {
+  const { default: Topic } = await import("../app/routes/topic.tsx");
+  const agent = await import("../app/routes/agent.tsx");
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: true });
+  try {
+    const load = (path: string) => agent.loader({ request: new Request("https://local.example" + path) } as Parameters<typeof agent.loader>[0]);
+    for (const [slug, category] of [["tcm-natural-products", "tcm"], ["ai-pharma", "ai-pharma"], ["legacy", null]] as const) {
+      const topic = { slug, name: slug, definition: "", total: 0, indexable: false, related: [] };
+      const html = await renderReaderPage("/topics/" + slug + "?area=mechanisms&from=2026-01-01", Topic, {
+        data: { topic, items: [], page: 1, pageCount: 1, filteredTotal: 0, area: "mechanisms" },
+      });
+      const path = "/agent?tab=rss" + (category ? "#rss-" + slug : "");
+      assert.ok(html.includes('href="' + path + '"'), slug);
+      assert.equal(html.includes("订阅近 7 天分类精选"), !!category);
+      if (!category) continue;
+      const output = await renderReaderPage(path, agent.default, await load(path));
+      const card = output.split('id="rss-' + slug + '"')[1]?.split('id="rss-')[0];
+      assert.ok(card?.includes("/feed/category/" + category + ".xml"));
+      assert.ok(card?.includes("/feed/full/category/" + category + ".xml"));
+      assert.ok(card?.includes('href="/topics/' + slug + '"'));
+      assert.ok(output.includes("最近 7 天的精选"));
+    }
+    assert.equal((await load("/agent?tab=invalid")).tab, "mcp");
+    const next = await inFlight("/agent", "/agent?tab=rss", agent.default, await load("/agent"));
+    assert.ok(next.includes('id="rss-ai-pharma"'));
+    const bad = await inFlight("/agent?tab=rss", "/agent?tab=bad", agent.default, await load("/agent?tab=rss"));
+    assert.ok(bad.includes('id="rss-ai-pharma"'));
+  } finally { globalThis.fetch = original; }
+});
+
 test("shareable retries use the loader's scalar and multi-facet normalization while preserving dates, sorting and paging", () => {
   const params = new URLSearchParams("q=%20CAR-T%20&q=ignored&sort=oldest&page=51&from=2026-01-01&to=2026-10-11&view=selected&tab=relevance&search=1&cursor=stale&returnTo=https://outside.example&channel=invalid");
   for (const group of FACET_GROUPS) {
@@ -398,6 +453,7 @@ function assertLibraryLink(html: string, label: string, expected: Record<string,
   assert.ok(href, "Missing link for " + label);
   const url = new URL(href.replaceAll("&amp;", "&"), "http://local");
   assert.equal(url.origin + url.pathname, "http://local/all");
+  assert.equal(url.hash, "");
   assert.deepEqual([...url.searchParams].sort(), Object.entries(expected).sort(), label);
 }
 
