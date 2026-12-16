@@ -85,6 +85,46 @@ function issueIds(content: Record<string, any>): string[] {
   return [...ids];
 }
 
+/** The maintenance script must drop the synthesis before removing its last
+ * evidence of a restricted item. Keep this pure so tests need no deletion. */
+export function pruneReport(content: Record<string, any>, gone: Set<string>): Record<string, any> {
+  let touched = false;
+  const next = { ...content };
+  const pruneEntries = (entries: unknown[], idsOnly = false) => entries.filter(entry => {
+    const id = idsOnly ? entry : (entry as { itemId?: unknown } | null)?.itemId;
+    if (typeof id !== "string" || !gone.has(id)) return true;
+    touched = true;
+    return false;
+  });
+  // Only these arrays hold raw article IDs. Ordinary text or other identifiers
+  // can have exactly the same value and are not evidence of a citation.
+  for (const field of ["highlights", "storyOrder"]) {
+    if (Array.isArray(content[field])) next[field] = pruneEntries(content[field], true);
+  }
+  // Match the reader's singleton compatibility. Preserve the original shape
+  // for unaffected entries, including non-citation metadata.
+  const pruneRefs = (value: unknown) => {
+    if (Array.isArray(value)) {
+      const kept = pruneEntries(value);
+      return kept.length === value.length ? value : kept;
+    }
+    return pruneEntries([value]).length ? value : [];
+  };
+  if ("flashes" in content) next.flashes = pruneRefs(content.flashes);
+  for (const [group, entries] of [["sections", "items"], ["themes", "storyRefs"]] as const) {
+    const pruneGroup = (section: Record<string, unknown>) => {
+      const refs = section?.[entries];
+      const kept = pruneRefs(refs);
+      if (kept === refs) return section;
+      return { ...section, [entries]: kept, summary: null };
+    };
+    const groups = content[group];
+    if (Array.isArray(groups)) next[group] = groups.map(pruneGroup);
+    else if (groups && typeof groups === "object") next[group] = pruneGroup(groups);
+  }
+  return touched ? publicIssue(next, true) : content;
+}
+
 /** Only return each issue's display fields. A restricted flash can invalidate the
  * lead, but never counts as a section item or supplies the fallback headline.
  * An older imported reference with no publication can still supply its title. */

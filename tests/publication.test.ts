@@ -19,7 +19,7 @@ import { updateSource } from "@aihot/backend/admin/sources";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle, republishSource } from "@aihot/backend/publication/publish";
-import { loadReport, reportIndexRows, reportNavigation, v1Daily } from "@aihot/backend/publication/reports";
+import { loadReport, pruneReport, reportIndexRows, reportNavigation, v1Daily } from "@aihot/backend/publication/reports";
 import { computeHotRanking } from "@aihot/backend/events/hot";
 import { latestHotRanking } from "@aihot/backend/events/hot-read";
 import { effectiveWatermark } from "@aihot/backend/publication/v1";
@@ -119,6 +119,120 @@ test("revoking a source's licence takes its articles off every exit", async () =
   assert.ok(!(await get("/api/v1/items?mode=selected")).body.includes(id), "v1 drops the item");
 
   await sql`UPDATE sources SET participation_mode = 'editorial', site_fulltext = true, syndicate_fulltext = true WHERE id = ${SOURCE}`;
+});
+
+test("maintenance drops summaries together with their citations and never alters an unrelated issue", () => {
+  const drop = { itemId: "remove", title: "sensitive" }, keep = { itemId: "stay", title: "safe" };
+  const summary = { title: "sensitive", lead: { title: "sensitive", leadParagraph: "sensitive" }, headline: "sensitive", overview: "sensitive" };
+  const gone = new Set(["remove"]);
+  for (const body of [{ sections: [{ items: [keep, drop] }] }, { flashes: [drop, keep] }, { themes: [{ storyRefs: [keep, drop] }] }]) {
+    const issue = { ...summary, ...body, highlights: ["remove", "stay"], storyOrder: ["stay", "remove"] };
+    const next = pruneReport(issue, gone);
+    assert.doesNotMatch(JSON.stringify(next), /remove|sensitive/);
+    assert.match(JSON.stringify(next), /safe/);
+    assert.deepEqual(next.highlights, ["stay"]);
+    assert.deepEqual(next.storyOrder, ["stay"]);
+    assert.equal(pruneReport(next, gone), next);
+    assert.equal(pruneReport(issue, new Set(["other"])), issue);
+    assert.equal(issue.lead.title, "sensitive");
+  }
+});
+
+test("source pruning honors reference positions without matching text or identifiers", () => {
+  const gone = new Set(["same"]);
+  const safe = { itemId: "other", title: "same", sourceId: "same", extra: ["same"] };
+  const group = { label: "same", items: [safe], summary: "same" };
+  const issue = { title: "same", notes: ["same"], sections: [group], generator: { model: "same" } };
+  assert.equal(pruneReport(issue, gone), issue);
+  const next = pruneReport({ ...issue, themes: [{ heading: "same", summary: "private", storyRefs: [safe, { itemId: "same" }] }] }, gone);
+  assert.deepEqual(next.sections, [group]);
+  assert.deepEqual(next.themes, [{ heading: "same", summary: null, storyRefs: [safe] }]);
+  assert.deepEqual(next.notes, issue.notes);
+  assert.deepEqual(next.generator, issue.generator);
+  assert.equal(next.title, null);
+  assert.equal(pruneReport({ ...issue, highlights: ["same"] }, gone).title, null);
+  assert.equal(pruneReport({ ...issue, storyOrder: ["same"] }, gone).title, null);
+});
+
+test("maintenance clears a synthesis even when the only withdrawn citation is a legacy singleton", () => {
+  const gone = new Set(["withdrawn"]);
+  const drop = { itemId: "withdrawn", title: "removed title" };
+  const keep = { itemId: "visible", title: "public title" };
+  const synthesis = { title: "old title", headline: "old headline", lead: { leadParagraph: "old lead" }, overview: "old overview" };
+  const cleared = { title: null, headline: null, lead: null, overview: null };
+  const entries = (value: unknown) => Array.isArray(value) ? value : value == null ? [] : [value];
+  for (const [groups, refs] of [["sections", "items"], ["themes", "storyRefs"]] as const) {
+    for (const singleGroup of [true, false]) {
+      for (const singleRef of [true, false]) {
+        const group = { heading: "stable", summary: "old summary", [refs]: singleRef ? drop : [drop] };
+        const issue = { ...synthesis, [groups]: singleGroup ? group : [group], flashes: [keep] };
+        const before = structuredClone(issue);
+        const next = pruneReport(issue, gone);
+        const remaining = entries(next[groups]);
+        assert.equal(remaining.length, 1);
+        assert.deepEqual({ ...remaining[0], [refs]: entries(remaining[0][refs]) }, { heading: "stable", summary: null, [refs]: [] });
+        assert.deepEqual({ ...next, [groups]: [] }, { ...cleared, [groups]: [], flashes: [keep] });
+        assert.deepEqual(issue, before);
+        assert.equal(pruneReport(next, gone), next);
+      }
+    }
+  }
+  const issue = { ...synthesis, sections: [{ items: [keep], summary: "safe summary" }], flashes: drop };
+  const before = structuredClone(issue);
+  const next = pruneReport(issue, gone);
+  assert.deepEqual({ ...next, flashes: entries(next.flashes) }, { ...cleared, sections: before.sections, flashes: [] });
+  assert.deepEqual(issue, before);
+  assert.equal(pruneReport(next, gone), next);
+});
+
+test("maintenance prunes all mixed citation forms without reordering surviving references or editing unrelated groups", () => {
+  const gone = new Set(["removed-a", "removed-b"]);
+  const a = { itemId: "removed-a" }, b = { itemId: "removed-b" };
+  const first = { itemId: "z", sourceId: "removed-a" }, last = { itemId: "a", title: "removed-b" };
+  const issue = {
+    title: "old", headline: "old", lead: { title: "old" }, overview: "old",
+    sections: [
+      { items: [first, a, a, last], summary: "old" },
+      { items: first, summary: "untouched" },
+      { items: [b, last, first], summary: "old" },
+    ],
+    themes: { heading: "stable", storyRefs: [last, b, first, a], summary: "old" },
+    flashes: [first, b, last, a],
+    highlights: ["z", "removed-a", "a"], storyOrder: ["a", "removed-b", "z"],
+    notes: ["removed-a"],
+  };
+  const before = structuredClone(issue);
+  const next = pruneReport(issue, gone);
+  assert.deepEqual({ ...next, themes: Array.isArray(next.themes) ? next.themes : [next.themes] }, {
+    title: null, headline: null, lead: null, overview: null,
+    sections: [
+      { items: [first, last], summary: null },
+      before.sections[1],
+      { items: [last, first], summary: null },
+    ],
+    themes: [{ heading: "stable", storyRefs: [last, first], summary: null }],
+    flashes: [first, last], highlights: ["z", "a"], storyOrder: ["a", "z"], notes: ["removed-a"],
+  });
+  assert.deepEqual(issue, before);
+  assert.equal(pruneReport(next, gone), next);
+});
+
+test("maintenance never coerces non-string IDs or treats ordinary text as a singleton citation", () => {
+  const gone = new Set(["42", "same"]);
+  const issue = {
+    title: "same", lead: { title: "same" }, overview: "same", headline: "same",
+    sections: { summary: "same", items: { itemId: 42, title: "same" } },
+    themes: [{ storyRefs: [null, "same", { id: "same" }, { itemId: ["same"] }], summary: "same" }],
+    flashes: { sourceId: "same", storyId: "same", title: "same" },
+    highlights: [42, null, { itemId: "same" }], storyOrder: [false, ["same"]],
+  };
+  const before = structuredClone(issue);
+  assert.equal(pruneReport(issue, gone), issue);
+  assert.deepEqual(issue, before);
+  const mixed = { ...issue, highlights: [...issue.highlights, "same"] };
+  const next = pruneReport(mixed, gone);
+  assert.deepEqual(next, { ...before, title: null, lead: null, overview: null, headline: null });
+  assert.equal(pruneReport(next, gone), next);
 });
 
 test("deep links outside the daily index hydrate the entire default month only", () => {
