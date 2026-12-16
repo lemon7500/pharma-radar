@@ -1,4 +1,5 @@
 import { SITE } from "@aihot/industry/site";
+import { allowsFeedbackForwarding } from "@aihot/contracts/feedback";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Form, useRevalidator, useSearchParams } from "react-router";
 import type { Route } from "./+types/feedback";
@@ -119,7 +120,7 @@ function FeedbackCard({ f, draft, changeDraft }: {
         {f.from_source > 1 && <Badge tone="info" title="同一来源（IP 与浏览器家族的不可逆标识）">同来源 {f.from_source} 条</Badge>}
         {f.banned && <Badge tone="bad">来源已封禁</Badge>}
         {f.erased && <Badge tone="muted">资料已删除</Badge>}
-        {!f.erased && !f.forwarded_at && f.status === "new" && (
+        {allowsFeedbackForwarding() && !f.erased && !f.forwarded_at && f.status === "new" && (
           <Badge tone="warn" title={f.forward_error && f.forward_error !== "pending" ? `还没有转发到内部飞书群：${f.forward_error}` : "还没有转发到内部飞书群"}>未转发</Badge>
         )}
       </div>
@@ -129,7 +130,7 @@ function FeedbackCard({ f, draft, changeDraft }: {
           <img src={`${base}/screenshot`} alt="反馈截图" loading="lazy" className="max-h-48 rounded-control ring-1 ring-line" />
         </a>
       )}
-      {f.screenshot === "feishu" && <p className="mt-2 text-[12.5px] text-ink-4">截图已随反馈转到内部飞书群。</p>}
+      {f.screenshot === "feishu" && <p className="mt-2 text-[12.5px] text-ink-4">{f.forwarded_at ? "截图已随反馈转到内部飞书群。" : "截图已上传至飞书，尚未确认消息送达。"}</p>}
       {f.screenshot === "gone" && <p className="mt-2 text-[12.5px] text-ink-4">截图未能转到飞书，已删除。</p>}
       <div className="mt-3 grid gap-2 sm:grid-cols-[180px_1fr_auto] sm:items-start">
         <Select
@@ -223,7 +224,9 @@ export default function FeedbackAdmin({ loaderData }: Route.ComponentProps) {
   const { run } = useAdminAction();
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   return (
-    <AdminPage title="反馈" subtitle="查看提交者反馈，记录处理进度与回复结果；确认生产环境已修复后再标记解决。">
+    <AdminPage title="反馈" subtitle={allowsFeedbackForwarding()
+      ? "查看提交者反馈，记录处理进度与回复结果；确认生产环境已修复后再标记解决。"
+      : "新反馈仅在本站后台处理。请记录回复结果，确认线上问题已修复后再标记解决。"}>
       <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <FilterChips
           param="status"

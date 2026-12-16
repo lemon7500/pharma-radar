@@ -25,6 +25,8 @@ export const SITE = {
    * 已经有人接入后就不要再改。
    */
   mcpPrefix: "pharma_radar",
+  /** 隐私说明第 2 节。反馈和附件仅在本站后台处理，运维告警开关不改变此设置。 */
+  allowFeedbackForwarding: false,
   /** 对外联系邮箱（选填）：使用规则、llms.txt、响应头里会写。 */
   contactEmail: "Lemon7500@163.com" as string | null,
   /** 页脚的一行小字（选填）。 */
