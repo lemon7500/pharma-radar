@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { copyForButton } from "../lib/copy-for-button";
 import { IconCheck, IconCopy } from "./icons";
 
 type CopyProps = { text: string; label?: string; className?: string };
@@ -9,6 +10,7 @@ export function CopyButton(props: CopyProps) {
 
 function CopyAction({ text, label = "复制", className = "" }: CopyProps) {
   const [status, setStatus] = useState<"idle" | "copying" | "copied" | "failed">("idle");
+  const pending = useRef(false);
   const copied = status === "copied";
   const caption = copied ? "已复制" : status === "failed" ? "请手动复制" : label;
   useEffect(() => {
@@ -19,30 +21,18 @@ function CopyAction({ text, label = "复制", className = "" }: CopyProps) {
   return (
     <button
       type="button"
-      disabled={status === "copying"}
+      aria-disabled={status === "copying" || undefined}
       onClick={async (event) => {
+        // Native disabled blurs the button before the clipboard promise settles.
+        if (pending.current) return;
+        pending.current = true;
         const button = event.currentTarget;
         setStatus("copying");
         try {
-          await navigator.clipboard.writeText(text);
-          setStatus("copied");
-        } catch {
-          if (!button.isConnected) return;
-          const ta = document.createElement("textarea");
-          ta.value = text;
-          ta.readOnly = true;
-          ta.className = "fixed left-0 top-0 opacity-0";
-          const focused = document.activeElement;
-          try {
-            document.body.appendChild(ta);
-            ta.select();
-            setStatus(document.execCommand("copy") ? "copied" : "failed");
-          } catch {
-            setStatus("failed");
-          } finally {
-            ta.remove();
-            if (focused instanceof HTMLElement && focused !== document.body) focused.focus({ preventScroll: true });
-          }
+          const ok = await copyForButton(button, text);
+          if (button.isConnected) setStatus(ok ? "copied" : "failed");
+        } finally {
+          pending.current = false;
         }
       }}
       className={`inline-flex h-7 shrink-0 items-center whitespace-nowrap gap-1 rounded-mark border border-line bg-surface px-2 text-[12px] transition-colors ${copied ? "text-ok" : "text-ink-3 hover:border-line-strong hover:text-ink"} ${className}`}
