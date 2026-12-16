@@ -3,9 +3,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useEntrance } from "../lib/hydration";
 import type { Route } from "./+types/all";
 import type { PoolResponse } from "@aihot/contracts/site";
-import { libraryBusyHref, librarySearchFields, librarySearchScope, safeLibraryRetryHref } from "../lib/library-search";
+import { libraryBusyHref, librarySearchFields, librarySearchHref, librarySearchScope, safeLibraryRetryHref } from "../lib/library-search";
 import { loadOr404, queryString } from "../lib/api.server";
-import { pageMeta } from "../lib/seo";
+import { pageMeta, siteUrl } from "../lib/seo";
+import { CopyButton } from "../components/CodeBlock";
 import { SearchField, hrefWith, useReaderNavigation } from "../features/feed/Filters";
 import { Pagination } from "../features/feed/DayList";
 import { ResearchList } from "../features/research/ResearchRecord";
@@ -53,13 +54,29 @@ export default function AllPage() {
   const focusSearch = (initialDocument || action !== "POP") && new URLSearchParams(search).get("search") === "1";
   const { params, loading } = useReaderNavigation("/all");
   const stalePage = !data.items.length && data.total > 0 && data.page > data.pageCount;
+  // Match the loader's allowlist. Never share the draft, tracking parameters or a pending navigation.
+  const committed = new URLSearchParams(search);
+  if (!data.total) committed.delete("page");
+  const revisit = loading || stalePage ? null : librarySearchHref(committed);
   const keep = librarySearchScope(params);
   const filters = loading ? librarySearchFields(params) : data.filters;
   const pageHref = (p: number) => { const sp = new URLSearchParams(search); sp.delete("cursor"); sp.delete("search"); p > 1 ? sp.set("page",String(p)) : sp.delete("page"); return "/all" + (sp.size ? "?" + sp : ""); };
   const page = useLibraryHeight(loading);
   return <div className="library-page" ref={page} style={loading ? { overflowAnchor: "none" } : undefined}>
     <header className="reader-page-header"><div><h1>资料库</h1><p>按研究环节、专题、证据与发表日期组合检索</p></div><SearchField variant="bar" defaultValue={data.filters.q || ""} keep={keep} autoFocus={focusSearch} /></header>
-    <div className="library-layout"><aside className="library-filter-panel"><FacetFilters /><details className="library-date-panel" open><summary>发表日期</summary><PublicationRange /></details></aside><div className="library-results">
+    <div className="library-layout"><aside className="library-filter-panel"><FacetFilters /><details className="library-date-panel" open><summary>发表日期</summary><PublicationRange /></details>
+      <details className="mb-3 border-t border-line text-[13px]">
+        <summary className="min-h-11 cursor-pointer py-3 font-semibold">保存检索链接</summary>
+        {revisit ? <>
+          <p className="text-ink-3">链接包含已提交的关键词、筛选条件、排序和页码。没有结果时从第 1 页重新检索。分享前请检查。再次打开时，结果可能更新。</p>
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <CopyButton text={siteUrl() + revisit} label="复制检索链接" className="min-h-11" />
+            <a href={revisit} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-11 items-center text-accent underline">打开检索链接 ↗</a>
+          </div>
+          <p className="text-ink-3">也可以右键或长按链接复制，或打开后加入浏览器书签。</p>
+        </> : <p role="status">{loading ? "检索结果更新后即可复制。" : "请返回第 1 页再保存链接。"}</p>}
+      </details>
+    </aside><div className="library-results">
     <div className="library-toolbar"><span aria-live="polite">{data.filters.q && <>“{data.filters.q}” · </>}找到 <strong className="num">{data.total >= 2000 ? "2000+" : data.total}</strong> 条资料</span><nav aria-label="结果排序">
       <Link to={hrefWith("/all",params,{sort:null,tab:null})} aria-current={filters.sort !== "oldest" && filters.tab !== "relevance" ? "true" : undefined}>发表最新</Link>
       <Link to={hrefWith("/all",params,{sort:"oldest",tab:null})} aria-current={filters.sort === "oldest" ? "true" : undefined}>发表最早</Link>

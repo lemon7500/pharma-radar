@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { Link, useLoaderData, useNavigate, useSearchParams } from "react-router";
+import type { ReactNode } from "react";
+import { Link, useLoaderData, useNavigate, useNavigation } from "react-router";
 import type { Route } from "./+types/agent";
 import { SITE, withSubject } from "@aihot/industry/site";
 import { FEATURES } from "@aihot/industry/features";
@@ -127,19 +127,20 @@ function CategorySubscriptions({ base }: { base: string }) {
           if (!category) return null;
           const name = CATEGORY_LABELS[category];
           return (
-            <div key={key} className="card p-4">
+            <div key={key} id={`rss-${key}`} tabIndex={-1} className="card scroll-mt-24 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h4 className="text-[15px] font-semibold text-ink">{name}分类精选</h4>
                 <Link to={`/topics/${key}`} className="inline-flex items-center gap-1 text-accent hover:underline">
                   查看{label}专题 <IconChevronRight size={14} />
                 </Link>
               </div>
+              <p className="mt-2 text-[13px] text-ink-3">仅订阅本分类近 7 天的精选，最多 50 条。专题的筛选条件不会带入订阅。</p>
               {[["摘要", "/feed/category/"], ["全文", "/feed/full/category/"]].map(([kind, path]) => {
                 const url = `${base}${path}${category}.xml`;
                 return (
                   <div key={kind} className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
                     <code className="min-w-0 flex-1 basis-64 select-all [overflow-wrap:anywhere] font-mono text-[12.5px] text-ink-3">{url}</code>
-                    <CopyButton text={url} label={`复制${name}${kind}地址`} className="!text-ink-3" />
+                    <CopyButton text={url} label={`复制${name}${kind}地址`} className="min-h-11 !text-ink-3" />
                   </div>
                 );
               })}
@@ -252,15 +253,13 @@ function ApiTab({ base }: { base: string }) {
 }
 
 export default function AgentPage() {
-  const { tab: initialTab, healthy, base } = useLoaderData<typeof loader>();
-  const [params] = useSearchParams();
+  const { tab: current, healthy, base } = useLoaderData<typeof loader>();
   const navigate = useNavigate();
-  const [tab, setTab] = useState<TabKey>(initialTab);
-
-  useEffect(() => setTab((params.get("tab") as TabKey) || "mcp"), [params]);
+  const next = useNavigation().location;
+  const pending = next?.pathname === "/agent" ? new URLSearchParams(next.search).get("tab") || "mcp" : null;
+  const tab = TABS.find(t => t.key === pending)?.key ?? current;
 
   const select = (key: TabKey) => {
-    setTab(key);
     navigate(key === "mcp" ? "/agent" : `/agent?tab=${key}`, { replace: true, preventScrollReset: true });
   };
 
