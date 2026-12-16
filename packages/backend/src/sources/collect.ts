@@ -11,7 +11,7 @@ import { fetchRss } from "./rss.ts";
 import { allowed, fetchDetail, fetchWebList, type DetailNeed } from "./web-list.ts";
 import { unsupportedConfig } from "./config-keys.ts";
 import { fetchJsonList, isEuropePmcSource } from "./json-list.ts";
-import { fetchEuropePmc } from "./europe-pmc.ts";
+import { canKeepLatestAfter, fetchEuropePmc } from "./europe-pmc.ts";
 import { outsidePharmacy } from "../research/profile.ts";
 import { fetchXSearch, planXShards, readXSearch, shardHandle, shardQuery, SHARDABLE_SQL, tweetToCandidate, type XBacklog, type XRead } from "./x.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
@@ -220,12 +220,12 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
               SELECT source_id = ${sourceId} AS "sameSource", url, bibliography->>'doi' AS doi, bibliography->>'pmid' AS pmid
               FROM articles WHERE url IN ${sql(urls)}`;
           },
-          onContinuationTimeout: rows => { recovered = rows; },
+          onContinuationInterruption: rows => { recovered = rows; },
         });
         candidates = result.candidates; nextCursor.europePmc = result.cursor; detail = result.detail;
       } catch (error) {
         if (!recovered.length || firstImport || source.config.detail || source.config.itemUrlPrefixRewrite
-          || !(error instanceof Error) || error.name !== "TimeoutError") throw error;
+          || !canKeepLatestAfter(error)) throw error;
         candidates = recovered;
         interrupted = error;
       }

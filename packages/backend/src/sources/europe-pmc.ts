@@ -151,6 +151,13 @@ function standaloneLatest(rows: Candidate[], count: number, now: number): Candid
   });
 }
 
+// A saved-window outage may outlast a paper's stay on the newest page.
+// The response status must come from the HTTP adapter, never from error text.
+export function canKeepLatestAfter(error: unknown): error is Error {
+  if (error instanceof FetchError) return error.status === 503;
+  return error instanceof Error && error.name === "TimeoutError";
+}
+
 /** Three requests at most: newest page first, then saved fixed-date windows. The caller
  * commits the proposed cursor only after all candidates have been stored successfully.
  * Failed pages throw without altering source.cursor; partial inserts are safe to replay.
@@ -161,7 +168,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   onRequest?: (ordinal: number) => void;
   readOwners?: ReadOwners;
   /** Strictly additive recovery. No cursor or raw response crosses this boundary. */
-  onContinuationTimeout?: (rows: Candidate[]) => void;
+  onContinuationInterruption?: (rows: Candidate[]) => void;
 } = {}): Promise<{ candidates: Candidate[]; cursor: EuropePmcCursor; detail: Record<string, unknown> }> {
   const now = options.now ?? Date.now(), today = day(now), from = day(now - 7 * 86_400_000);
   const queryKey = europePmcQuery(String(source.config.url), "DATE_FROM", "DATE_TO");
@@ -186,8 +193,8 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     try {
       data = await read(url);
     } catch (error) {
-      if (latestCount && resume && saved.windows.length && error instanceof Error && error.name === "TimeoutError") {
-        options.onContinuationTimeout?.(standaloneLatest(candidates, latestCount, now));
+      if (latestCount && resume && saved.windows.length && canKeepLatestAfter(error)) {
+        options.onContinuationInterruption?.(standaloneLatest(candidates, latestCount, now));
       }
       throw error;
     }

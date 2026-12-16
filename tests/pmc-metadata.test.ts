@@ -8,7 +8,8 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { collectSource } from "@aihot/backend/sources/collect";
 import { fetchEuropePmc } from "@aihot/backend/sources/europe-pmc";
-import type { SourceRow } from "@aihot/backend/sources/types";
+import { fetchJsonData } from "@aihot/backend/sources/json-list";
+import { FetchError, type SourceRow } from "@aihot/backend/sources/types";
 import { publishArticle } from "@aihot/backend/publication/publish";
 import { loadItemDetail, exportMarkdown } from "@aihot/backend/publication/detail";
 import { loadPool } from "@aihot/backend/publication/pool";
@@ -137,20 +138,53 @@ for (const ordinal of [1, 2]) {
   });
 }
 
-for (const ordinal of [2, 3]) {
-  test(`timeout at request ${ordinal} retains a displaced complete first-page paper only once`, async () => {
+test("a real HTTP 503 on the saved window leaves a failed receipt and only the complete newest paper", async t => {
+  const { sid, lead, prev } = await pendingWindow();
+  const server = createServer((_req, res) => {
+    res.writeHead(503);
+    res.end("private error text");
+  });
+  const previous = runtime.allowPrivateNetworkFetch;
+  t.after(async () => {
+    runtime.allowPrivateNetworkFetch = previous;
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  runtime.allowPrivateNetworkFetch = true;
+  let calls = 0;
+  const run = await collectSource(sid, { europePmcRead: async () => {
+    if (++calls === 1) return listingPage([lead]);
+    return fetchJsonData(listing, `http://127.0.0.1:${address.port}/?query=private-fixture`);
+  } });
+  const expected = "Europe PMC · 第 2 次请求（固定窗口）· HTTP 503";
+  assert.deepEqual([calls, run.status, run.error, run.created, run.revised], [2, "failed", expected, 1, 0]);
+  const failed = await sql`SELECT s.last_error, r.error, s.cursor, s.last_ok_at, s.fail_count,
+    r.new_count, r.detail FROM sources s JOIN fetch_runs r ON r.source_id=s.id
+    WHERE s.id=${sid} AND r.status='failed'`;
+  assert.equal(failed.length, 1);
+  const row = failed[0]!;
+  assert.deepEqual([row.last_error, row.error, row.cursor, row.last_ok_at, row.fail_count, row.new_count, row.detail],
+    [expected, expected, prev.cursor, prev.last_ok_at, 1, 1, { partialLatest: true }]);
+});
+
+for (const fault of ["timeout", "HTTP 503"]) for (const ordinal of [2, 3]) {
+  test(`${fault} at request ${ordinal} retains a displaced complete first-page paper only once`, async () => {
     const { sid, id, update, lead, tail, prev } = await pendingWindow();
     const before = await snapshot(id);
     for (let i = 1; i <= 3; i++) {
       let n = 0;
       const result = await collectSource(sid, { europePmcRead: async () => {
-        if (++n === ordinal) throw timedOut();
+        if (++n === ordinal) throw fault === "timeout" ? timedOut() : new FetchError("private error text", 503);
         if (n === 1) return listingPage([lead, { ...update, title: "Should not replace an existing record" }]);
         return { ...listingPage([tail]), hitCount: 6, nextCursorMark: "p4" };
       } });
       assert.equal(n, ordinal);
       assert.deepEqual([result.status, result.created, result.revised], ["failed", i === 1 ? 1 : 0, 0]);
-      assert.equal(result.error, `Europe PMC · 第 ${ordinal} 次请求（固定窗口）· 请求超时`);
+      const reason = fault === "timeout" ? "请求超时" : "HTTP 503";
+      assert.equal(result.error, `Europe PMC · 第 ${ordinal} 次请求（固定窗口）· ${reason}`);
       const [row] = await sql`SELECT cursor, last_ok_at, fail_count, next_fetch_at-last_fetch_at=interval '360 minutes' AS backoff,
         (SELECT new_count FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1) AS added FROM sources WHERE id=${sid}`;
       assert.deepEqual([row!.cursor, row!.last_ok_at, row!.fail_count, row!.backoff, row!.added],
@@ -164,6 +198,26 @@ for (const ordinal of [2, 3]) {
     assert.deepEqual([recovered.status, recovered.created], ["ok", 1]);
     assert.equal((await read(sid, lead)).created, 0);
     assert.equal(Number((await snapshot(kept!.id)).jobs), 1);
+  });
+}
+
+for (const [reason, failure] of [
+  ["a status-like message", new Error("HTTP 503")],
+  ["an untyped status", Object.assign(new Error("unavailable"), { status: 503 })],
+  ["rate limiting", new FetchError("busy", 429)],
+  ["a different server failure", new FetchError("bad gateway", 502)],
+] as const) {
+  test(`no partial article after ${reason} during continuation`, async () => {
+    const { sid, lead, prev } = await pendingWindow();
+    let calls = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++calls === 1) return listingPage([lead]);
+      throw failure;
+    } });
+    assert.deepEqual([calls, result.status, result.created, result.revised], [2, "failed", 0, 0]);
+    const [state] = await sql`SELECT cursor, last_ok_at FROM sources WHERE id=${sid}`;
+    assert.deepEqual([state!.cursor, state!.last_ok_at], [prev.cursor, prev.last_ok_at]);
+    assert.equal((await sql`SELECT id FROM articles WHERE source_id=${sid} AND bibliography->>'doi'=${lead.doi}`).length, 0);
   });
 }
 
