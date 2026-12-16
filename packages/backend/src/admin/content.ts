@@ -9,6 +9,7 @@ import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { queueProcessing } from "../jobs/content.ts";
 import { normalizeUrl } from "../lib/url.ts";
 import { publishArticle } from "../publication/publish.ts";
+import { editorPublicationClock, sourcePublicationClock, type EditorClockRow } from "./publication-clock.ts";
 
 import { computeHotRanking } from "../events/hot.ts";
 import { mergeStoryInto } from "../events/merge.ts";
@@ -51,13 +52,16 @@ export async function searchContent(q: string) {
 }
 
 export async function contentChain(id: string) {
-  const [article] = await sql`
-    SELECT a.id, a.source_id, a.url, a.identity_key, a.title, a.author, a.language, a.published_at, a.published_at_claim, a.discovered_at,
+  const [stored] = await sql`
+    SELECT a.id, a.source_id, a.url, a.identity_key, a.title, a.author, a.language, a.published_at, a.discovered_at,
+           (a.published_at_claim IS NOT NULL AND a.published_at IS NULL) AS has_rejected_publication_time,
+           a.raw->'publicationTime' AS source_publication_time,
            a.timeline_at, a.backfill, a.body_status, a.revision, a.processing_state, a.processing_error, a.grouped_at, length(a.body_text) AS body_chars,
            a.bibliography, a.research_profile, a.research_support, a.research_enriched_at, a.research_retry_at, a.research_processing_version, a.research_material_fingerprint, a.research_validation, a.research_material_kind, a.canonical_article_id, coalesce(a.research_abstract,a.body_text,a.excerpt) AS research_material, a.research_source_url,
            s.name AS source_name, s.kind AS source_kind, s.tier, s.participation_mode, s.site_fulltext, s.syndicate_fulltext
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${id}`;
-  if (!article) return null;
+  if (!stored) return null;
+  const { source_publication_time, ...article } = stored;
   const [discoveries, revisions, analyses, publication, override, ledger, membership, decisions, deliveries, history] = await Promise.all([
     sql`SELECT source_id, via, source_url, discovered_at FROM article_discoveries WHERE article_id = ${id} ORDER BY discovered_at`,
     sql`SELECT revision, title, content_hash, created_at FROM article_revisions WHERE article_id = ${id} ORDER BY revision DESC LIMIT 10`,
@@ -67,7 +71,11 @@ export async function contentChain(id: string) {
              (SELECT coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'status', r.status, 'service', r.service, 'model', r.model, 'cost', r.cost, 'at', r.created_at) ORDER BY r.id), '[]'::jsonb)
                 FROM receipts r WHERE r.id = ANY(an.receipt_ids)) AS receipts
       FROM analyses an WHERE an.article_id = ${id} ORDER BY an.created_at DESC LIMIT 10`,
-    sql`SELECT * FROM publications WHERE article_id = ${id}`,
+    sql<(EditorClockRow & Record<string, unknown>)[]>`
+      SELECT p.*, s.participation_mode AS source_mode, p.research->'bibliography'->>'publishedDate' AS publication_date,
+             a.raw->'publicationTime' AS source_publication_time
+      FROM publications p LEFT JOIN sources s ON s.id = p.source_id JOIN articles a ON a.id = p.article_id
+      WHERE p.article_id = ${id}`,
     sql`SELECT fields, visibility, reason, version, updated_by, updated_at FROM editorial_overrides WHERE article_id = ${id}`,
     sql`SELECT seq, op, visible_at, changed_at FROM selected_ledger WHERE article_id = ${id} ORDER BY seq DESC LIMIT 10`,
     sql`
@@ -77,7 +85,14 @@ export async function contentChain(id: string) {
     sql`SELECT target_key, dedupe_key, status, attempts, response, created_at, sent_at FROM deliveries WHERE subject_id = ${id} ORDER BY created_at DESC`,
     sql`SELECT created_at, actor, action, reason, before, after FROM audit_log WHERE subject = ${`content:${id}`} ORDER BY created_at DESC LIMIT 20`,
   ]);
-  return { article, discoveries, revisions, analyses, publication: publication[0] ?? null, override: override[0] ?? null, ledger, membership, decisions, deliveries, history };
+  const now = new Date();
+  const sourceTime = sourcePublicationClock(article.published_at, source_publication_time, now);
+  const published = publication[0];
+  const readerTime = published ? editorPublicationClock(published, now) : null;
+  // Only return the original publication fields. Keep raw supplier clock values inside this read.
+  const { source_mode: _mode, source_publication_time: _proof, publication_date: _day, ...projection } = published ?? {};
+  return { article, sourceTime, readerTime, discoveries, revisions, analyses,
+    publication: published ? projection : null, override: override[0] ?? null, ledger, membership, decisions, deliveries, history };
 }
 
 

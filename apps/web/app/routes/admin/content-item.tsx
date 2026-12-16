@@ -2,6 +2,7 @@ import { SITE } from "@aihot/industry/site";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { CATEGORY_KEYS, CATEGORY_LABELS } from "@aihot/contracts/taxonomy";
+import { publicationLabel, type PublicationTime } from "@aihot/contracts/publication-time";
 import type { Route } from "./+types/content-item";
 import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
@@ -17,6 +18,8 @@ interface Chain {
   revisions: Row[];
   analyses: Row[];
   publication: Row | null;
+  sourceTime: PublicationTime;
+  readerTime: PublicationTime | null;
   override: { fields: Record<string, unknown>; visibility: string | null; reason: string | null; version: number; updated_by: string; updated_at: string } | null;
   ledger: Row[];
   membership: Row[];
@@ -87,7 +90,7 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
           <Link className="hover:text-accent" to={`/admin/sources/${encodeURIComponent(a.source_id)}`}>{a.source_name}</Link>
           <span>·</span>
           <a className="max-w-[420px] truncate hover:text-accent" href={a.url} target="_blank" rel="noreferrer">{a.url}</a>
-          {p?.visibility !== "withdrawn" && p && (
+          {p && c.readerTime && (
             <>
               <span>·</span>
               <a className="text-accent" href={`/items/${a.id}`} target="_blank" rel="noreferrer">公开页</a>
@@ -134,7 +137,11 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
                 ))}
               </ul>
               <div className="mt-1.5 text-[12px] text-ink-4">
-                原文时间 {a.published_at ? bj(a.published_at, true) : "未知"}{a.published_at_claim && !a.published_at ? `（声称 ${a.published_at_claim}，未采信）` : ""} · 时间轴 {bj(a.timeline_at, true)}
+                <div>信源记录 · {c.sourceTime ? publicationLabel(c.sourceTime) : "待核对"}{a.has_rejected_publication_time ? "（来源时间未采信）" : ""}</div>
+                <div>读者页 · {c.readerTime ? publicationLabel(c.readerTime) : c.readerTime === null ? "暂无公开页" : "待核对"}</div>
+                {c.sourceTime?.date && c.readerTime?.date && c.sourceTime.date !== c.readerTime.date && (
+                  <div className="text-ink-2">两个发表日期不同，请对照原文与书目修正记录。</div>
+                )}
               </div>
             </Step>
             <Step title="正文与修订" meta={`第 ${a.revision} 版 · 正文 ${a.body_status} · ${a.body_chars ?? 0} 字符`}>
