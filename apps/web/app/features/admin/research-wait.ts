@@ -1,4 +1,4 @@
-import type { ResearchWait } from "@aihot/contracts/research-wait";
+import type { BackfillHistory, ResearchWait } from "@aihot/contracts/research-wait";
 
 type Counts = { total: number; waiting: number; retrying: number; breakdown?: ResearchWait };
 const count = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0;
@@ -42,4 +42,25 @@ export function backfillLabel(job?: {
     return "等待原因待核对";
   }
   return "任务已结束";
+}
+
+export function backfillSummary(h?: BackfillHistory) {
+  if (!h) return null;
+  const outcomes = [
+    ["优先处理论文或事件", h.priority],
+    ["未启用或已暂停", h.disabled],
+    ["等待模型额度或已有请求结果", h.deferred],
+    ["已结束，记录了处理或失败", h.worked],
+    ["已结束，未记录处理或失败", h.empty],
+    ["尚无结束记录", h.running],
+    ["任务失败", h.failed],
+    ["已跳过", h.skipped],
+    ["待核对", h.unverified],
+  ] as const;
+  if (![h.runs, h.processedItems, h.failedItems, ...outcomes.map(([, n]) => n)].every(count) ||
+      outcomes.reduce((sum, [, n]) => sum + n, 0) !== h.runs) return null;
+  const items = h.processedItems + h.failedItems;
+  if (!Number.isSafeInteger(items) || items < h.worked || items > 20 * h.worked + 19 * h.deferred) return null;
+  return { runs: h.runs, outcomes: outcomes.filter(([, n]) => n > 0),
+    processed: h.processedItems, failed: h.failedItems };
 }
