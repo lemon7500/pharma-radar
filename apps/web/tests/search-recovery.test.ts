@@ -8,7 +8,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import "react-dom";
 import "react/jsx-runtime";
-import { createMemoryRouter, MemoryRouter, Outlet, RouterProvider } from "react-router";
+import { createMemoryRouter, MemoryRouter, Outlet, RouterProvider, useLoaderData } from "react-router";
 import { transformSync } from "rolldown/utils";
 import { FACET_GROUPS } from "@aihot/contracts/research";
 import type { PoolResponse } from "@aihot/contracts/site";
@@ -39,6 +39,7 @@ const hooks = registerHooks({
 after(() => hooks.deregister());
 const { loader, default: AllPage, SearchBusy } = await import("../app/routes/all.tsx");
 const { PageLoadError, currentPageRetryHref, restoreRetryAnchor, timelineRetryHash } = await import("../app/components/ui/PageLoadError.tsx");
+const { default: FeedbackAdmin } = await import("../app/routes/admin/feedback.tsx");
 const { ErrorBoundary } = await import("../app/root.tsx");
 
 const pool = (q: string): PoolResponse => ({
@@ -760,4 +761,35 @@ test("admin access errors distinguish sign-in, rate limits and unavailable pages
   const reader = await failedPage("/administrator", 503);
   assert.match(reader, /保存在当前浏览器的收藏/);
   assert.doesNotMatch(reader, /退出登录/);
+});
+
+test("feedback search submits the active status and query without paging or internal notes", async () => {
+  const data = {
+    page: 2, bans: [], counts: { new: 51 },
+    rows: [{ id: 31, status: "new", content: "示例", note: "内部记录", erased: false,
+      created_at: "2026-12-17T10:00:00Z", updated_at: "2026-12-17T10:00:00Z" }],
+  };
+  function Page() {
+    return createElement(FeedbackAdmin, { loaderData: useLoaderData() } as Parameters<typeof FeedbackAdmin>[0]);
+  }
+  const router = createMemoryRouter([{ path: "/admin/feedback", Component: Page, loader: () => data }], {
+    initialEntries: ["/admin/feedback?status=new&q=A%2BB&page=2"],
+  });
+  try {
+    await idle(router);
+    const html = render(router);
+    const search = html.match(/<form\b[^>]*role="search"[\s\S]*?<\/form>/)?.[0];
+    assert.ok(search);
+    assert.match(search, /method="get"/);
+    assert.match(search, /name="status"[^>]*value="new"/);
+    assert.match(search, /name="q"[^>]*value="A\+B"/);
+    assert.match(search, /<button[^>]*type="submit"/);
+    assert.doesNotMatch(search, /name="page"|内部记录/);
+    assert.match(html, /aria-label="处理备注 #31/);
+    assert.match(html, /aria-label="处理状态 #31"/);
+    await router.navigate("/admin/feedback");
+    const plain = render(router).match(/<form\b[^>]*role="search"[\s\S]*?<\/form>/)?.[0];
+    assert.ok(plain);
+    assert.doesNotMatch(plain, /name="status"|A\+B/);
+  } finally { router.dispose(); }
 });

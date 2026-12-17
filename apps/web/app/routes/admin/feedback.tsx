@@ -109,13 +109,13 @@ function FeedbackCard({ f, draft, changeDraft }: {
   const version = new Date(f.updated_at).toISOString();
   const closeDialog = useCallback(() => setDialog(null), []);
   return (
-    <article className="rounded-panel bg-surface p-4 ring-1 ring-line">
+    <article className="wrap-anywhere rounded-panel bg-surface p-4 ring-1 ring-line">
       <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-ink-3">
         <span className="num font-medium text-ink-2">#{f.id}</span>
         <Badge tone={TONE[f.status] ?? "muted"}>{FEEDBACK_STATUS[f.status] ?? f.status}</Badge>
         <Time at={f.created_at} />
         {f.email && <a className="text-accent" href={`mailto:${f.email}`}>{f.email}</a>}
-        {f.page_url && <a className="max-w-[320px] truncate hover:text-accent" href={f.page_url} target="_blank" rel="noreferrer">{f.page_url}</a>}
+        {f.page_url && <a className="min-w-0 max-w-[320px] truncate hover:text-accent" href={f.page_url} target="_blank" rel="noreferrer">{f.page_url}</a>}
         {f.from_source > 1 && <Badge tone="info" title="同一来源（IP 与浏览器家族的不可逆标识）">同来源 {f.from_source} 条</Badge>}
         {f.banned && <Badge tone="bad">来源已封禁</Badge>}
         {f.erased && <Badge tone="muted">资料已删除</Badge>}
@@ -125,23 +125,23 @@ function FeedbackCard({ f, draft, changeDraft }: {
       </div>
       <p className="mt-2.5 whitespace-pre-wrap text-[14px] leading-relaxed text-ink">{f.content}</p>
       {f.screenshot === "local" && (
-        <a href={`${base}/screenshot`} target="_blank" rel="noreferrer" className="mt-2 inline-block">
+        <a href={`${base}/screenshot`} target="_blank" rel="noreferrer" className="mt-2 inline-block max-w-full">
           <img src={`${base}/screenshot`} alt="反馈截图" loading="lazy" className="max-h-48 rounded-control ring-1 ring-line" />
         </a>
       )}
       {f.screenshot === "feishu" && <p className="mt-2 text-[12.5px] text-ink-4">截图已随反馈转到内部飞书群。</p>}
       {f.screenshot === "gone" && <p className="mt-2 text-[12.5px] text-ink-4">截图未能转到飞书，已删除。</p>}
-      <div className="mt-3 grid gap-2 sm:grid-cols-[180px_1fr_auto] sm:items-start">
+      <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-[144px_minmax(0,1fr)_auto] md:items-start">
         <Select
-          aria-label="处理状态"
+          aria-label={`处理状态 #${f.id}`}
           value={f.status}
           disabled={!!pending}
           onChange={(e) => run("PATCH", base, { status: e.target.value, version }, { label: "status", success: "状态已更新" })}
         >
           {Object.entries(FEEDBACK_STATUS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </Select>
-        <Textarea rows={1} className="!min-h-[38px]" placeholder="处理备注（仅内部可见）" value={note} onChange={(e) => setDraft(e.target.value === original ? null : { value: e.target.value, original: draft?.original ?? original })} />
-        <div className="flex gap-1.5">
+        <Textarea rows={1} aria-label={`处理备注 #${f.id}（仅内部可见）`} className="min-h-11! min-w-0" placeholder="处理备注（仅内部可见）" value={note} onChange={(e) => setDraft(e.target.value === original ? null : { value: e.target.value, original: draft?.original ?? original })} />
+        <div className="flex flex-wrap gap-1.5">
           <Button size="md" disabled={!!pending || conflict || note === original} busy={pending === "note"} onClick={() => run("PATCH", base, { note: note || null, version }, { label: "note", success: "备注已保存" })}>
             保存备注
           </Button>
@@ -224,14 +224,16 @@ export default function FeedbackAdmin({ loaderData }: Route.ComponentProps) {
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   return (
     <AdminPage title="反馈" subtitle="查看提交者反馈，记录处理进度与回复结果；确认生产环境已修复后再标记解决。">
-      <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+      <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between [&_a]:min-h-11">
         <FilterChips
           param="status"
           options={[{ value: "", label: "全部", count: total }, ...Object.entries(FEEDBACK_STATUS).map(([k, v]) => ({ value: k, label: v, count: counts[k] ?? 0 }))]}
         />
-        <Form method="get" className="w-full max-w-xs">
+        <Form method="get" role="search" className="flex w-full max-w-xs items-center gap-2">
           {sp.get("status") && <input type="hidden" name="status" value={sp.get("status")!} />}
-          <Input name="q" defaultValue={sp.get("q") ?? ""} placeholder="搜索内容、邮箱、页面" aria-label="搜索反馈" />
+          {/* Only reset the field when navigating to different filters. Revalidation keeps unsent text. */}
+          <Input key={sp.toString()} name="q" className="min-w-0" defaultValue={sp.get("q") ?? ""} placeholder="搜索内容、邮箱、页面" aria-label="搜索反馈" />
+          <Button type="submit">搜索</Button>
         </Form>
       </div>
       {offPage.length > 0 && (
@@ -246,10 +248,10 @@ export default function FeedbackAdmin({ loaderData }: Route.ComponentProps) {
           return <FeedbackCard key={`${f.id}-${f.erased}`} f={f} draft={draft?.erased === f.erased ? draft : undefined} changeDraft={changeDraft} />;
         }) : <Card><Empty>没有符合条件的反馈</Empty></Card>}
       </div>
-      <Pager page={page} hasMore={rows.length === 50} />
+      <div className="[&_a]:min-h-11"><Pager page={page} hasMore={rows.length === 50} /></div>
       {bans.length > 0 && (
         <Card className="mt-8" title="已封禁的来源">
-          <ul className="space-y-2 text-[13px]">
+          <ul className="wrap-anywhere space-y-2 text-[13px]">
             {bans.map((b) => (
               <li key={b.source_hash} className="flex flex-wrap items-center justify-between gap-2">
                 <span>
