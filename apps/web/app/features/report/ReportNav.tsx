@@ -1,7 +1,8 @@
 // Moving between reports: the archive column on desktop, a tab row and recent-issue chips on phones.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import type { ReportNavigationEntry, ReportKind } from "@aihot/contracts/site";
+import { loadDailyMonth, type MonthChange, type MonthUpdates } from "./archive-month";
 import { PillTabs } from "../../components/ui/Tabs";
 import { IconChevronRight } from "../../components/icons";
 import { KINDS, KIND_LABEL, KIND_PATH, archiveGroups, archiveMark, chipLabel, reportPath } from "./format";
@@ -11,8 +12,15 @@ function KindSwitch({ kind }: { kind: ReportKind }) {
   return <PillTabs fill layoutId="report-kind" label="切换日报、周报、月报" active={kind} items={KINDS.map((k) => ({ key: k, label: KIND_LABEL[k], to: KIND_PATH[k] }))} />;
 }
 
-/** Desktop archive column: every issue of this kind, grouped, the current one highlighted. */
-export function ReportArchive({ kind, index, current }: { kind: ReportKind; index: ReportNavigationEntry[]; current: string | null }) {
+interface MonthProps {
+  updates: MonthUpdates;
+  onMonth: (id: string, change: MonthChange) => void;
+}
+
+/** All issues of this kind, grouped with the current issue highlighted. */
+export function ReportArchive({ kind, index, current, updates, onMonth }: MonthProps & {
+  kind: ReportKind; index: ReportNavigationEntry[]; current: string | null;
+}) {
   const groups = archiveGroups(kind, index);
   const openId = groups.find((g) => g.entries.some((e) => e.key === current))?.id ?? groups[0]?.id;
   return (
@@ -23,7 +31,7 @@ export function ReportArchive({ kind, index, current }: { kind: ReportKind; inde
       <div className="border-b border-line-strong pb-2 pl-1 text-[11.5px] font-semibold tracking-[0.3em] text-ink">往期</div>
       <nav aria-label={`${KIND_LABEL[kind]}历史`} className="scrollbar-thin -mr-3 flex-1 overflow-y-auto pb-6 pr-3">
         {groups.map((g) => (
-          <ArchiveGroup key={g.id} g={g} kind={kind} current={current} initiallyOpen={g.id === openId} />
+          <ArchiveGroup key={`${kind}-${current}-${g.id}`} updates={updates} onMonth={onMonth} g={g} kind={kind} current={current} initiallyOpen={g.id === openId} />
         ))}
       </nav>
       {kind === "daily" && (
@@ -35,32 +43,60 @@ export function ReportArchive({ kind, index, current }: { kind: ReportKind; inde
   );
 }
 
-/** Closed daily months keep only keys; titles load when opened, and the full archive is SSR. */
-function ArchiveGroup({ g, kind, current, initiallyOpen }: {
+/** The initial month is server-rendered. Every explicit daily expansion gets a fresh snapshot. */
+function ArchiveGroup({ g, kind, current, initiallyOpen, updates, onMonth }: MonthProps & {
   g: ReturnType<typeof archiveGroups>[number]; kind: ReportKind; current: string | null; initiallyOpen: boolean;
 }) {
   const [open, setOpen] = useState(initiallyOpen);
-  useEffect(() => setOpen(initiallyOpen), [initiallyOpen]);
-  const [loaded, setLoaded] = useState<ReportNavigationEntry[] | null>(null);
-  useEffect(() => {
-    if (!open || loaded || kind !== "daily" || !g.entries.some((e) => e.title === undefined)) return;
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+  const result = updates[g.id];
+  const entries = result?.entries ?? g.entries;
+
+  async function refresh() {
+    request.current?.abort();
     const controller = new AbortController();
-    fetch(`/api/site/reports/daily/months/${g.id}`, { signal: controller.signal })
-      .then((r) => r.ok ? r.json() : null)
-      .then((data: { items: ReportNavigationEntry[] } | null) => { if (data && !controller.signal.aborted) setLoaded(data.items); })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [open, kind, g.id, loaded]);
-  const entries = loaded ?? g.entries;
+    request.current = controller;
+    onMonth(g.id, "loading");
+    try {
+      const items = await loadDailyMonth(g.id, controller.signal);
+      if (!controller.signal.aborted) onMonth(g.id, items);
+    } catch {
+      if (!controller.signal.aborted) onMonth(g.id, "failed");
+    }
+  }
+
+  function toggle(next: boolean) {
+    if (next === open) return;
+    setOpen(next);
+    if (kind !== "daily") return;
+    if (next) void refresh();
+    else {
+      request.current?.abort();
+      if (result?.status === "loading") onMonth(g.id, "cancelled");
+    }
+  }
+
   const mark = (key: string) => archiveMark(kind, key);
   return (
-    <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)} className="disclosure group/month border-b border-line">
+    <details open={open} onToggle={(event) => toggle(event.currentTarget.open)} className="disclosure group/month border-b border-line">
       <summary className="flex h-11 items-center gap-1.5 pl-1 pr-1.5 text-[13px] text-ink transition-colors hover:text-accent">
         <IconChevronRight size={14} className="text-ink-4 transition-transform duration-200 group-open/month:rotate-90" />
         <span className="flex-1 font-semibold">{g.label}</span>
-        <span className="num text-[11.5px] text-ink-4">{g.entries.length}</span>
+        <span className="num text-[11.5px] text-ink-4">{entries.length}</span>
       </summary>
-      {(kind !== "daily" || open) && <ul className="space-y-0.5 pb-3">
+      {open && result?.status === "loading" && <p role="status" className="p-2 text-[13px] text-ink-3">正在更新本月日报…</p>}
+      {open && result?.status === "failed" && (
+        <div className="px-2 pb-2 text-[13px]">
+          <p role="status">本月日报更新失败。</p>
+          <button type="button" className="min-h-11 font-medium text-accent" onClick={(event) => {
+            event.currentTarget.closest("details")?.querySelector("summary")?.focus();
+            void refresh();
+          }}>重新加载</button>
+        </div>
+      )}
+      {open && result?.status === "ready" && !entries.length && <p role="status" className="p-2 text-[13px] text-ink-3">本月暂无日报。</p>}
+      {(kind !== "daily" || open) && entries.length > 0 && <ul className="space-y-0.5 pb-3">
         {entries.map((e) => {
           const on = e.key === current;
           return (

@@ -4,7 +4,7 @@ import { Link } from "react-router";
 import type { Route } from "./+types/source";
 import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
-import { scheduleNote, sourceIssue, sourceTime, sourceTimes } from "../../features/admin/source-health";
+import { pmcRunSummary, scheduleNote, sourceIssue, sourceTime, sourceTimes } from "../../features/admin/source-health";
 import { bj, duration, num } from "../../features/admin/format";
 import { HEALTH_LABEL, KIND_LABEL, MODE_LABEL, TIER_LABEL, VISIBILITY_LABEL } from "../../features/admin/labels";
 import { AdminPage, Badge, Button, Card, DataTable, Dot, Empty, Field, healthTone, Input, Json, KV, ReasonDialog, Select, Stat, Textarea, Time } from "../../features/admin/ui";
@@ -38,6 +38,7 @@ interface Source {
 /** X runs: pages read, and older stretches still to read (backlog) or given up (dropped). */
 interface RunDetail {
   provider?:string; truncated?:boolean; latestHitCount?:number; outsidePharmacy?:number;
+  partialLatest?: boolean;
   pendingWindows?:Array<{from:string;to:string;read:number;hitCount:number}>;
   pages?: number;
   backlog?: number;
@@ -63,7 +64,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   return {
     ...data,
     source: { ...data.source, last_error: sourceIssue(data.source.last_error) },
-    runs: data.runs.map((r) => ({ ...r, error: sourceIssue(r.error) })),
+    runs: data.runs.map(({ detail, ...r }) => ({
+      ...r,
+      error: sourceIssue(r.error),
+      summary: pmcRunSummary({ ...r, detail }),
+      dropped: !!detail?.dropped,
+      backlog: typeof detail?.backlog === "number" && Number.isSafeInteger(detail.backlog) && detail.backlog > 0 ? detail.backlog : 0,
+    })),
   };
 }
 
@@ -297,14 +304,20 @@ export default function SourceDetail({ loaderData }: Route.ComponentProps) {
                 {
                   key: "st",
                   label: "结果",
-                  render: (r) => (
-                    <span className="inline-flex min-w-[150px] flex-wrap gap-1">
-                      <Badge tone={r.status === "ok" ? "ok" : r.status === "failed" ? "bad" : "muted"}>{r.status}</Badge>
-                      {r.error && <span className="w-full text-[12px] text-hot">{r.error}</span>}
-                      {r.detail?.provider === "europe-pmc" && <Badge tone={r.detail.truncated ? "warn" : "ok"} title={r.detail.pendingWindows?.map(w=>`${w.from}—${w.to} 已读 ${w.read}/${w.hitCount}`).join("；")}>{r.detail.pages} 页 · {r.detail.truncated ? "窗口待续读" : "窗口已读完"}</Badge>}{!!r.detail?.dropped && <Badge tone="bad" title="有一段更早的帖子没能读完，其中的内容可能漏采">可能漏采</Badge>}
-                      {!r.detail?.dropped && !!r.detail?.backlog && <Badge tone="warn" title="帖子多于一轮能读的页数，余下的在后面几轮接着读">续读 {r.detail.backlog} 段</Badge>}
-                    </span>
-                  ),
+                  render: (r) => {
+                    const { summary } = r;
+                    return (
+                      <span className="inline-flex min-w-[150px] flex-wrap gap-1">
+                        <Badge tone={r.status === "ok" ? "ok" : r.status === "failed" ? "bad" : "muted"}>{r.status}</Badge>
+                        {r.error && <span className="w-full text-[12px] text-hot">{r.error}</span>}
+                        {summary && (r.status === "failed"
+                          ? <span className="w-full whitespace-normal text-[12px] text-ink-2">{summary.text}</span>
+                          : <Badge tone={summary.tone} title={summary.title}>{summary.text}</Badge>)}
+                        {r.dropped && <Badge tone="bad" title="有一段更早的帖子没能读完，其中的内容可能漏采">可能漏采</Badge>}
+                        {!r.dropped && r.backlog > 0 && <Badge tone="warn" title="帖子多于一轮能读的页数，余下的在后面几轮接着读">续读 {r.backlog} 段</Badge>}
+                      </span>
+                    );
+                  },
                 },
                 { key: "n", label: "发现/新增", align: "right", render: (r) => `${r.found_count ?? "—"}/${r.new_count ?? "—"}` },
                 { key: "ms", label: "耗时", align: "right", render: (r) => duration(r.started_at, r.finished_at) },

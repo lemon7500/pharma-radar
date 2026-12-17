@@ -7,7 +7,7 @@ import { createServer, request as httpRequest } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createRequestListener } from "@react-router/node";
-import { isApiOwned, resolveRedirect } from "@aihot/contracts/http-policy";
+import { isApiOwned, REPORT_CACHE_CONTROL, resolveRedirect } from "@aihot/contracts/http-policy";
 import { securityHeaders } from "@aihot/contracts/security-headers";
 
 const PORT = Number(process.env.WEB_PORT || process.env.PORT || 3000);
@@ -98,6 +98,10 @@ function pageCache(req: import("node:http").IncomingMessage, res: import("node:h
     if (!publicRead || status !== 200 || res.hasHeader("Set-Cookie") || !cc || /(?:private|no-store)/i.test(cc)) {
       res.removeHeader("Expires");
       res.setHeader("Cache-Control", "private, no-store");
+      res.setHeader("X-Accel-Expires", "0");
+    } else if (cc === REPORT_CACHE_CONTROL) {
+      // Preserve the route policy for both report HTML and single-fetch data.
+      res.removeHeader("Expires");
       res.setHeader("X-Accel-Expires", "0");
     } else {
       const now = new Date();

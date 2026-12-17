@@ -6,10 +6,23 @@ import type { Route } from "./+types/runs";
 import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
 import { budgetClock, budgetTiming, type ModelBudget } from "../../features/admin/budget";
+import { HEALTH_LABEL } from "../../features/admin/labels";
+import type { BackfillHistory, ResearchWait } from "@aihot/contracts/research-wait";
+import { backfillLabel, backfillSummary, waitSummary } from "../../features/admin/research-wait";
+import type { SourceFetch } from "@aihot/contracts/source-fetch";
+import { cleanFetch, fetchLabel } from "../../features/admin/source-fetch";
+import { scheduleNote, sourceIssue, sourceTime, sourceTimes } from "../../features/admin/source-health";
 import { ago, bj, duration, num } from "../../features/admin/format";
-import { AdminPage, Badge, Button, Card, DataTable, Dot, Empty, Field, Json, ReasonDialog, Select, Stat, Time } from "../../features/admin/ui";
+import { AdminPage, Badge, Button, Card, DataTable, Dot, Empty, Field, healthTone, Json, ReasonDialog, Select, Stat, Time } from "../../features/admin/ui";
 
 type Row = Record<string, any>;
+interface SourceRow {
+  id: string; name: string; health: string; fail_count: number;
+  last_fetch_at: string | null; last_ok_at: string | null; next_fetch_at: string | null; last_error: string | null;
+  latestFetch?: SourceFetch | null;
+  attention?: boolean; stale?: boolean; overdue?: boolean;
+}
+
 interface Runs {
   publicationLatency:{
     waiting:{count:number;recentCount:number;historicalOrUnknownCount:number;oldestDiscoveredAt:string|null;oldestWaitMinutes:number|null};
@@ -18,14 +31,15 @@ interface Runs {
   };
   deferredEvents:Array<{queue:string;reason:string;service:string|null;n:number;next:string;oldest:string}>;
   modelBudget: ModelBudget;
-  research:{rejected:number;rejectedFields:Array<{reason:string;count:number}>;processingVersion:string;total:number;ready:number;insufficient:number;waiting:number;retrying:number;attempted:number;database_bytes:string;requests:number;cost:string|null;paused:boolean;pauseReason:string|null};
+  research:{breakdown?:ResearchWait;history?:BackfillHistory;rejected:number;rejectedFields:Array<{reason:string;count:number}>;processingVersion:string;total:number;ready:number;insufficient:number;waiting:number;retrying:number;attempted:number;database_bytes:string|number;requests:number;cost:string|null;paused:boolean;pauseReason:string|null};
   checkedAt: string;
   processes: Array<{ role: string; pid: number; host: string; release: string; startedAt: string; at: string; alive: boolean; mode?:string; status?:string }>;
   jobs: Row[];
   timeline: Row[];
   queues: Array<{ name: string; state: string; n: number; oldest: string }>;
   failedJobs: Row[];
-  lagging: Row[];
+  lagging: SourceRow[];
+  sourceChecks?: { total: number; attention: number; rows: SourceRow[] };
   receipts: { counts: Record<string, number>; unknownTotal?: number; issues: Row[] };
   deliveries: Row[];
   errors: Row[];
@@ -36,7 +50,18 @@ interface Runs {
 
 
 export async function loader({ request }: Route.LoaderArgs) {
-  return adminGet<Runs>(request, "/api/admin/runs");
+  const runs = await adminGet<Runs>(request, "/api/admin/runs");
+  // Older API versions sent the original message in lagging. Filter before serialization.
+  const safe = (s: SourceRow) => ({
+    id: s.id, name: s.name, health: s.health, fail_count: s.fail_count,
+    last_fetch_at: s.last_fetch_at, last_ok_at: s.last_ok_at, next_fetch_at: s.next_fetch_at,
+    attention: s.attention, stale: s.stale, overdue: s.overdue,
+    last_error: sourceIssue(s.last_error, true), latestFetch: cleanFetch(s.latestFetch),
+  });
+  return {
+    ...runs, lagging: runs.lagging.map(safe),
+    sourceChecks: runs.sourceChecks && { ...runs.sourceChecks, rows: runs.sourceChecks.rows.map(safe) },
+  };
 }
 
 export const meta: Route.MetaFunction = () => [{ title: `运行 · ${SITE.name} 后台` }];
@@ -51,6 +76,170 @@ function attemptTime(value?: string | null) {
   const time = value ? Date.parse(value) : NaN;
   if (!Number.isFinite(time)) return "未记录";
   return new Date(time + 8 * 3600_000).toISOString().slice(0, 23).replace("T", " ");
+}
+
+function SourceChecks({ checks, lagging }: { checks: Runs["sourceChecks"]; lagging: SourceRow[] }) {
+  const rows = checks?.rows ?? lagging;
+  return (
+    <Card title="信源采集" right={<Link className="text-accent" to="/admin/sources">全部信源</Link>} pad={false}>
+      <div className="border-b border-line px-4 py-3 text-[12.5px] leading-relaxed text-ink-3">
+        {checks ? (
+          <p className="mb-1 font-semibold text-ink">
+            信源状态需关注 {checks.attention} / {checks.total}
+            {checks.total > rows.length && ` · 仅列出前 ${rows.length} 个，需关注的排在前面`}
+          </p>
+        ) : <p>当前仅有部分异常记录，请到信源页逐项核对。</p>}
+        <p>这里列出已启用的 RSS、网页列表、JSON 和 X 信源。实际采集范围取决于任务配置，批次结束不代表每个信源都已更新。</p>
+        <p>每个信源只显示最近开始的抓取。命中数是筛选前的候选数，新增数是新入库的资料数。分析和公开进度另计。</p>
+        <p>{scheduleNote}</p>
+      </div>
+      {!rows.length ? <Empty>{checks ? "当前范围内没有启用的信源" : "暂无异常记录"}</Empty> : (
+        <ul className="divide-y divide-line">
+          {rows.map(s => {
+            const run = s.latestFetch;
+            const showWarning = s.attention !== false && s.health === "ok";
+            const notes = [
+              !s.last_fetch_at ? "信源尚未记录尝试时间" : !s.last_ok_at ? "暂无成功记录" : s.stale ? "长期未成功" : "",
+              !s.next_fetch_at ? "未设置调度时间" : s.overdue ? "超过调度时间 30 分钟" : "",
+            ].filter(Boolean).join(" · ");
+            return (
+              <li key={s.id} className="grid items-center gap-3 px-4 py-3 text-[13px] sm:grid-cols-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Link className="font-semibold break-all text-ink hover:text-accent" to={`/admin/sources/${encodeURIComponent(s.id)}`}>{s.name}</Link>
+                    <Badge tone={showWarning ? "warn" : healthTone(s.health)}>信源{showWarning ? "需关注" : HEALTH_LABEL[s.health] ?? "未检查"}</Badge>
+                    {s.fail_count > 0 && <span>连续失败 {s.fail_count} 次</span>}
+                  </div>
+                  <p className="mt-1 break-words text-ink">{fetchLabel(run)}</p>
+                  {run?.startedAt && <p className="mt-1 text-[12px] text-ink-3">
+                    {run.finishedAt ? "结束" : "开始"} {sourceTime(run.finishedAt ?? run.startedAt)}
+                  </p>}
+                  {s.last_error && <p className="mt-1 break-words text-ink-2">信源最近记录 · {s.last_error}</p>}
+                  {notes && <p className="mt-1 text-[12px] text-ink-3">{notes}</p>}
+                </div>
+                <dl className="grid gap-1">
+                  {sourceTimes({ ...s, enabled: true }).map(([label, value]) => (
+                    <div key={label} className="flex flex-wrap justify-between gap-x-2">
+                      <dt className="text-ink-3">{label}</dt>
+                      <dd className="num">{value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+function ResearchWaitPanel({ research, last }: { research: Runs["research"]; last?: Row }) {
+  const summary = waitSummary(research);
+  const history = backfillSummary(research.history);
+  return (
+    <section className="mt-4 border-t border-line pt-4 text-[13px]" aria-label="研究整理等待明细">
+      <p className="text-ink-2">最近一次旧稿任务{last && <>（{bj(last.started_at, true)} 开始）</>} · {backfillLabel(last)}</p>
+      {!history ? (
+        <p className="mt-2 text-ink-3">近 24 小时旧稿任务统计待核对。</p>
+      ) : history.runs === 0 ? (
+        <p className="mt-2 text-ink-3">近 24 小时没有旧稿任务的开始记录。请核对采集批次和剩余执行时间。</p>
+      ) : (
+        <details className="mt-2">
+          <summary className="cursor-pointer py-3 font-medium">近 24 小时旧稿任务共 {num(history.runs)} 次，查看执行情况</summary>
+          <p className="text-ink-3">按开始时间统计，每次任务只计一类。尚未进入回填步骤的采集批次不计入。</p>
+          <dl className="my-2 grid gap-x-8 gap-y-1 sm:grid-cols-2">
+            {history.outcomes.map(([name, value]) => (
+              <div key={name} className="flex justify-between gap-2">
+                <dt>{name}</dt><dd className="num shrink-0">{num(value)} 次</dd>
+              </div>
+            ))}
+          </dl>
+          <p>可核实的任务共记录处理 {num(history.processed)} 篇次，失败 {num(history.failed)} 篇次。</p>
+          <p className="mt-1 text-ink-3">含等待前已完成的工作。重复整理分别计数，模型请求、已占名额和新公开资料另计。</p>
+        </details>
+      )}
+      {!summary ? (
+        <p className="mt-2 text-ink-3">暂无可核对的等待明细。待整理和待重试可能重叠，请勿相加。</p>
+      ) : (
+        <>
+          <h3 className="mt-4 font-semibold">待整理或重试共 {num(summary.unique)} 篇</h3>
+          <p className="mt-1">仅待整理 {num(summary.onlyWaiting)} · 两者均有 {num(summary.both)} · 仅待重试 {num(summary.onlyRetry)}</p>
+          <p className="mt-1 text-ink-3">全部待重试中，已到期 {num(summary.due)} 篇，未到期 {num(summary.later)} 篇。到期后仍需满足其他条件。</p>
+          <details className="mt-2">
+            <summary className="cursor-pointer py-3 font-medium">查看旧稿筛选条件</summary>
+            <p className="text-ink-3">以上 {num(summary.unique)} 篇按首个未满足的条件分列，每篇只计一次。等待重试时间一栏仅统计通过前两项的资料。</p>
+            <dl className="my-2 grid gap-x-8 gap-y-1 sm:grid-cols-2">
+              {summary.gates.map(([name, value]) => (
+                <div key={name} className="flex justify-between gap-2">
+                  <dt>{name}</dt><dd className="num">{num(value)}</dd>
+                </div>
+              ))}
+            </dl>
+            <p>此外还有 {num(summary.routine)} 篇因缺少材料指纹、尚未检查或距上次检查超过 7 天，符合复查条件。</p>
+            <p className="mt-2 text-ink-3">这里显示当前筛选条件。实际执行还受暂停设置、优先任务、模型额度、每日上限和批次时限影响。</p>
+          </details>
+        </>
+      )}
+    </section>
+  );
+}
+
+type BatchWindow = {
+  from: string; checkedAt: string; skipped: number; unmatched: number; truncated: boolean;
+  batches: Array<{
+    admittedAt: string; endedAt: string | null; ok: number; waits: number;
+    retention: boolean; state: "ordered" | "missing" | "failed" | "running" | "uncertain";
+  }>;
+};
+
+const labels = { ordered: "顺序相符", missing: "记录未齐", failed: "阶段失败", running: "尚未结束", uncertain: "需核对" };
+
+function BatchRows({ data }: { data: BatchWindow }) {
+  if (data.truncated) return <p role="status">记录过多，无法核对完整区间。请查看任务时间线。</p>;
+  return <>
+    <p className="mb-2 text-[13px]" role="status">
+      北京时间 {bj(data.from, true)} 至 {bj(data.checkedAt, true)} · 准入记录 {data.batches.length} 条 · 跳过 {data.skipped} 次
+      {data.unmatched > 0 && <strong> · 另有 {data.unmatched} 条记录无法归组</strong>}
+    </p>
+    <p className="mb-3 text-[12px] leading-5 text-ink-3">按准入时间和 12 个常规阶段的顺序推定归组，清理任务另计。配置或时间限制可能使部分阶段跳过。只计明确标注的等待。顺序相符无法证明属于同一次运行，也不能确认信源抓取成功。请用 UTC 时间核对 GitHub 日志，另查派发 CPU。</p>
+    <div className="max-h-96 overflow-y-auto">
+      <DataTable dense rows={data.batches} rowKey={b => data.batches.indexOf(b)} empty="这段时间没有可核对的准入记录" columns={[
+        { key: "at", label: "准入时间", render: b => <time dateTime={b.admittedAt} className="num whitespace-nowrap">
+          {attemptTime(b.admittedAt)}<small className="block text-ink-3">UTC {b.admittedAt}</small>
+        </time> },
+        { key: "result", label: "记录核对", render: b => <Badge tone={b.state === "ordered" ? "info" : b.state === "failed" ? "bad" : "warn"}>{labels[b.state]}</Badge> },
+        { key: "ok", label: "常规阶段 OK（含等待）", render: b => b.state === "uncertain" ? "—" : b.ok + " / 12" },
+        { key: "waits", label: "标注等待", render: b => b.state === "uncertain" ? "—" : b.waits },
+        { key: "last", label: "最近阶段结束", render: b => b.state === "uncertain" ? "—" : <span className="num whitespace-nowrap">{attemptTime(b.endedAt)}</span> },
+        { key: "extra", label: "含清理", render: b => b.state === "uncertain" ? "—" : b.retention ? "是" : "未见" },
+      ]} />
+    </div>
+  </>;
+}
+
+function BatchHistory() {
+  const [state, setState] = useState<BatchWindow | "idle" | "loading" | "failed">("idle");
+  async function load() {
+    setState("loading");
+    try {
+      const response = await fetch("/api/admin/batch-history", {
+        credentials: "same-origin", mode: "same-origin", redirect: "error", cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (!Array.isArray(data?.batches) || typeof data.truncated !== "boolean") throw new Error();
+      setState(data);
+    } catch { setState("failed"); }
+  }
+  return <Card className="mt-5" title="采集批次核对" right={<Button size="sm" busy={state === "loading"} onClick={load}>
+    {state === "failed" ? "重试" : state === "loading" ? "读取中" : "读取近 26 小时"}
+  </Button>}>
+    {typeof state === "object" ? <BatchRows data={state} /> : <p role="status" className="text-[13px] text-ink-3">
+      {state === "failed" ? "未能读取批次，请检查登录状态后重试。" : state === "loading" ? "正在核对准入与阶段记录…" : "手动读取一次快照，方便核对过去一天的采集记录。此表不会随页面自动刷新。"}
+    </p>}
+  </Card>;
 }
 
 export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
@@ -121,7 +310,9 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
       <ReasonDialog open={researchPause} title={r.research.paused?'恢复渐进回填':'暂停渐进回填'} description="只改变旧稿研究整理的运行状态，正常采集与阅读继续运行；恢复后仍遵守每日 20 篇上限。" confirmLabel="应用" busy={pending==='research-pause'} onClose={()=>setResearchPause(false)} onSubmit={async reason=>(await run('POST','/api/admin/research/backfill',{paused:!r.research.paused,reason},{label:'research-pause',success:'回填状态已更新'}))!==null} />
       <div className="mb-5"><Card title="研究整理与资源用量" right={<Button size="sm" onClick={()=>setResearchPause(true)}>{r.research.paused?'恢复渐进回填':'暂停渐进回填'}</Button>}>
         {r.research.paused && <p className="mb-4 text-[13px] text-hot">已暂停：{r.research.pauseReason || '管理员暂停'}</p>}
-        <div className="grid grid-cols-2 gap-4 text-[13px]"><p>导读已整理 <strong>{r.research.ready}</strong> / {r.research.total}</p><p>材料不足 <strong>{r.research.insufficient}</strong></p><p>未整理或版本待更新 <strong>{r.research.waiting}</strong></p><p>字段有拒收 <strong>{r.research.rejected}</strong></p><p>待重试 <strong>{r.research.retrying}</strong></p><p>24 小时旧稿 <strong>{r.research.attempted}</strong> / 20</p><p>数据库 <strong>{(Number(r.research.database_bytes)/1048576).toFixed(1)}</strong> MiB</p><p>24 小时回填模型请求 <strong>{r.research.requests}</strong> 次</p><p>已记录费用 <strong>{r.research.cost === null ? "服务商未提供" : Number(r.research.cost).toFixed(4)}</strong></p></div><p className="mt-4 text-[12px] text-ink-3">处理版本：{r.research.processingVersion}。各项统计可重叠；“未整理或版本待更新”不包含周期性的来源复查，也不等于本轮可执行数量，重试仍受时间与每日上限限制。请求次数和费用只统计近 24 小时的研究回填，包含重试。完整用量和账单请在服务商核对。暂停后保留正常采集与阅读。</p><Json value={r.research.rejectedFields} label="字段拒收原因统计" />
+        <div className="grid grid-cols-2 gap-4 text-[13px]"><p>导读已整理 <strong>{r.research.ready}</strong> / {r.research.total}</p><p>材料不足 <strong>{r.research.insufficient}</strong></p><p>未整理或版本待更新 <strong>{r.research.waiting}</strong></p><p>字段有拒收 <strong>{r.research.rejected}</strong></p><p>待重试 <strong>{r.research.retrying}</strong></p><p>全库近 24 小时已占名额 <strong>{r.research.attempted}</strong> / 20</p><p>数据库 <strong>{(Number(r.research.database_bytes)/1048576).toFixed(1)}</strong> MiB</p><p>24 小时回填模型请求 <strong>{r.research.requests}</strong> 次</p><p>已记录费用 <strong>{r.research.cost === null ? "服务商未提供" : Number(r.research.cost).toFixed(4)}</strong></p></div>
+        <ResearchWaitPanel research={r.research} last={r.jobs.find(j => j.job === "research.backfill")} />
+        <p className="mt-4 text-[12px] text-ink-3">当前处理版本为 {r.research.processingVersion}。待整理含未整理或版本待更新的资料。请求次数和费用只统计近 24 小时的研究回填，包含重试。完整用量和账单请在服务商核对。暂停后保留正常采集与阅读。</p><Json value={r.research.rejectedFields} label="字段拒收原因统计" />
       </Card></div>
       <div className="mb-5"><Card title="等待额度与回执的事件任务">
         <p className="mb-3 text-[13px] text-ink-3">额度按实际模型请求次数滚动计算。同一篇资料可能用到多次请求，复用已有结果不扣额度。</p>
@@ -238,22 +429,8 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
         </Card>
       </div>
 
-      <div className="mt-5 grid gap-5 xl:grid-cols-2">
-        <Card title="延迟或失败的信源" right={<Link className="text-accent" to="/admin/sources?health=failing">全部失败信源</Link>} pad={false}>
-          <DataTable
-            dense
-            rows={r.lagging}
-            rowKey={(s) => s.id}
-            empty="信源都按时采集"
-            columns={[
-              { key: "n", label: "信源", render: (s) => <Link className="text-ink hover:text-accent" to={`/admin/sources/${encodeURIComponent(s.id)}`}>{s.name}</Link> },
-              { key: "h", label: "健康", render: (s) => <Badge tone={s.health === "failing" ? "bad" : s.health === "degraded" ? "warn" : "muted"}>{s.health}</Badge> },
-              { key: "ok", label: "上次成功", render: (s) => <Time at={s.last_ok_at} /> },
-              { key: "nx", label: "应抓", render: (s) => <Time at={s.next_fetch_at} /> },
-              { key: "e", label: "错误", render: (s) => <span className="line-clamp-1 text-[12px] text-ink-3" title={s.last_error ?? ""}>{s.last_error}</span> },
-            ]}
-          />
-        </Card>
+      <div className="mt-5 grid gap-5">
+        <SourceChecks checks={r.sourceChecks} lagging={r.lagging} />
         <Card
           title="处理失败（30 天，按错误归类）"
           right={
@@ -303,6 +480,8 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
           </div>
         </Card>
       )}
+
+      <BatchHistory />
 
       <div className="mt-5 grid gap-5 xl:grid-cols-2">
         <Card title="任务时间线" pad={false}>

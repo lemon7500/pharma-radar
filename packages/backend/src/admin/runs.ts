@@ -1,5 +1,6 @@
 // Runs view: task timeline, queue backlog, source lag, error classes, process
 // heartbeats, and the receipts and deliveries whose outcome needs an operator.
+import { sourceIssue } from "@aihot/contracts/source-issue";
 import { sql } from "../db.ts";
 import { audit } from "./auth.ts";
 import { Conflict } from "./sources.ts";
@@ -8,18 +9,21 @@ import { CAPABILITIES } from "../editorial/models.ts";
 import { researchBackfillPaused } from "../research/backfill.ts";
 import { RESEARCH_PROCESSING_VERSION } from "../research/material.ts";
 import { readServiceBudget } from "../providers/budget.ts";
+import { sourceFetch, type FetchEvidence } from "./source-fetch.ts";
+import { researchOverview } from "./research-overview.ts";
 import { publicationLatency } from "./publication-latency.ts";
 
 const STALE_HEARTBEAT_MS = 3 * 60_000;
 
 export async function runsOverview() {
-  const [heartbeats, latest, timeline, queues, failedJobs, lagging, receipts, receiptIssues, deliveries, errors, ingest, leaderboard, latency] = await Promise.all([
+  const [heartbeats, latest, timeline, queues, failedJobs, sourceRows, receipts, receiptIssues, deliveries, errors, ingest, leaderboard, latency] = await Promise.all([
     sql<{ key: string; value: Record<string, unknown>; updated_at: Date }[]>`SELECT key, value, updated_at FROM settings WHERE key LIKE 'heartbeat.%' ORDER BY key`,
     sql`
       WITH latest AS (
         SELECT DISTINCT ON (job) job, started_at, finished_at, status, left(error, 400) AS error,
-          detail->>'waiting'='true' AS waiting, detail->>'reason' AS waiting_reason, detail->>'retryAt' AS retry_at
-        FROM job_runs ORDER BY job, started_at DESC
+          detail->>'waiting'='true' AS waiting, detail->>'reason' AS waiting_reason, detail->>'retryAt' AS retry_at,
+          CASE WHEN job='research.backfill' THEN detail->'disabled' = 'true'::jsonb END AS backfill_disabled
+        FROM job_runs ORDER BY job, started_at DESC, id DESC
       ), counts AS (
         SELECT job, count(*) FILTER (WHERE status = 'failed')::int AS failed_24h, count(*)::int AS runs_24h
         FROM job_runs WHERE started_at > now() - interval '24 hours' GROUP BY job
@@ -36,12 +40,70 @@ export async function runsOverview() {
       FROM pgboss.job j WHERE state = 'failed' AND completed_on > now() - interval '24 hours'
         AND NOT EXISTS (SELECT 1 FROM event_job_deferral_imports i WHERE i.source_job_id=j.id)
       GROUP BY 1 ORDER BY 2 DESC`,
-    sql`
-      SELECT id, name, kind, health, fail_count, last_ok_at, last_fetch_at, next_fetch_at, interval_minutes, left(last_error, 200) AS last_error
-      FROM sources
-      WHERE enabled AND kind NOT IN ('mp_account', 'external')
-        AND (health = 'failing' OR next_fetch_at < now() - interval '30 minutes' OR last_ok_at < now() - make_interval(mins => greatest(interval_minutes * 6, 360)))
-      ORDER BY health = 'failing' DESC, next_fetch_at LIMIT 60`,
+    sql<({
+      id: string; name: string; kind: string; health: string; fail_count: number; interval_minutes: number;
+      last_ok_at: Date | null; last_fetch_at: Date | null; next_fetch_at: Date | null; last_error: string | null;
+      attention: boolean; overdue: boolean; stale: boolean; source_total: number; attention_total: number;
+    } & (FetchEvidence | { status: null }))[]>`
+      WITH active_sources AS (
+        SELECT id, name, kind, health, fail_count, last_ok_at, last_fetch_at, next_fetch_at, interval_minutes,
+          last_error, kind = 'json_list' AND coalesce(config->>'url', '') ~
+            '^https://www[.]ebi[.]ac[.]uk/europepmc/webservices/rest/search([?]|$)' AS pmc,
+          coalesce(next_fetch_at < now() - interval '30 minutes', false) AS overdue,
+          coalesce(last_ok_at < now() - make_interval(mins => greatest(interval_minutes * 6, 360)), false) AS stale
+        FROM sources WHERE enabled AND kind NOT IN ('mp_account', 'external')
+      ), checks AS (
+        SELECT *, (health <> 'ok' OR fail_count > 0 OR coalesce(last_error, '') <> ''
+          OR last_ok_at IS NULL OR last_fetch_at IS NULL OR next_fetch_at IS NULL OR overdue OR stale) AS attention
+        FROM active_sources
+      ), limited AS (
+        SELECT *, (count(*) OVER ())::int AS source_total,
+          (count(*) FILTER (WHERE attention) OVER ())::int AS attention_total
+        FROM checks ORDER BY attention DESC, health = 'failing' DESC, health = 'degraded' DESC,
+          next_fetch_at NULLS FIRST, id LIMIT 60
+      )
+      SELECT s.id, s.name, s.kind, s.health, s.fail_count, s.last_ok_at, s.last_fetch_at, s.next_fetch_at, s.interval_minutes,
+        s.attention, s.overdue, s.stale, s.source_total, s.attention_total,
+        CASE WHEN length(s.last_error) > 200 THEN 'hidden' ELSE s.last_error END AS last_error,
+        f.status, f.started_at AS started, f.finished_at AS finished,
+        f.found_count AS found, f.new_count AS added,
+        isfinite(f.started_at) AND f.started_at <= statement_timestamp() AND (f.finished_at IS NULL OR
+          f.finished_at BETWEEN f.started_at AND statement_timestamp()) AS valid_time,
+        CASE WHEN f.status = 'ok' THEN
+          s.health = 'ok' AND s.fail_count = 0 AND s.last_error IS NULL AND f.error IS NULL
+          AND s.last_ok_at = s.last_fetch_at AND s.last_fetch_at BETWEEN f.started_at AND f.finished_at
+          AND (s.kind = 'x_search' OR s.last_fetch_at = f.finished_at)
+        WHEN f.status = 'failed' THEN
+          s.last_fetch_at BETWEEN f.started_at AND f.finished_at AND s.last_error = f.error
+          AND f.error <> ''
+          AND (s.last_ok_at IS NULL OR s.last_ok_at < s.last_fetch_at)
+          AND (b.waiting OR (s.fail_count > 0 AND s.health IN ('degraded', 'failing')))
+        END AS matches_source,
+        b.waiting AS budget_wait,
+        CASE
+          WHEN f.detail->'partialLatest' = 'true'::jsonb AND s.pmc
+            AND f.status = 'failed' AND f.error ~ '^Europe PMC · 第 [23] 次请求（固定窗口）· '
+            AND (NOT (f.detail ? 'provider') OR f.detail->>'provider' = 'europe-pmc') THEN 'partial'
+          WHEN f.detail ? 'partialLatest' AND f.detail->'partialLatest' <> 'false'::jsonb THEN 'invalid'
+          WHEN s.pmc AND f.status = 'ok' THEN CASE
+            WHEN f.detail->>'provider' IS DISTINCT FROM 'europe-pmc'
+              OR NOT coalesce(f.detail->'pages' IN ('1'::jsonb, '2'::jsonb, '3'::jsonb), false)
+              OR jsonb_typeof(f.detail->'pendingWindows') IS DISTINCT FROM 'array' THEN 'invalid'
+            WHEN f.detail->'truncated' = 'true'::jsonb AND f.detail->'pendingWindows' <> '[]'::jsonb THEN 'pending'
+            WHEN f.detail->'truncated' = 'false'::jsonb AND f.detail->'pendingWindows' = '[]'::jsonb THEN 'normal'
+            ELSE 'invalid' END
+          WHEN f.detail->>'provider' = 'europe-pmc' OR f.detail ? 'pendingWindows' THEN 'invalid'
+          ELSE 'normal'
+        END AS progress
+      FROM limited s
+      LEFT JOIN LATERAL (
+        SELECT started_at, finished_at, status, found_count, new_count, error, detail
+        FROM fetch_runs WHERE source_id = s.id ORDER BY started_at DESC, id DESC LIMIT 1
+      ) f ON true
+      CROSS JOIN LATERAL (SELECT coalesce(f.error = 'Europe PMC · 预算等待'
+        OR f.error ~ '^Budget for (jina|socialdata) exhausted [(](minute|hour|day|stopped)[)]$', false) AS waiting) b
+      ORDER BY s.attention DESC, s.health = 'failing' DESC, s.health = 'degraded' DESC,
+        s.next_fetch_at NULLS FIRST, s.id`,
     sql<{ status: string; n: number }[]>`SELECT status, count(*)::int AS n FROM receipts WHERE created_at > now() - interval '7 days' GROUP BY 1`,
     sql`
       SELECT r.*, a.started_at AS attempt_started_at,
@@ -71,16 +133,14 @@ export async function runsOverview() {
   // Articles waiting to retry after a passing provider problem (they are not failed).
   const [retrying] = await sql<{ n: number; next: Date | null }[]>`
     SELECT count(*)::int AS n, min(processing_retry_at) AS next FROM articles WHERE processing_state = 'new' AND processing_attempts > 0`;
+  const rows = sourceRows.map(s => ({
+    id: s.id, name: s.name, kind: s.kind, health: s.health, fail_count: s.fail_count, interval_minutes: s.interval_minutes,
+    last_ok_at: s.last_ok_at, last_fetch_at: s.last_fetch_at, next_fetch_at: s.next_fetch_at,
+    last_error: sourceIssue(s.last_error), attention: s.attention, overdue: s.overdue, stale: s.stale,
+    latestFetch: sourceFetch(s.status === null ? null : s),
+  }));
   const now = Date.now();
-  const [research] = await sql`SELECT count(*)::int AS total,
-    count(*) FILTER(WHERE p.research->>'status'='ready')::int AS ready,
-    count(*) FILTER(WHERE p.research->>'status'='insufficient')::int AS insufficient,
-    count(*) FILTER(WHERE a.research_enriched_at IS NULL OR a.research_processing_version IS DISTINCT FROM ${RESEARCH_PROCESSING_VERSION} OR a.research_revision IS DISTINCT FROM a.revision)::int AS waiting,
-    count(*) FILTER(WHERE a.research_validation <> '{}'::jsonb)::int AS rejected,
-    count(*) FILTER(WHERE a.research_retry_at IS NOT NULL)::int AS retrying,
-    (SELECT count(*)::int FROM articles WHERE research_backfill_attempted_at >= now()-interval '24 hours') AS attempted,
-    pg_database_size(current_database()) AS database_bytes FROM articles a JOIN publications p ON p.article_id=a.id
-    WHERE p.visibility='public' AND p.eligible AND a.canonical_article_id IS NULL`;
+  const research = await researchOverview();
   const [modelUsage] = await sql<{requests:number;cost:string|null}[]>`SELECT count(*)::int AS requests,sum(a.cost) AS cost FROM receipt_attempts a JOIN receipts r ON r.id=a.receipt_id WHERE r.purpose='research_backfill' AND a.started_at >= now()-interval '24 hours'`;
   const rejectedFields = await sql`SELECT e.value AS reason,count(*)::int AS count FROM articles a CROSS JOIN LATERAL jsonb_each_text(a.research_validation) e GROUP BY e.value ORDER BY count(*) DESC LIMIT 12`;
   const deferredEvents = await sql<{queue:string;reason:string;service:string|null;n:number;next:Date;oldest:Date}[]>`
@@ -102,7 +162,8 @@ export async function runsOverview() {
     timeline,
     queues,
     failedJobs,
-    lagging,
+    sourceChecks: { total: sourceRows[0]?.source_total ?? 0, attention: sourceRows[0]?.attention_total ?? 0, rows },
+    lagging: rows.filter(s => s.attention),
     receipts: {
       counts: Object.fromEntries(receipts.map((r) => [r.status, r.n])),
       unknownTotal: receiptIssues[0]?.unknown_total ?? 0,

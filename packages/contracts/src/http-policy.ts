@@ -10,15 +10,18 @@ export const PUBLIC_API_CORS: Record<string, string> = {
   "Access-Control-Max-Age": "86400",
 };
 
+/** Report summaries can lose citations on withdrawal. Revalidate every reuse, including feeds. */
+export const REPORT_CACHE_CONTROL = "public, no-cache, must-revalidate";
+
 /** Cache-Control per v1 operation. */
 export const V1_CACHE_CONTROL = {
   items: "public, max-age=60, s-maxage=60, stale-while-revalidate=300",
   codexResets: "public, max-age=60, s-maxage=60, stale-while-revalidate=60",
   hotTopics: "public, max-age=60, s-maxage=60, stale-while-revalidate=60",
   storyByPublicId: "public, max-age=60, s-maxage=60, stale-while-revalidate=60",
-  dailies: "public, max-age=60, s-maxage=60, stale-while-revalidate=300",
-  latestDaily: "public, max-age=60, s-maxage=60, stale-while-revalidate=300",
-  dailyByDate: "public, max-age=300, s-maxage=300, stale-while-revalidate=3600",
+  dailies: REPORT_CACHE_CONTROL,
+  latestDaily: REPORT_CACHE_CONTROL,
+  dailyByDate: REPORT_CACHE_CONTROL,
   selectedSnapshot: "public, max-age=300, s-maxage=300, stale-while-revalidate=900",
   selectedChanges: "public, max-age=60, s-maxage=60, stale-while-revalidate=60",
 } as const;

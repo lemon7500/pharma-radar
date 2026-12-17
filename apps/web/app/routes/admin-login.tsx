@@ -10,9 +10,21 @@ import { buttonClass } from "../components/ui/Controls";
 
 export async function loader({ request }: Route.LoaderArgs) {
   const url = new URL(request.url);
-  const returnTo = url.searchParams.get("return") ?? "/admin";
+  const target = url.searchParams.get("return") ?? "/admin";
+  let returnTo = "/admin";
+  if (/^\/admin(?:\/|\?|$)/.test(target)) {
+    const destination = new URL(target, url.origin);
+    if (destination.origin === url.origin && /^\/admin(?:\/|$)/.test(destination.pathname)) {
+      returnTo = destination.pathname + destination.search;
+    }
+  }
   const options = await apiGet<{ password: boolean; feishu: boolean }>("/api/auth/options", { signal: request.signal }).catch(() => null);
-  return { returnTo: returnTo.startsWith("/admin") ? returnTo : "/admin", ...adminLoginState(options, url.searchParams.get("error")) };
+  const error = url.searchParams.get("error");
+  return {
+    canRecheck: (typeof options?.password !== "boolean" || typeof options?.feishu !== "boolean") && error !== "too-many",
+    returnTo,
+    ...adminLoginState(options, error),
+  };
 }
 
 export const meta: Route.MetaFunction = () => [{ title: `登录 · ${SITE.name} 后台` }, { name: "robots", content: "noindex, nofollow" }];
@@ -20,7 +32,7 @@ export const meta: Route.MetaFunction = () => [{ title: `登录 · ${SITE.name} 
 export const headers: Route.HeadersFunction = () => ({ "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow" });
 
 export default function AdminLogin() {
-  const { returnTo, message, password, feishu } = useLoaderData<typeof loader>();
+  const { canRecheck, returnTo, message, password, feishu } = useLoaderData<typeof loader>();
   return (
     <main id="main" className="flex min-h-dvh items-center justify-center bg-bg px-4 py-6">
       <div className="w-full max-w-[360px]">
@@ -31,6 +43,13 @@ export default function AdminLogin() {
         <p id="admin-access" className="mt-4 text-center text-[14px] leading-relaxed text-ink-2">
           仅限管理员使用。阅读、检索和收藏无需登录。
         </p>
+        {canRecheck && (
+          <p className="mt-3 text-center text-[14px] text-accent">
+            <a href={`/admin/login?${new URLSearchParams({ return: returnTo })}`} className="inline-flex min-h-11 items-center underline">
+              重新检查登录方式
+            </a>
+          </p>
+        )}
         <form method="post" action="/api/auth/password" className="card mt-5 p-6">
           <input type="hidden" name="return" value={returnTo} />
           {password && (

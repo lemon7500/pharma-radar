@@ -51,6 +51,61 @@ function idle(router: ReturnType<typeof createMemoryRouter>): Promise<void> {
   return new Promise(resolve => { const unsubscribe = router.subscribe(state => { if (state.initialized && state.navigation.state === "idle") { unsubscribe(); resolve(); } }); });
 }
 
+test("library revisit links keep only committed search fields on both topics, including empty results", async () => {
+  for (const focus of ["tcm-natural-products", "ai-pharma"]) {
+    const fields = { focus, q: "研究 A+B", area: "mechanisms", from: "2026-01-02", to: "2026-12-10", view: "selected", sort: "oldest", page: "2" };
+    const path = "/all?" + new URLSearchParams(fields) + "&q=ignored&cursor=old&search=1&utm_medium=test&returnTo=other#private";
+    const html = await renderReaderPage(path, AllPage, { data: { ...pool(fields.q), total: 31, page: 2, pageCount: 2 } });
+    assertLibraryLink(html, "打开检索链接", fields);
+    assert.ok(html.includes('aria-label="复制检索链接"'));
+    assert.ok(html.includes("已提交的关键词"));
+  }
+  const html = await renderReaderPage("/all?q=new", AllPage, { data: pool("new") });
+  assertLibraryLink(html, "打开检索链接", { q: "new" });
+  const empty = await renderReaderPage("/all?q=new&page=3#private", AllPage, { data: { ...pool("new"), page: 3 } });
+  assertLibraryLink(empty, "打开检索链接", { q: "new" });
+});
+
+test("pending requests and out-of-range pages cannot share obsolete results", async () => {
+  const pending = await inFlight("/all?q=old", "/all?q=new", AllPage, { data: pool("old") });
+  const stale = await renderReaderPage("/all?q=old&page=2", AllPage, { data: { ...pool("old"), total: 2, page: 2 } });
+  for (const html of [pending, stale]) {
+    assert.ok(!html.includes("复制检索链接"));
+    assert.ok(!html.includes("打开检索链接"));
+  }
+});
+
+test("topic links reach the right RSS cards without carrying filters or promising a custom feed", async () => {
+  const { default: Topic } = await import("../app/routes/topic.tsx");
+  const agent = await import("../app/routes/agent.tsx");
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: true });
+  try {
+    const load = (path: string) => agent.loader({ request: new Request("https://local.example" + path) } as Parameters<typeof agent.loader>[0]);
+    for (const [slug, category] of [["tcm-natural-products", "tcm"], ["ai-pharma", "ai-pharma"], ["legacy", null]] as const) {
+      const topic = { slug, name: slug, definition: "", total: 0, indexable: false, related: [] };
+      const html = await renderReaderPage("/topics/" + slug + "?area=mechanisms&from=2026-01-01", Topic, {
+        data: { topic, items: [], page: 1, pageCount: 1, filteredTotal: 0, area: "mechanisms" },
+      });
+      const path = "/agent?tab=rss" + (category ? "#rss-" + slug : "");
+      assert.ok(html.includes('href="' + path + '"'), slug);
+      assert.equal(html.includes("订阅近 7 天分类精选"), !!category);
+      if (!category) continue;
+      const output = await renderReaderPage(path, agent.default, await load(path));
+      const card = output.split('id="rss-' + slug + '"')[1]?.split('id="rss-')[0];
+      assert.ok(card?.includes("/feed/category/" + category + ".xml"));
+      assert.ok(card?.includes("/feed/full/category/" + category + ".xml"));
+      assert.ok(card?.includes('href="/topics/' + slug + '"'));
+      assert.ok(output.includes("最近 7 天的精选"));
+    }
+    assert.equal((await load("/agent?tab=invalid")).tab, "mcp");
+    const next = await inFlight("/agent", "/agent?tab=rss", agent.default, await load("/agent"));
+    assert.ok(next.includes('id="rss-ai-pharma"'));
+    const bad = await inFlight("/agent?tab=rss", "/agent?tab=bad", agent.default, await load("/agent?tab=rss"));
+    assert.ok(bad.includes('id="rss-ai-pharma"'));
+  } finally { globalThis.fetch = original; }
+});
+
 test("shareable retries use the loader's scalar and multi-facet normalization while preserving dates, sorting and paging", () => {
   const params = new URLSearchParams("q=%20CAR-T%20&q=ignored&sort=oldest&page=51&from=2026-01-01&to=2026-10-11&view=selected&tab=relevance&search=1&cursor=stale&returnTo=https://outside.example&channel=invalid");
   for (const group of FACET_GROUPS) {
@@ -231,6 +286,42 @@ test("an item error stays under the library shell, keeps its safe fragment and d
   }
 });
 
+test("retrying a failed detail twice keeps the original item and list history keys", async () => {
+  const itemRoute = await import("../app/routes/item.tsx");
+  let requests = 0;
+  const router = createMemoryRouter([
+    { path: "/all", Component: () => createElement("p", null, "results") },
+    { path: "/items/:id", ErrorBoundary: itemRoute.ErrorBoundary, Component: () => createElement("p", null, "article"),
+      loader: () => { if (++requests < 3) throw new Response(null, { status: 503 }); return null; } },
+  ], { initialEntries: ["/all?q=study&focus=ai-pharma&page=2"] });
+  try {
+    const list = router.state.location;
+    await router.navigate("/items/example");
+    const detail = router.state.location;
+    assert.match(render(router), /重新加载此页/);
+    await router.revalidate();
+    assert.match(render(router), /重新加载此页/);
+    assert.equal(router.state.location.key, detail.key);
+    await router.revalidate();
+    assert.match(render(router), /article/);
+    assert.equal(router.state.location.key, detail.key);
+    assert.equal(requests, 3);
+    await router.navigate(-1);
+    assert.deepEqual(router.state.location, list);
+  } finally { router.dispose(); }
+});
+
+test("pending pagination keeps the old page's inert footprint without pushing results down", async () => {
+  const item = { id: "study", title: "Study", source: { name: "Journal" }, contentStage: "index",
+    publicationTime: { date: "2026-01-01", precision: "date" } };
+  const data = { data: { ...pool("study"), items: [item], page: 2, pageCount: 4, total: 100 } };
+  const html = await inFlight("/all?q=study&page=2", "/all?q=study&page=3", AllPage, data);
+  assert.match(html, /role="status" class="[^"]*\bfixed\b/);
+  assert.match(html, /<div inert="" class="invisible"><nav aria-label="分页"/);
+  assert.match(html, /aria-current="page"[^>]*>2<\/a>/);
+  assert.match(html, /href="\/items\/study"/);
+});
+
 test("temporary failures render a same-page reload link usable without JavaScript while 404s do not encourage retries", () => {
   const path = "/all", search = "?q=__error__&focus=tcm-natural-products&area=mechanisms&sort=oldest&page=2";
   const retryHref = currentPageRetryHref(path, search);
@@ -259,7 +350,7 @@ test("slow library navigation announces pending work without replacing the old r
     const pending = router.navigate("/all?q=slow-next&focus=tcm-natural-products");
     const loading = render(router);
     assert.ok(loading.includes('role="status"')); assert.ok(loading.includes('aria-busy="true"'));
-    assert.ok(loading.includes("下面暂时保留上一次的结果"));
+    assert.ok(loading.includes("暂时保留上一次的结果"));
     assert.ok(loading.includes("“old”")); assert.ok(!loading.includes("“slow-next”"));
     releases.get("slow-next")!({ data: pool("slow-next") }); await pending; await idle(router);
     const completed = render(router);
@@ -362,6 +453,7 @@ function assertLibraryLink(html: string, label: string, expected: Record<string,
   assert.ok(href, "Missing link for " + label);
   const url = new URL(href.replaceAll("&amp;", "&"), "http://local");
   assert.equal(url.origin + url.pathname, "http://local/all");
+  assert.equal(url.hash, "");
   assert.deepEqual([...url.searchParams].sort(), Object.entries(expected).sort(), label);
 }
 
@@ -376,6 +468,67 @@ function assertSearchScope(html: string, expected: Record<string, string>) {
   const fields = hidden.map(input => [input.match(/\bname="([^"]+)"/)?.[1], input.match(/\bvalue="([^"]*)"/)?.[1]]);
   assert.deepEqual(fields.sort(), Object.entries(expected).sort());
 }
+
+test("publication range reports a reversed shared link and clears both bounds without losing scope", async () => {
+  const scope = { q: "RNA", focus: "ai-pharma", area: "mechanisms", sort: "oldest", view: "selected" };
+  const query = new URLSearchParams({ ...scope, from: "2026-05-01", to: "2026-04-30", search: "1", cursor: "old", page: "3" });
+  const html = await renderReaderPage("/all?" + query, AllPage, { data: pool(scope.q) });
+  const field = html.match(/<input[^>]*type="date"[^>]*name="to"[^>]*>/)?.[0] ?? "";
+  assert.match(field, /aria-invalid="true"/);
+  const id = field.match(/aria-describedby="([^"]+)"/)?.[1];
+  assert.ok(id && html.includes('id="' + id + '" role="alert"'));
+  assert.match(html, /截止发表日期不能早于起始发表日期/);
+  assertLibraryLink(html, "清除日期", scope);
+});
+
+test("publication range accepts one bound, the same date, a leap day and a chronological interval", async () => {
+  for (const query of ["", "from=2026-01-02", "to=2024-02-29", "from=2026-01-01&to=2026-01-01", "from=2024-12-31&to=2025-01-01"]) {
+    const html = await renderReaderPage("/all?" + query, AllPage, { data: pool("") });
+    assert.doesNotMatch(html, /aria-invalid="true"|role="alert"/);
+    for (const [name, day] of new URLSearchParams(query)) {
+      assert.match(html, new RegExp('type="date"[^>]*name="' + name + '"[^>]*value="' + day + '"'));
+    }
+  }
+});
+
+test("publication range identifies the invalid endpoint of an old link", async () => {
+  for (const [name, day, label] of [["from", "2025-02-29", "起始"], ["to", "broken", "截止"]]) {
+    const html = await renderReaderPage("/all?" + name + "=" + day, AllPage, { data: pool("") });
+    const field = html.match(new RegExp('<input[^>]*type="date"[^>]*name="' + name + '"[^>]*>'))?.[0] ?? "";
+    assert.match(field, /aria-invalid="true"/);
+    const id = field.match(/aria-describedby="([^"]+)"/)?.[1];
+    assert.ok(id && html.includes('id="' + id + '" role="alert"'));
+    assert.ok(html.includes("请填写有效的" + label + "发表日期"));
+    assertLibraryLink(html, "清除日期", {});
+  }
+});
+
+test("publication range follows both bounds of the pending destination in either direction", async () => {
+  const data = { data: pool("") };
+  const bad = "/all?from=2026-04-30&to=2026-04-01", single = "/all?to=2026-04-01";
+  const removed = await inFlight(bad, single, AllPage, data);
+  assert.doesNotMatch(removed, /截止发表日期不能早于|aria-invalid="true"|2026-04-30/);
+  assert.match(removed, /name="to"[^>]*value="2026-04-01"/);
+  const added = await inFlight(single, bad, AllPage, data);
+  assert.match(added, /截止发表日期不能早于/);
+});
+
+test("home and both topic views explain a reversed publication range and retain a way to clear it", async () => {
+  const query = "from=2026-10-02&to=2026-10-01";
+  const home = await renderReaderPage("/?focus=ai-pharma&" + query, HomePage, {
+    overview: { refreshAt: null, hot: null, total: 0, updatedAt: null, foci: [], areas: [] }, pool: pool(""),
+  });
+  assert.match(home, /截止发表日期不能早于/);
+  assert.match(home, /href="\/\?focus=ai-pharma"[^>]*>清除日期</);
+  const topic = { slug: "ai-pharma", name: "Test", definition: "", total: 0, indexable: false, related: [] };
+  for (const view of ["", "&view=areas"]) {
+    const html = await renderReaderPage("/topics/ai-pharma?area=mechanisms&" + query + view, TopicPage, {
+      data: { topic, items: [], page: 1, pageCount: 1, filteredTotal: 0, area: "mechanisms" },
+    });
+    assert.match(html, /截止发表日期不能早于/);
+    assert.ok(html.includes('href="/topics/ai-pharma?area=mechanisms' + view.replace("&", "&amp;") + '"'));
+  }
+});
 
 test("home search and research area links carry the editorial scope, both foci and publication dates without paging", async () => {
   assert.equal(bothFoci.length, 2);
@@ -563,4 +716,48 @@ test("outdated pages link to page one without dropping a reader's valid criteria
   const overview = { refreshAt: null, hot: null, total: 7, updatedAt: null, foci: [], areas: [] };
   const home = await renderReaderPage("/?page=9&focus=ai-pharma&cursor=stale", HomePage, { pool: data, overview });
   assert.match(home, /href="\/\?focus=ai-pharma"[^>]*>返回第 1 页/);
+});
+
+async function failedPage(href: string, status: number | null) {
+  const router = createMemoryRouter([{ id: "root", path: "*", ErrorBoundary, loader: () => {
+    if (status === null) throw new TypeError("offline-fixture");
+    throw new Response("internal-fixture", { status });
+  } }], { initialEntries: [href] });
+  try {
+    await idle(router);
+    return render(router);
+  } finally { router.dispose(); }
+}
+
+test("an interrupted admin read offers a document GET and a separate current-session logout", async () => {
+  for (const status of [502, 503, 504, null]) {
+    for (const path of ["/admin", "/admin/runs", "/admin/sources?view=all&page=2"]) {
+      const html = await failedPage(path, status);
+      assert.ok(html.includes(`href="${path.replaceAll("&", "&amp;")}"`));
+      assert.match(html, /请先核对处理结果/);
+      assert.match(html, /重新读取此页/);
+      assert.match(html, /<form\b(?=[^>]*\bmethod="post")(?=[^>]*\baction="\/api\/auth\/logout")[^>]*>/);
+      assert.equal(html.split("<form").length, 2);
+      assert.doesNotMatch(html, /收藏|浏览资料库|offline-fixture|internal-fixture|logout-all|type="password"/);
+    }
+  }
+});
+
+test("admin access errors distinguish sign-in, rate limits and unavailable pages from reader routes", async () => {
+  const login = await failedPage("/admin/login?return=%2Fadmin%2Fruns", 503);
+  assert.match(login, /重新打开登录页/);
+  assert.match(login, /href="\/admin\/login\?return=%2Fadmin%2Fruns"/);
+  assert.doesNotMatch(login, /<form|退出登录/);
+  const unauthorized = await failedPage("/admin/runs", 401);
+  assert.match(unauthorized, /href="\/admin\/login"/);
+  assert.doesNotMatch(unauthorized, /重新读取此页|<form/);
+  for (const status of [403, 404, 429]) {
+    const html = await failedPage("/admin/runs", status);
+    assert.match(html, status === 429 ? /避免连续刷新/ : /访问权限/);
+    assert.doesNotMatch(html, /重新读取此页|href="\/admin\/runs"|internal-fixture|收藏/);
+    assert.match(html, /退出登录/);
+  }
+  const reader = await failedPage("/administrator", 503);
+  assert.match(reader, /保存在当前浏览器的收藏/);
+  assert.doesNotMatch(reader, /退出登录/);
 });

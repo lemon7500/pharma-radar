@@ -241,3 +241,18 @@ test("password-route throttling advertises retry time without locking out a fres
   const fresh = await app.inject({ method: "POST", url: "/api/auth/password", remoteAddress: "192.0.2.78", payload: { password: "incorrect-fixture" } });
   assert.match(fresh.headers.location!, /error=wrong/);
 });
+
+test("batch history is session-only, uncached and returns only timing and counters", async () => {
+  const url = "/api/admin/batch-history";
+  const anonymous = await app.inject({ method: "GET", url });
+  assert.equal(anonymous.statusCode, 401);
+  assert.equal(anonymous.headers["cache-control"], "no-store");
+  const { token } = await passwordSession();
+  const response = await app.inject({ method: "GET", url, headers: { cookie: header(token) } });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers["cache-control"], "no-store");
+  assert.deepEqual(Object.keys(response.json()).sort(), ["batches", "checkedAt", "from", "skipped", "truncated", "unmatched"]);
+  for (const row of response.json().batches) {
+    assert.deepEqual(Object.keys(row).sort(), ["admittedAt", "endedAt", "ok", "retention", "state", "waits"]);
+  }
+});

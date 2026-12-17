@@ -7,13 +7,13 @@ import { config } from "../config.ts";
 import { sql } from "../db.ts";
 import { escapeXml } from "../lib/text.ts";
 import { proxyBodyImages } from "../media/imgproxy.ts";
-import { reportHeadline, reportIndex } from "./reports.ts";
+import { reportIndexRows } from "./reports.ts";
 import { textToHtml } from "../content/sanitize.ts";
 import { categoryCondition, listedCondition, selectedCondition, xView, type ItemRow } from "./items.ts";
 import { dailyUrl, itemUrl, siteUrl } from "./links.ts";
 import { publicationLabel } from "@aihot/contracts/publication-time";
 import { ALL_RSS_SCOPE, CATEGORY_RSS_SCOPE } from "@aihot/contracts/rss";
-import { publicPublicationTime } from "./time.ts";
+import { publicPublicationTime, publishedWindow } from "./time.ts";
 
 interface FeedMeta {
   id: string;
@@ -117,11 +117,11 @@ export type ItemFeedKind = "selected" | "selected-full" | "all";
 
 export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKey | null, now = new Date()): Promise<string> {
   const includeContent = kind === "selected-full";
+  const window = kind === "all" || category
+    ? sql`AND ${publishedWindow(new Date(now.getTime() - 7 * 86400_000), now)}` : sql``;
   const scope = kind === "all"
-    ? sql`${listedCondition(now)} AND p.eligible AND coalesce(p.published_at, p.discovered_at) > ${now}::timestamptz - interval '7 days'
-        AND coalesce(p.published_at, p.discovered_at) <= ${now}`
-    : sql`${selectedCondition(now)} ${categoryCondition(category, true)}
-        ${category ? sql`AND coalesce(p.published_at, p.discovered_at) >= ${new Date(now.getTime() - 7 * 86400_000)}` : sql``}`;
+    ? sql`${listedCondition(now)} AND p.eligible ${window}`
+    : sql`${selectedCondition(now)} ${categoryCondition(category, true)} ${window}`;
   const rows = await sql<FeedRow[]>`
     WITH page AS MATERIALIZED (
       SELECT p.article_id FROM publications p WHERE ${scope}
@@ -158,20 +158,18 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
 }
 
 export async function dailyFeed(): Promise<string> {
-  const index = await reportIndex("daily");
-  const rows = index.rows.slice(0, 30);
+  const rows = await reportIndexRows("daily", 30);
   const m = FEEDS.daily;
-  const gone = index.gone;
   const items = rows.map((r) => {
     const url = dailyUrl(r.key);
-    const lead = reportHeadline(r.content, "daily", gone);
+    const lead = r.title;
     const title = lead ? `${SITE.name} ${withSubject("日报")} · ${r.key} — ${lead}` : `${SITE.name} ${withSubject("日报")} · ${r.key}`;
-    const description = `<p>${escapeXml(r.content.lead?.leadParagraph ?? lead ?? "")} — 点击查看完整日报</p>\n<p>via ${escapeXml(SITE.name)} · <a href="${url}">${url}</a></p>`;
+    const description = `<p>${escapeXml(r.leadParagraph ?? lead ?? "")} — 点击查看完整日报</p>\n<p>via ${escapeXml(SITE.name)} · <a href="${url}">${url}</a></p>`;
     return `    <item>
       <title>${cdata(title)}</title>
       <link>${url}</link>
       <description>${cdata(description)}</description>
-      <pubDate>${rfc822(r.generated_at)}</pubDate>
+      <pubDate>${rfc822(new Date(r.generatedAt))}</pubDate>
       <guid isPermaLink="false">daily-${escapeXml(r.key)}</guid>
       <author>${AUTHOR} (${escapeXml(SITE.name)})</author>
     </item>`;
