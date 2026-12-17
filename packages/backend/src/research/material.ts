@@ -15,16 +15,17 @@ const attributeToken = /(?:^|\s)(?:(?:hidden|disabled|role|title|href|style|clas
 // Any remaining matching ends indicate actual markup, even in long passages.
 function closedMarkup(markup: string): Set<number> {
   const closed = new Set<number>();
-  const byLetter = new Map<string, { wrappers: number; ambiguous: number[] }>();
-  for (const tag of markup.matchAll(/<(\/?)([a-z])(?=[\s>])([^<>]*)>/gi)) {
+  const byTag = new Map<string, { wrappers: number; ambiguous: number[] }>();
+  for (const tag of markup.matchAll(/<(\/?)(p[-‐‑]value|[a-z])(?=[\s>])([^<>]*)>/gi)) {
     const key = tag[2]!.toLowerCase();
-    const state = byLetter.get(key) ?? { wrappers: 0, ambiguous: [] };
-    byLetter.set(key, state);
+    const state = byTag.get(key) ?? { wrappers: 0, ambiguous: [] };
+    byTag.set(key, state);
     if (tag[1]) {
       if (state.wrappers) state.wrappers--;
       else if (state.ambiguous.length) closed.add(state.ambiguous.pop()!);
-    } else if (qualifier.test(tag[3]!)) state.ambiguous.push(tag.index);
-    else state.wrappers++;
+    } else if (qualifier.test(key === "p" ? tag[3]!.replace(/^\svalue\s/i, "") : tag[3]!)) {
+      state.ambiguous.push(tag.index);
+    } else state.wrappers++;
   }
   return closed;
 }
@@ -39,17 +40,27 @@ export function scientificText(value: string): string {
   // A letter immediately after '<' can start an element and swallow a
   // comparison and its caveats. Leave normal tags and attributes intact.
   const protectedMarkup = markup.replace(
-    /([a-z0-9０-９]\s*)<(?=(?:[a-z]{1,4}|p-value)\s*(?:[<≤≥=]|&lt;)|[a-z](?:$|[.,;:!?)\]，。；：！？）\u3400-\u9fff]|\s([^<>]*)(>?)))/gi,
-    (match: string, left: string, tail: string | undefined, gt: string | undefined, offset: number) => {
-      if (tail === undefined) return left + "&lt;";
-      if (gt) {
-        // A second comparison, e.g. "0.01<P in both arms (P>0.05)".
-        // A bare '>' or a number following an ordinary tag is insufficient.
-        if (tail.length > 256 || !qualifier.test(tail) || attributeToken.test(tail)) return match;
-        if (!/(?:[(,;]\s*[a-z]|\b(?:with|and|or|not|but|while|where|adjusted|corrected|groups|arms)\s+[a-z]|\blimit of)\s*$/i.test(tail)) return match;
-        const start = offset + left.length;
-        const end = start + 3 + tail.length;
-        if (!/^\s*(?:\d|\.\d|[a-z]\b)/i.test(markup.slice(end + 1, end + 33))) return match;
+    /([a-z0-9０-９]\s*)<(?=(?:[a-z]{1,4}|p-value)\s*(?:[<≤≥=]|&lt;)|[a-z](?:$|[.,;:!?)\]，。；：！？）\u3400-\u9fff])|(p[-‐‑]value|[a-z])\s([^<>]*)(>?))/gi,
+    (match: string, left: string, symbol: string | undefined, tail: string | undefined, gt: string | undefined, offset: number) => {
+      if (tail === undefined || !symbol) return left + "&lt;";
+      // A custom <p-value> tag is possible. Require both a numeric lower
+      // bound and a second comparison, including a partially encoded '>'.
+      const named = symbol.length > 1;
+      const start = offset + left.length;
+      const end = start + 2 + symbol.length + tail.length;
+      if (gt || named) {
+        const encoded = !gt && /(?:&gt;|&#62;|&#x3e;)/i.exec(tail);
+        if (!gt && !encoded) return match;
+        const context = encoded ? tail.slice(0, encoded.index) : tail;
+        const before = /^p$/i.test(symbol) ? context.replace(/^value\s/i, "") : context;
+        const after = encoded ? tail.slice(encoded.index + encoded[0].length) : markup.slice(end + 1, end + 33);
+        if (context.length > 256 || !qualifier.test(before) || attributeToken.test(encoded ? tail : before)) return match;
+        if (!/(?:(?:[(,;]\s*|\b(?:with|and|or|not|but|while|where|adjusted|corrected|groups|arms)\s+)(?:p[-‐‑\s]value|[a-z])|\blimit of)\s*$/i.test(before)) return match;
+        const pValue = named || before !== context || /\bp[-‐‑\s]value\s*$/i.test(before);
+        if (pValue) {
+          if (!/^p/i.test(symbol) || !/[0-9０-９]\s*$/.test(left)) return match;
+          if (!/^\s*(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?(?=[^\w.]|\.(?:\s|$)|$)/i.test(after)) return match;
+        } else if (!/^\s*(?:\d|\.\d|[a-z]\b)/i.test(after)) return match;
         closed ??= closedMarkup(markup);
         if (closed.has(start)) return match;
       }

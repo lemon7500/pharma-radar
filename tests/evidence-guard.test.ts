@@ -696,3 +696,100 @@ for (const attr of ['when n="7" hidden', 'when n="7" data-study-identifier', 'wh
     assert.notEqual(extracted.profile.claims.results, input.claims.results.text);
   });
 }
+
+const statCases = [
+  "0.01<P value in the first arm (n=7), with no significant effect in controls (P>0.05).",
+  "0.01<P in the first arm, with no significant effect in controls (P-value>0.05).",
+  "0.01<P in the first arm (n=7), with no significant effect in controls (adjusted p-value > .05).",
+  "0.01<P in the first arm (n=7), with no significant effect in controls (P value>0.05).",
+  "0.01<P-value in the first arm (n=7), with no significant effect in controls (P>0.05).",
+  "0.01<p-value in the first arm (n=7), with no significant effect in controls (corrected P-value > 0.05).",
+  "0.01<P in the first arm (n=7), with no significant effect in controls (P‑value>0.05).",
+];
+
+for (const expr of statCases) test("verbatim P-value qualifications survive extraction, editing and reuse / " + expr, () => {
+  const quote = "The comparison was " + expr + " Other endpoints were not assessed.";
+  const text = "研究报告 " + expr + " 其他终点未评估。";
+  const suffix = "Only the stated endpoint was measured.";
+  const encoded = quote.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  for (const raw of [quote, quote.replace(">", "&gt;"), quote.replace(">", "&#62;"), encoded, encoded.replaceAll("&lt;", "&#60;").replaceAll("&gt;", "&#62;")]) {
+    const bodyText = '<p class="result">' + raw + "</p><p>" + suffix + "</p>";
+    const plain = quote + "\n\n" + suffix;
+    assert.equal(scientificText(bodyText), plain);
+    assert.equal(scientificText(plain), plain);
+    const material = { title: "Source record", bibliography, bodyText };
+    const input = { claims: { results: { quote: raw, text } } };
+    const edited = validateAdminResearch(input, material);
+    for (const result of [validateResearchExtraction(input, material), edited, validateStoredResearch(edited.profile, edited.support, material)]) {
+      assert.equal(result.support["claims.results"], quote);
+      assert.equal(result.profile.claims.results, text);
+      assert.equal(publicResearch(result.profile, baselineResearch(material)).claims.results, text);
+    }
+  }
+});
+
+for (const expr of statCases) test("a changed arm, negation or sample size must fail the evidence check / " + expr, () => {
+  const quote = "The comparison was " + expr + " Other endpoints were not assessed.";
+  const { material } = fixture(quote);
+  const text = "研究仅报告了该指标的组间比较。";
+  const profile = { ...baselineResearch(material), claims: { results: text } };
+  for (const changed of [quote.replace("first", "second"), quote.replace("no significant", "significant"), quote.replace("n=7", "n=8")]) {
+    if (changed === quote) continue;
+    const input = { claims: { results: { quote: changed, text } } };
+    for (const result of [validateResearchExtraction(input, material), validateStoredResearch(profile, { "claims.results": changed }, material)]) {
+      assert.equal(result.profile.claims.results, null);
+      assert.equal(result.support["claims.results"], undefined);
+      assert.equal(result.rejections["claims.results"], "quote-not-in-material");
+    }
+    assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布/);
+  }
+});
+
+for (const [html, expected] of [
+  ["0.01<p in controls (P-value>0.05). More.</p>", "0.01\n0.05). More."],
+  ["0.01<p-value hidden>0.05</p-value>", "0.010.05"],
+  ['0.01<p-value.note title="internal">visible</p-value.note>', "0.01visible"],
+  ['0.01<p-value:note data-n="7">visible</p-value:note>', "0.01visible"],
+  ["0.01<p-value in controls (P&gt;0.05 hidden", "0.01"],
+  ["0.01<P-value in controls (P&gt;0.05).", "0.01<P-value in controls (P>0.05)."],
+  ["0.01<p-value in n=7", "0.01"],
+  ["0.01<p-value in controls (P>0.05suffix", "0.010.05suffix"],
+  ["0.01<p-value hidden", "0.01"],
+  ["0.01<p value in controls (P>0.05). More.</p>", "0.01\n0.05). More."],
+  ["0.01<P value in both arms.", "0.01<P value in both arms."],
+  ["A<b in controls (P-value>0.05).", "A0.05)."],
+  ["A<p-value in controls (P>0.05).", "A0.05)."],
+  ["0.01<p-value in controls (P>x).", "0.01x)."],
+  ["0.01<p-value in controls (P>0.05). More.</p-value>", "0.010.05). More."],
+  ["0.01<p-value in controls with n=7", "0.01"],
+  ['0.01<p-value in controls title="other (P>0.05)">visible</p-value>', "0.01visible"],
+  ["0.01<p in controls data-n=7 (P-value>0.05)", "0.01\n0.05)"],
+  ["0.01<p in controls (other-value>0.05)", "0.01\n0.05)"],
+  ["0.01<p in controls (P-value>visible", "0.01\nvisible"],
+]) test("P-value protection does not turn genuine tags into evidence / " + html, () => {
+  assert.equal(scientificText(html), expected);
+  assert.equal(scientificText(expected), expected);
+});
+
+test("Europe PMC preserves comparison context before the claim is checked", async () => {
+  const { jsonListCandidates } = await import("@aihot/backend/sources/json-list");
+  const source = {
+    id: "pmc-test", name: "PMC", kind: "json_list", tier: "T1_5", participation_mode: "editorial",
+    first_party: false, interval_minutes: 180, enabled: true, cursor: null, fail_count: 0,
+    config: {
+      url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=drug",
+      itemsPath: "resultList.result", titlePaths: ["title"], urlTemplate: "https://europepmc.org/article/{source}/{id}",
+      summaryPaths: ["abstractText"], summaryIsBody: true, publishedAtPath: "firstPublicationDate",
+    },
+  } as const;
+  for (const expr of statCases) {
+    const quote = "The comparison was " + expr + " Only this endpoint was assessed.";
+    const suffix = "Other outcomes were not measured.";
+    const paper = { title: "Test record", source: "MED", id: "100", abstractText: "<p>" + quote + "</p><p>" + suffix + "</p>" };
+    const [row] = jsonListCandidates(source, { resultList: { result: [paper] } });
+    assert.equal(row!.bodyText, quote + "\n\n" + suffix);
+    assert.equal(row!.excerpt, quote + " " + suffix);
+    const input = { claims: { results: { quote: quote.replace("no significant", "significant"), text: "研究报告了组间比较。" } } };
+    assert.equal(validateResearchExtraction(input, row!).rejections["claims.results"], "quote-not-in-material");
+  }
+});
