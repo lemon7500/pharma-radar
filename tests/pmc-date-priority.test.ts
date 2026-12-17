@@ -1,4 +1,6 @@
 import { tag } from "./setup.ts";
+import { upsertMaterial } from "@aihot/backend/content/materials";
+import { publishArticle } from "@aihot/backend/publication/publish";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
@@ -251,4 +253,130 @@ test("a fresh first import with different days never earns promotion on replay",
   assert.equal((await read(sid, recent)).status, "ok");
   assert.deepEqual(await current(), { ...held, held: null, day });
   assert.equal(await classifyRequestWorkload({ purpose: "prefilter_article", subject: "article:" + held.id + "@1" }), "background");
+});
+
+test("a confirmed MED correction keeps its pending index but cannot retime its job or first release", async () => {
+  const sid = await source();
+  await sql`UPDATE sources SET config=${sql.json({ ...config, preliminaryIndex: true })} WHERE id=${sid}`;
+  const at = Date.now();
+  const day = (n: number) => new Date(at - n * 86400000).toISOString().slice(0, 10);
+  const paper = {
+    id: String(10000000000 + Math.floor(Math.random() * 90000000000)), source: "MED",
+    doi: "10.1234/" + tag(), title: "Drug discovery with natural products " + sid,
+    journalInfo: { journal: { title: "Fixture Journal" } },
+    abstractText: "We examined drug discovery methods for natural products using a computational model. The study compares two benchmark methods for ranking compounds.",
+    pmcIndexCorrection: { corrected: day(2) },
+  };
+  const current = async () => (await sql`SELECT a.id,a.revision,a.published_at,a.published_at_claim,a.timeline_at,
+    a.raw->'publicationTime' AS original,a.raw->'pmcIndexCorrection' AS proof,
+    p.first_public_at,p.published_at AS published,p.timeline_at AS timeline,p.sort_at,p.eligible,p.index_only,p.selected,p.analysis_id,p.research->'bibliography'->>'publishedDate' AS day,
+    (SELECT array_agg(id::text || ':' || priority ORDER BY id) FROM pgboss.job WHERE data->>'articleId'=a.id) AS jobs
+    FROM articles a JOIN publications p ON p.article_id=a.id WHERE a.source_id=${sid}`)[0]!;
+  assert.equal((await read(sid, dated(paper, day(1)))).created, 1);
+  const first = await current();
+  assert(first.eligible && first.index_only && first.first_public_at && first.jobs?.length === 1);
+  assert.equal(first.proof, null);
+  const weak = { ...dated(paper, day(2)), electronicPublicationDate: null };
+  assert.equal((await read(sid, weak)).status, "ok");
+  assert.equal((await current()).eligible, false);
+  const corrected = dated(paper, day(2));
+  const proof = { original: day(1), corrected: day(2), doi: paper.doi, pmid: paper.id, revision: 1 };
+  const clock = async () => (await sql`SELECT revision,updated_at FROM publications WHERE article_id=${first.id}`)[0]!;
+  let afterFirst;
+  for (let i = 0; i < 2; i++) {
+    const result = await read(sid, corrected);
+    assert.deepEqual([result.status, result.created, result.revised], ["ok", 0, 0]);
+    const saved = await current();
+    assert.deepEqual(saved, { ...first, day: day(2), proof });
+    if (i === 0) afterFirst = await clock();
+    else assert.deepEqual(await clock(), afterFirst);
+  }
+  assert.equal((await read(sid, { ...corrected, doi: "10.1234/" + tag(), firstPublicationDate: day(3),
+    electronicPublicationDate: day(3) })).status, "ok");
+  assert.equal((await current()).day, day(2));
+  const disputed = await collectSource(sid, { europePmcRead: pages(corrected, dated(paper, day(3))) });
+  assert.equal(disputed.status, "ok");
+  const rejected = await current();
+  assert.equal(rejected.proof, null);
+  assert.equal(rejected.eligible, false);
+  assert.equal((await read(sid, weak)).status, "ok");
+  assert.equal((await current()).eligible, false);
+  assert.equal((await read(sid, corrected)).status, "ok");
+  assert.equal((await current()).eligible, true);
+  assert.equal((await read(sid, dated(paper, day(1)))).status, "ok");
+  assert.deepEqual(await current(), first);
+  await read(sid, corrected);
+  assert.deepEqual((await current()).proof, proof);
+  const updated = { ...corrected, title: paper.title + " revised" };
+  assert.equal((await read(sid, updated)).revised, 1);
+  await read(sid, updated);
+  const changed = await current();
+  assert.deepEqual([changed.revision, changed.proof, changed.eligible], [2, null, false]);
+});
+
+test("a supplied correction is untrusted, even outside the JSON list adapter", async () => {
+  const sid = await source();
+  const pmid = "900" + tag();
+  const proof = { original: "2024-01-01", corrected: "2024-01-02", pmid, doi: "10.1234/" + tag(), revision: 1 };
+  const row = await upsertMaterial({ sourceId: sid, via: "ingest", title: "Drug metabolism",
+    url: "https://europepmc.org/article/MED/" + pmid, raw: { marker: true, pmcIndexCorrection: proof } });
+  assert.deepEqual((await sql`SELECT raw FROM articles WHERE id=${row.articleId}`)[0]!.raw, { marker: true });
+});
+
+test("correction excludes stale analysis, withdrawal, missing identity and future dates", async () => {
+  const at = Date.now();
+  const day = (n: number) => new Date(at - n * 86400000).toISOString().slice(0, 10);
+  for (const path of ["analyzed", "withdrawn", "stale", "future", "missing-doi"]) {
+    const analyze = path === "analyzed";
+    const sid = await source();
+    await sql`UPDATE sources SET config=${sql.json({ ...config, preliminaryIndex: true })} WHERE id=${sid}`;
+    const paper = { id: String(10000000000 + Math.floor(Math.random() * 90000000000)), source: "MED",
+      title: "Drug discovery using natural products " + sid, doi: "10.1234/" + tag(),
+      journalInfo: { journal: { title: "Fixture Journal" } } };
+    await read(sid, dated(paper, day(1)));
+    const id = (await sql`SELECT id FROM articles WHERE source_id=${sid}`)[0]!.id as string;
+    const state = async () => (await sql`SELECT p.visibility,p.eligible,p.index_only,a.raw->'pmcIndexCorrection' AS proof
+      FROM publications p JOIN articles a ON a.id=p.article_id WHERE p.article_id=${id}`)[0]!;
+    assert.equal((await state()).index_only, true);
+    if (path === "future" || path === "missing-doi") {
+      const invalid = path === "future" ? dated(paper, day(-2)) : dated({ ...paper, doi: null }, day(2));
+      assert.equal((await read(sid, invalid)).status, "ok");
+      const rejected = await state();
+      assert.equal(rejected.proof, null);
+      assert.equal(rejected.index_only, false);
+      continue;
+    }
+    if (path === "stale") {
+      await read(sid, dated(paper, day(2)));
+      assert((await state()).proof);
+      await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,title_zh,summary_zh,score,selected)
+        VALUES (${id},1,'rule','pass','药物研究','已整理',60,false)`;
+      await publishArticle(id);
+      await sql`UPDATE analyses SET output='{"stale":true}' WHERE article_id=${id}`;
+      await publishArticle(id);
+      assert.equal((await state()).index_only, false);
+      continue;
+    }
+    if (analyze) {
+      await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,title_zh,summary_zh,score,selected)
+        VALUES (${id},1,'rule','pass','药物研究','已整理',60,false)`;
+      await sql`UPDATE articles SET processing_state='analyzed' WHERE id=${id}`;
+    } else {
+      await sql`INSERT INTO editorial_overrides(article_id,fields,reason,version,updated_by,visibility)
+        VALUES (${id},'{}','test',1,'fixture','withdrawn')`;
+    }
+    await publishArticle(id);
+    const prior = await state();
+    if (analyze) assert(prior.eligible && !prior.index_only);
+    else assert.equal(prior.visibility, "withdrawn");
+    const next = dated(analyze ? { ...paper, title: paper.title + " corrected" } : paper, day(2));
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await read(sid, next)).status, "ok");
+      await publishArticle(id);
+      const saved = await state();
+      assert.equal(saved.proof, null);
+      assert.equal(saved.index_only, false);
+      if (!analyze) assert.equal(saved.visibility, "withdrawn");
+    }
+  }
 });
