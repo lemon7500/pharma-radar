@@ -13,7 +13,7 @@ import { categoryCondition, listedCondition, selectedCondition, xView, type Item
 import { dailyUrl, itemUrl, siteUrl } from "./links.ts";
 import { publicationLabel } from "@aihot/contracts/publication-time";
 import { ALL_RSS_SCOPE, CATEGORY_RSS_SCOPE } from "@aihot/contracts/rss";
-import { publicPublicationTime } from "./time.ts";
+import { publicPublicationTime, publishedWindow } from "./time.ts";
 
 interface FeedMeta {
   id: string;
@@ -117,11 +117,11 @@ export type ItemFeedKind = "selected" | "selected-full" | "all";
 
 export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKey | null, now = new Date()): Promise<string> {
   const includeContent = kind === "selected-full";
+  const window = kind === "all" || category
+    ? sql`AND ${publishedWindow(new Date(now.getTime() - 7 * 86400_000), now)}` : sql``;
   const scope = kind === "all"
-    ? sql`${listedCondition(now)} AND p.eligible AND coalesce(p.published_at, p.discovered_at) > ${now}::timestamptz - interval '7 days'
-        AND coalesce(p.published_at, p.discovered_at) <= ${now}`
-    : sql`${selectedCondition(now)} ${categoryCondition(category, true)}
-        ${category ? sql`AND coalesce(p.published_at, p.discovered_at) >= ${new Date(now.getTime() - 7 * 86400_000)}` : sql``}`;
+    ? sql`${listedCondition(now)} AND p.eligible ${window}`
+    : sql`${selectedCondition(now)} ${categoryCondition(category, true)} ${window}`;
   const rows = await sql<FeedRow[]>`
     WITH page AS MATERIALIZED (
       SELECT p.article_id FROM publications p WHERE ${scope}

@@ -16,9 +16,8 @@ export function publicPublicationTime(row: {
     sourcePrecision: original?.precision, sourceDate: original?.date }, now);
 }
 
-/** Opt-in reader ordering. Original clock bytes are checked before a cast or within-day sort. */
-export function publicationOrderAt(now: Date) {
-  const date = sql`p.research->'bibliography'->>'publishedDate'`;
+/** The original source is needed to distinguish a calendar day from an instant stored at midnight. */
+function sourceClockEvidence() {
   const clock = sql`source_clock.raw->'publicationTime'`;
   const value = sql`${clock}->>'value'`;
   const provedClock = sql`CASE WHEN ${clock}->>'unit' IN ('epoch_s','epoch_ms') THEN
@@ -58,6 +57,25 @@ export function publicationOrderAt(now: Date) {
     AND jsonb_typeof(${clock})='object' AND jsonb_typeof(${clock}->'value') IN ('string','number')
     AND length(${value}) BETWEEN 1 AND 200
     AND ${clock}->>'at'=to_char(${utc},'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+  return { matched, provedClock, unzoned, utc };
+}
+
+/** RSS and v1 keep their original ordering key. A verified calendar day can already be
+ * today in Beijing while its UTC midnight placeholder is still ahead of the clock. */
+export function publishedWindow(start: Date, now: Date) {
+  const at = sql`coalesce(p.published_at, p.discovered_at)`;
+  const { matched, unzoned, utc } = sourceClockEvidence();
+  return sql`${at} >= ${start} AND CASE
+    WHEN ${at} <= ${now} THEN true
+    WHEN p.published_at IS NOT NULL AND p.discovered_at <= ${now} AND ${utc}::date <= ${beijingDate(now)}::date
+      THEN EXISTS (SELECT 1 ${matched} AND (${unzoned}))
+    ELSE false END`;
+}
+
+/** Opt-in reader ordering. Original clock bytes are checked before a cast or within-day sort. */
+export function publicationOrderAt(now: Date) {
+  const date = sql`p.research->'bibliography'->>'publishedDate'`;
+  const { matched, provedClock, unzoned, utc } = sourceClockEvidence();
   const provedInstant = sql`EXISTS (SELECT 1 ${matched} AND (${provedClock}))`;
   const bySource = sql`(SELECT CASE
       WHEN ${provedClock} THEN CASE WHEN p.published_at <= ${now} THEN p.published_at END

@@ -6,7 +6,7 @@ import { newShortId } from "../lib/ids.ts";
 import { categoryCondition, API_ITEM_COLUMNS, API_ITEM_FROM, listedCondition, selectedCondition, type ApiItemRow } from "./items.ts";
 import { publicMatchCondition, searchTerms, withSearchCapacity } from "./pool.ts";
 import { v1Payload, type V1ItemPayload } from "./publish.ts";
-import { publicPublicationTime } from "./time.ts";
+import { publicPublicationTime, publishedWindow } from "./time.ts";
 
 export interface V1ItemsQuery {
   mode: "selected" | "all";
@@ -49,12 +49,14 @@ export async function v1Items(query: V1ItemsQuery, now = new Date()): Promise<V1
     after = { a: c.a, i: c.i };
   }
   const scope = query.mode === "selected" ? selectedCondition(now) : sql`${listedCondition(now)} AND p.eligible`;
+  const inWindow = query.by === "published" ? publishedWindow(windowStart, now)
+    : sql`${sortCol} >= ${windowStart} AND ${sortCol} <= ${now}`;
   const terms = query.q ? searchTerms(query.q) : [];
 
   const run = (db: Db) => db<(ApiItemRow & { sort_at: Date; visible_after: Date | null })[]>`
     SELECT ${API_ITEM_COLUMNS}, p.visible_after, ${sortCol} AS sort_at ${API_ITEM_FROM}
     WHERE ${scope} ${categoryCondition(query.category, true)} ${publicMatchCondition(terms)}
-      AND ${sortCol} >= ${windowStart} AND ${sortCol} <= ${now}
+      AND ${inWindow}
       ${after ? sql`AND (${sortCol}, p.article_id) < (${new Date(after.a)}, ${after.i})` : sql``}
     ORDER BY ${sortCol} DESC, p.article_id DESC
     LIMIT ${query.limit + 1}`;
