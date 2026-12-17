@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sql } from "../db.ts";
+import { sql, type Db } from "../db.ts";
 import { loadAnalyzeInput, buildMaterial } from "../editorial/input.ts";
 import { modelFor } from "../editorial/models.ts";
 import { promptText, promptVersion } from "../editorial/prompts.ts";
@@ -16,6 +16,31 @@ export interface ResearchBackfillResult {
   processed:number; failed:number; disabled?:boolean; waiting?:boolean; deferred?:number;
   reason?:string; remainingDailyCapacity?:number;
 }
+// Explicit retries become eligible independently of the weekly material review.
+// Take one paper from each non-empty lane before its next paper. Compare oldest
+// activity first within a round, even when only one slot is left. PostgreSQL
+// GREATEST ignores nulls. This only orders candidates, it never reserves a slot.
+export async function researchBackfillCandidates(limit: number, articleIds?: string[], db: Db = sql) {
+  if (limit <= 0 || articleIds?.length === 0) return [];
+  return db<{ id: string }[]>`WITH candidates AS (
+    SELECT a.id,
+      CASE WHEN a.research_retry_at IS NOT NULL THEN 'retry'
+           WHEN a.research_enriched_at IS NULL OR a.research_revision IS DISTINCT FROM a.revision
+             OR a.research_processing_version IS DISTINCT FROM ${RESEARCH_PROCESSING_VERSION} THEN 'waiting'
+           ELSE 'routine' END AS lane,
+      a.research_material_fingerprint IS NULL OR a.research_checked_at IS NULL
+        OR a.research_checked_at < now() - interval '7 days' AS review_due,
+      greatest(a.discovered_at, a.research_checked_at, a.research_backfill_attempted_at, a.research_retry_at) AS last_touch
+    FROM articles a JOIN publications p ON p.article_id = a.id
+    WHERE p.visibility = 'public' AND p.eligible AND a.canonical_article_id IS NULL AND a.processing_state='analyzed'
+      ${articleIds ? db`AND a.id IN ${db(articleIds)}` : db``}
+      AND (a.research_backfill_attempted_at IS NULL OR a.research_backfill_attempted_at < now() - interval '24 hours')
+      AND (a.research_retry_at IS NULL OR a.research_retry_at <= now())
+  )
+  SELECT id FROM candidates WHERE lane <> 'routine' OR review_due
+  ORDER BY row_number() OVER (PARTITION BY lane ORDER BY last_touch, id), last_touch, id LIMIT ${limit}`;
+}
+
 export async function backfillResearch(options: { limit?: number; deadline?: number; articleIds?: string[]; enrichMaterial?: typeof enrichResearchMaterial } = {}): Promise<ResearchBackfillResult> {
   if (process.env.RESEARCH_BACKFILL_ENABLED !== "true" || process.env.MODEL_CALLS_ENABLED !== "true" || await researchBackfillPaused()) return { processed: 0, failed: 0, disabled: true };
   const [storage] = await sql<{bytes:number}[]>`SELECT pg_database_size(current_database()) AS bytes`;
@@ -25,15 +50,7 @@ export async function backfillResearch(options: { limit?: number; deadline?: num
   }
   const [used] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM articles WHERE research_backfill_attempted_at >= now() - interval '24 hours'`;
   const limit = Math.max(0, Math.min(options.limit ?? 20, 20 - used!.n));
-  const rows = await sql<{ id: string }[]>`SELECT a.id FROM articles a JOIN publications p ON p.article_id = a.id
-    WHERE p.visibility = 'public' AND p.eligible AND a.canonical_article_id IS NULL AND a.processing_state='analyzed'
-    AND (a.research_enriched_at IS NULL OR a.research_revision IS DISTINCT FROM a.revision
-      OR a.research_processing_version IS DISTINCT FROM ${RESEARCH_PROCESSING_VERSION} OR a.research_material_fingerprint IS NULL
-      OR a.research_checked_at IS NULL OR a.research_checked_at < now() - interval '7 days')
-    ${options.articleIds ? sql`AND a.id IN ${sql(options.articleIds)}` : sql``}
-    AND (a.research_backfill_attempted_at IS NULL OR a.research_backfill_attempted_at < now() - interval '24 hours')
-    AND (a.research_retry_at IS NULL OR a.research_retry_at <= now())
-    ORDER BY a.discovered_at DESC, a.id LIMIT ${limit}`;
+  const rows = await researchBackfillCandidates(limit, options.articleIds);
   let processed = 0, failed = 0, waiting = 0, consecutiveFailures = 0;
   for (const row of rows) {
     if (await researchBackfillPaused()) break;

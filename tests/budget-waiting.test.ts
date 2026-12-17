@@ -259,6 +259,43 @@ test("budget-deferred backfill keeps free material updates readable without fail
   });
 });
 
+test("a refreshed paper resumes at the budget retry without waiting for the weekly check", async () => {
+  const id = await article();
+  await withBackfillProvider(async (provider, name) => {
+    const options = { limit: 1, articleIds: [id], enrichMaterial: async () => {} };
+    try {
+      // A successful past run left a current profile. Age its check and claim.
+      assert.equal((await backfillResearch(options)).processed, 1);
+      assert.equal(provider.hits(), 1);
+      await sql`UPDATE articles SET research_checked_at=now()-interval '8 days',
+        research_backfill_attempted_at=now()-interval '8 days' WHERE id=${id}`;
+      await sql`UPDATE budgets SET per_minute=1 WHERE service=${name}`;
+      const updated = body + " Additional data were obtained in a separate cell culture experiment.";
+      const delayed = await backfillResearch({ ...options, enrichMaterial: async () => {
+        await sql`UPDATE articles SET research_checked_at=now(), research_abstract=${updated} WHERE id=${id}`;
+      } });
+      assert.equal(delayed.deferred, 1);
+      assert.equal(provider.hits(), 1);
+      const [deferred] = await sql`SELECT research_retry_at, research_backfill_attempted_at FROM articles WHERE id=${id}`;
+      assert.ok(deferred!.research_retry_at);
+      assert.equal(deferred!.research_backfill_attempted_at, null);
+      await sql`UPDATE budgets SET per_minute=100 WHERE service=${name}`;
+      await sql`UPDATE articles SET research_retry_at=now()+interval '1 hour' WHERE id=${id}`;
+      assert.equal((await backfillResearch(options)).processed, 0);
+      assert.equal(provider.hits(), 1);
+      await sql`UPDATE articles SET research_retry_at=now() WHERE id=${id}`;
+      assert.equal((await backfillResearch(options)).processed, 1);
+      assert.equal(provider.hits(), 2);
+      const [done] = await sql`SELECT research_retry_at FROM articles WHERE id=${id}`;
+      assert.equal(done!.research_retry_at, null);
+      assert.equal((await backfillResearch(options)).processed, 0);
+      assert.equal(provider.hits(), 2);
+    } finally {
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=${id}`;
+    }
+  });
+});
+
 test("backfill reuses a completed receipt even after its provider budget is stopped", async () => {
   const id = await article();
   await withBackfillProvider(async (provider, name) => {
