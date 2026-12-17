@@ -7,7 +7,7 @@ import { config } from "../config.ts";
 import { sql } from "../db.ts";
 import { escapeXml } from "../lib/text.ts";
 import { proxyBodyImages } from "../media/imgproxy.ts";
-import { reportHeadline, reportIndex } from "./reports.ts";
+import { reportIndexRows } from "./reports.ts";
 import { textToHtml } from "../content/sanitize.ts";
 import { categoryCondition, listedCondition, selectedCondition, xView, type ItemRow } from "./items.ts";
 import { dailyUrl, itemUrl, siteUrl } from "./links.ts";
@@ -28,7 +28,7 @@ const FEEDS: Record<"selected" | "selectedFull" | "all" | "daily", FeedMeta> = {
   selected: { id: "selected", path: "/feed.xml", title: `${SITE.name} — 精选`, description: `最新 50 条 ${SITE.name} 精选摘要，保留标题、站内阅读与原文入口；需要阅读器内全文可改订 /feed/full.xml。`, homePath: "/", pollHintMinutes: 30 },
   selectedFull: { id: "selected-full", path: "/feed/full.xml", title: `${SITE.name} — 精选全文`, description: "与精选摘要相同的最新 50 条；仅对明确允许再分发的来源内联正文，其余仍提供摘要和阅读入口。", homePath: "/", pollHintMinutes: 30 },
   all: { id: "all", path: "/feed/all.xml", title: `${SITE.name} — 全部动态`, description: `${ALL_RSS_SCOPE}保留原订阅顺序，排除低相关和已合并的重复条目。`, homePath: "/all", pollHintMinutes: 30 },
-  daily: { id: "daily", path: "/feed/daily.xml", title: `${SITE.name} ${withSubject("日报")}`, description: `${SITE.name} 每天 08:00 北京时间发布的${withSubject("日报")}，保留最近 30 期。`, homePath: "/daily", pollHintMinutes: 30 },
+  daily: { id: "daily", path: "/feed/daily.xml", title: `${SITE.name} ${withSubject("日报")}`, description: `${SITE.name} ${withSubject("日报")}，提供最近 30 期。各期编制时间见简报。`, homePath: "/daily", pollHintMinutes: 30 },
 };
 
 /** RSS <author> needs an address; a no-reply one on the site's own domain. */
@@ -158,20 +158,18 @@ export async function itemFeed(kind: ItemFeedKind, category: PublicApiCategoryKe
 }
 
 export async function dailyFeed(): Promise<string> {
-  const index = await reportIndex("daily");
-  const rows = index.rows.slice(0, 30);
+  const rows = await reportIndexRows("daily", 30);
   const m = FEEDS.daily;
-  const gone = index.gone;
   const items = rows.map((r) => {
     const url = dailyUrl(r.key);
-    const lead = reportHeadline(r.content, "daily", gone);
+    const lead = r.title;
     const title = lead ? `${SITE.name} ${withSubject("日报")} · ${r.key} — ${lead}` : `${SITE.name} ${withSubject("日报")} · ${r.key}`;
-    const description = `<p>${escapeXml(r.content.lead?.leadParagraph ?? lead ?? "")} — 点击查看完整日报</p>\n<p>via ${escapeXml(SITE.name)} · <a href="${url}">${url}</a></p>`;
+    const description = `<p>${escapeXml(r.leadParagraph ?? lead ?? "")} — 点击查看完整日报</p>\n<p>via ${escapeXml(SITE.name)} · <a href="${url}">${url}</a></p>`;
     return `    <item>
       <title>${cdata(title)}</title>
       <link>${url}</link>
       <description>${cdata(description)}</description>
-      <pubDate>${rfc822(r.generated_at)}</pubDate>
+      <pubDate>${rfc822(new Date(r.generatedAt))}</pubDate>
       <guid isPermaLink="false">daily-${escapeXml(r.key)}</guid>
       <author>${AUTHOR} (${escapeXml(SITE.name)})</author>
     </item>`;

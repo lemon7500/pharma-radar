@@ -38,10 +38,11 @@ const hooks = registerHooks({
 after(() => hooks.deregister());
 
 const { ResearchRecord, ResearchList } = await import("../app/features/research/ResearchRecord.tsx");
-const { ResearchTimeline } = await import("../app/features/research/ResearchTimeline.tsx");
+const { ResearchTimeline, timelineScope, updateDay } = await import("../app/features/research/ResearchTimeline.tsx");
 const { ResearchDetail } = await import("../app/features/research/ResearchDetail.tsx");
 const { FeedItem } = await import("../app/features/feed/FeedItem.tsx");
 
+const days = { closed: new Set<string>(), toggle() {}, reveal() {} };
 const research: ResearchProfile = {
   version: 1,
   bibliography: { doi: "10.1234/source-record", pmid: "12345678", authors: ["Source Author"], journal: "Source Journal", publishedDate: "2026-09-30", publicationTypes: ["Journal Article"], isPreprint: false },
@@ -69,7 +70,7 @@ test("index records consistently show source metadata and the pending note acros
   const views = [
     createElement(ResearchRecord, { item, variant: "editorial" }),
     createElement(ResearchList, { items: [item] }),
-    createElement(ResearchTimeline, { items: [item], editorial: true }),
+    createElement(ResearchTimeline, { days, items: [item], editorial: true }),
     createElement(FeedItem, { item, showTags: true }),
   ];
   for (const view of views) {
@@ -177,6 +178,48 @@ test("review results use the same label in the note, the reading navigation and 
   }
 });
 
+test("day disclosure follows the committed result page, not an in-page anchor", () => {
+  const key = (path: string) => timelineScope(new URL(path, "https://reader.example"));
+  for (const [from, to] of [
+    ["/", "/?focus=ai-pharma"],
+    ["/?from=2026-10-01", "/?from=2026-10-01&page=2"],
+    ["/topics/ai-pharma", "/topics/ai-pharma/page/2"],
+    ["/topics/ai-pharma", "/topics/ai-pharma?area=mechanisms"],
+    ["/topics/ai-pharma", "/topics/tcm-natural-products"],
+  ] as const) {
+    assert.notEqual(key(from), key(to));
+    assert.equal(key(to + "#day-2026-10-01"), key(to + "#day-unknown"));
+  }
+});
+
+test("a date link reveals only its target, even if the reader collapsed the same day again", () => {
+  const first = "2026-10-01", other = "unknown";
+  const initial = { scope: "/", closed: new Set<string>() };
+  const both = updateDay(updateDay(initial, first, "toggle"), other, "toggle");
+  const visited = updateDay(both, first, "reveal");
+  assert.deepEqual([...visited.closed], [other]);
+  assert.equal(updateDay(visited, first, "reveal"), visited);
+  assert.deepEqual(updateDay(updateDay(visited, first, "toggle"), first, "reveal"), visited);
+  assert.deepEqual(updateDay(visited, other, "reveal"), initial);
+  assert.deepEqual([...both.closed], [first, other]);
+  assert.equal(initial.closed.size, 0);
+});
+
+test("dated and undated groups expose distinct focus targets and labelled disclosure buttons", () => {
+  const html = render(createElement(ResearchTimeline, { days, items: [
+    { ...item, publicationTime: { date: "2026-10-01", time: null, precision: "day" } },
+    { ...item, id: "undated", publicationTime: { date: null, time: null, precision: "unknown" } },
+  ] }));
+  for (const [date, label] of [["2026-10-01", "2026年10月01日"], ["unknown", "发表时间待确认"]] as const) {
+    const target = html.match(new RegExp('<section[^>]*id="day-' + date + '"[^>]*>'))?.[0] ?? "";
+    assert.match(target, /tabindex="-1"/i);
+    const toggle = html.match(new RegExp('<button[^>]*aria-controls="entries-' + date + '"[^>]*>'))?.[0] ?? "";
+    assert.ok(toggle.includes('aria-label="收起' + label + '的资料"'));
+    assert.match(toggle, /aria-expanded="true"/);
+    assert.ok(html.includes('<div id="entries-' + date + '">'));
+  }
+});
+
 test("validated publication clocks render on their own line while date-only and unknown entries never use arrival clocks", () => {
   const cases=[
     {date:"2026-10-01",time:"09:35",precision:"time" as const},
@@ -184,7 +227,7 @@ test("validated publication clocks render on their own line while date-only and 
     {date:null,time:null,precision:"unknown" as const},
   ];
   for(const time of cases) {
-    const html=render(createElement(ResearchTimeline,{items:[{...item,publicationTime:time}]}));
+    const html=render(createElement(ResearchTimeline,{days,items:[{...item,publicationTime:time}]}));
     if(time.time) assert.ok(html.includes('<small>09:35</small><small>发表</small>'));
     else assert.ok(!html.includes("09:35"));
     assert.ok(!html.includes("08:30"),"discovery clock must not enter publication display");
@@ -229,14 +272,14 @@ const citation: Citation = {
   role: null, storyPublicId: null, available: true,
 };
 const withdrawn: Citation = { ...citation, itemId: "withdrawn", sourceUrl: "", summary: null, title: "Old study", available: false };
-function issue(overrides: Partial<Issue> = {}) {
+function issue(overrides: Partial<Issue> = {}, index: import("@aihot/contracts/site").ReportNavigationEntry[] = []) {
   const report: Issue = {
     kind: "daily", key: "2026-12-12", title: "Test", revision: 1, generatedAt: "2026-12-12T00:00:00Z",
     windowStart: "2026-12-11T00:00:00Z", windowEnd: "2026-12-12T00:00:00Z",
     highlights: [], sections: [], flashes: [], stories: [], metrics: {}, readingMinutes: 1,
     lead: null, overview: null, cover: null, prev: null, next: null, ...overrides,
   };
-  return render(createElement(ReportPaper, { report, index: [] }));
+  return render(createElement(ReportPaper, { report, index }));
 }
 
 test("empty issues link back to the library without promising nonexistent citations or history", () => {
@@ -305,4 +348,31 @@ test("legacy same-title citations keep distinct originals while collapsing true 
   const second = { ...first, sourceUrl: "https://other.example/same-title" };
   const html = issue({ sections: [{ label: "Notes", summary: null, items: [first, second, first] }] });
   for (const c of [first, second]) assert.equal(html.split('href="' + c.sourceUrl + '"').length - 1, 1);
+});
+
+test("empty briefs offer an earlier issue with a public item, keeping the requested edition", () => {
+  for (const [kind, key, newer, withdrawn, prior, old] of [
+    ["daily", "2026-12-12", "2026-12-13", "2026-12-11", "2026-11-30", "2026-10-30"],
+    ["weekly", "2026-W50", "2026-W51", "2026-W49", "2026-W46", "2026-W45"],
+    ["monthly", "2026-12", "2027-01", "2026-11", "2025-12", "2025-10"],
+  ] as const) {
+    const index = [
+      { key: newer, hasPublicItems: true }, { key, hasPublicItems: true },
+      { key: withdrawn, count: 9, title: "Essay", hasPublicItems: false },
+      { key: prior, hasPublicItems: true }, { key: old, hasPublicItems: true },
+    ];
+    const html = issue({ kind, key, prev: withdrawn }, index);
+    assert.match(html, /药学研究 · /);
+    assert.match(html, /编制于 /);
+    assert.match(html, /按[日周月]汇编/);
+    assert.doesNotMatch(html, /人工智能 ·|每天 08:00|周一出刊|1 日出刊/);
+    assert.match(html, /本期没有入选内容/);
+    assert.match(html, /href="\/all"/);
+    assert.ok(html.includes('href="/' + kind + '/' + withdrawn + '"'));
+    assert.ok(html.includes('href="/' + kind + '/' + prior + '"') && html.includes("查看往期"));
+    assert.match(html, new RegExp('href="/' + kind + '/' + prior + '"[^>]*>查看往期'));
+    assert.doesNotMatch(issue({ kind, key }, index.slice(0, 3)), /查看往期/);
+    assert.doesNotMatch(issue({ kind, key }, [{ key: prior, title: "Legacy", count: 1 }]), /查看往期/);
+    assert.doesNotMatch(issue({ kind, key, flashes: [citation] }, index), /查看往期/);
+  }
 });

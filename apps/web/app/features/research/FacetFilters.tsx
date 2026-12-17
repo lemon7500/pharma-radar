@@ -2,10 +2,10 @@ import { Link } from "react-router";
 import { FACET_GROUPS, parseResearchFilters } from "@aihot/contracts/research";
 import { CATEGORY_LABELS, isCategoryKey, CHANNEL_LABELS, isChannelKey } from "@aihot/contracts/taxonomy";
 import { hrefWith, useReaderNavigation } from "../feed/Filters";
-import { useEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 export function FacetFilters({ base = "/all" }: { base?: string }) {
   const disclosure = useRef<HTMLDetailsElement>(null);
-  useEffect(() => { const media = window.matchMedia("(min-width: 961px)"); const change = () => { if (disclosure.current) disclosure.current.open = media.matches; }; change(); media.addEventListener("change",change); return () => media.removeEventListener("change",change); },[]);
+  useLayoutEffect(() => { const media = window.matchMedia("(min-width: 961px)"); const change = () => { if (disclosure.current) disclosure.current.open = media.matches; }; change(); media.addEventListener("change",change); return () => media.removeEventListener("change",change); },[]);
   const { params } = useReaderNavigation(base);
   const f = parseResearchFilters(params);
   const toggle = (param: keyof typeof f, key: string) => {

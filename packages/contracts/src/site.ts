@@ -155,6 +155,8 @@ export interface OutlineEntry {
 export interface ItemDetail extends ItemSummary {
   researchSources?: Array<{ name:string; url:string }>;
   canonicalId?: string | null;
+  /** Only for a public DOI main record. Null means its publication day is unknown. */
+  canonicalPublicationDate?: string | null;
   readingMode: "full" | "summary-only";
   author: string | null;
   language: string | null;
@@ -369,6 +371,8 @@ export interface ReportIndexEntry {
   title: string | null;
   generatedAt: string;
   count: number;
+  /** At least one currently public item, including flashes. The archive count also includes withdrawals. */
+  hasPublicItems?: boolean;
 }
 
 /** Figures and samples for the about page (site-only; not part of v1). */
@@ -405,4 +409,4 @@ export interface StoryFollowup {
 export interface StoryFollowupsResponse { items: StoryFollowup[]; more: boolean }
 
 /** All issue keys keep numbering and calendars stable; closed daily months omit their titles. */
-export interface ReportNavigationEntry { key: string; title?: string | null; count?: number }
+export interface ReportNavigationEntry { key: string; title?: string | null; count?: number; hasPublicItems?: boolean }

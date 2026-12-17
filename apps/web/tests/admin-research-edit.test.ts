@@ -12,6 +12,30 @@ const structure = JSON.stringify(record, null, 2);
 const material = { kind: "fulltext" as const, text: "private note", sources: JSON.stringify([{label:"Source",url:"https://example.org"}]) };
 const initial: ResearchDraft = { metadata, structure, material };
 
+test("author edits trim at submission without changing order, duplicates or the draft", () => {
+  const authors = ["  Liu M ", "", "Liu M", "   ", " X Li", "王 明\r", ""];
+  const draft = { ...initial, metadata: { ...metadata, authors } };
+  const before = structuredClone(draft);
+  assert.deepEqual(researchChanges(initial, draft), {
+    researchBibliography: { ...metadata, authors: ["Liu M", "Liu M", "X Li", "王 明"] },
+  });
+  assert.deepEqual(draft, before);
+});
+
+test("extra empty lines do not pin a bibliography, but removing all names is an edit", () => {
+  const draft = (authors: string[]) => ({ ...initial, metadata: { ...metadata, authors } });
+  assert.deepEqual(researchChanges(initial, draft([" Li X", "", "Li X ", "\t"])), {});
+  assert.deepEqual(researchChanges(initial, draft(["", " "])), { researchBibliography: draft([]).metadata });
+  assert.deepEqual(researchChanges(draft([]), draft([""])), {});
+});
+
+test("editing other fields does not rewrite untouched author data", () => {
+  const before = { ...initial, metadata: { ...metadata, authors: [" Li X "] } };
+  assert.deepEqual(researchChanges(before, structuredClone(before)), {});
+  const next = { ...before.metadata, journal: "New Journal" };
+  assert.deepEqual(researchChanges(before, { ...before, metadata: next }), { researchBibliography: next });
+});
+
 test("correcting one bibliographic field never pins model research or submits private evidence", () => {
   for (const correction of [{publishedDate:"2026-11-24"}, {doi:"10.1234/test"}, {pmid:"123456"}, {authors:["X Li", "X Li"]}, {journal:null}]) {
     for (const draft of [initial, { ...initial, material:null }]) {

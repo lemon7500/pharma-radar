@@ -1,3 +1,4 @@
+import { REPORT_CACHE_CONTROL } from "@aihot/contracts/http-policy";
 import { SITE, withSubject } from "@aihot/industry/site";
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/report-latest";
@@ -20,21 +21,21 @@ export function meta({ loaderData, location }: Route.MetaArgs) {
   const kind = loaderData?.kind ?? "daily";
   return pageMeta({
     title: `研究${KIND_LABEL[kind]}`,
-    description: kind === "daily" ? `${SITE.name} 每天 08:00（北京时间）发布的${withSubject("日报")}。` : kind === "weekly" ? "每周综合回顾。" : "每月盘点。",
+    description: kind === "daily" ? `${SITE.name} ${withSubject("日报")}，按日汇编药学研究进展，标明资料窗口和编制时间。` : kind === "weekly" ? "每周综合回顾。" : "每月盘点。",
     path: location.pathname,
     image: `/og/pages/${kind}.png`,
   });
 }
 
 export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=600, stale-while-revalidate=300" };
+  return { "Cache-Control": REPORT_CACHE_CONTROL };
 }
 
 export default function ReportLatestPage() {
   const { kind, report, index, today } = useLoaderData<typeof loader>();
   return (
     <ReportLayout kind={kind} index={index} current={report?.key ?? null} today={today}>
-      {report ? <ReportPaper report={report} index={index} /> : <EmptyState title={`还没有发布研究${KIND_LABEL[kind]}`}>第一期发布后会出现在这里。</EmptyState>}
+      {(entries) => report ? <ReportPaper report={report} index={entries} /> : <EmptyState title={`还没有发布研究${KIND_LABEL[kind]}`}>第一期发布后会出现在这里。</EmptyState>}
     </ReportLayout>
   );
 }

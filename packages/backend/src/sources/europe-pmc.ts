@@ -16,6 +16,17 @@ export function europePmcQuery(url: string, from: string, to: string): string {
   return `${query.replace(/\s*sort_date:[yn]\b/gi, "").replace(/FIRST_PDATE:\[[^\]]+\]/gi, `FIRST_PDATE:[${from} TO ${to}]`)} sort_date:y`;
 }
 
+// Older v1 windows may have no history. If present it contains only digests
+// of the previous positions in this window, never its current position.
+function validPosition(w: Window): boolean {
+  const { recentCursorHashes: history = [] } = w;
+  if (!Array.isArray(history) || history.length > 8
+    || !history.every(h => typeof h === "string" && /^[a-f0-9]{64}$/.test(h))
+    || new Set(history).size !== history.length) return false;
+  if (w.cursor === "*") return w.read === 0 && w.hitCount === 0 && history.length === 0;
+  return w.read > 0 && w.hitCount > 0 && !history.includes(cursorHash(w.cursor));
+}
+
 /** Validate the entire saved chain before the newest request. Dropping a damaged
  * window or trusting its query could lose earlier pages even if this run succeeds. */
 function validProgress(saved: EuropePmcCursor, url: string): boolean {
@@ -27,7 +38,7 @@ function validProgress(saved: EuropePmcCursor, url: string): boolean {
       || w.query !== europePmcQuery(url, w.from, w.to)
       || typeof w.cursor !== "string" || !w.cursor.trim()
       || !Number.isSafeInteger(w.read) || w.read < 0
-      || !Number.isSafeInteger(w.hitCount) || w.hitCount < 0) return false;
+      || !Number.isSafeInteger(w.hitCount) || w.hitCount < 0 || !validPosition(w)) return false;
     // The total can shrink between reads. A pending token may outlive that change.
     previousEnd = w.to;
   }
@@ -179,12 +190,26 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   const queryKey = europePmcQuery(String(source.config.url), "DATE_FROM", "DATE_TO");
   const saved = source.cursor?.europePmc;
   // A changed source query starts a new bounded window instead of applying an old cursor to it.
-  const resume = saved?.version === 1 && saved.queryKey === queryKey;
+  // All v1 keys include the sort directive. Unknown formats are not evidence
+  // that the user changed the search. Keep the old boundary for inspection.
+  if (saved != null && (saved.version !== 1 || typeof saved.queryKey !== "string" || !saved.queryKey.endsWith(" sort_date:y"))) {
+    throw new FetchError("Europe PMC invalid saved progress");
+  }
+  const resume = saved?.queryKey === queryKey;
   if (resume && !validProgress(saved, String(source.config.url))) throw new FetchError("Europe PMC invalid saved progress");
   const state: EuropePmcCursor = resume ? structuredClone(saved) : { version: 1, queryKey, windows: [], queuedThrough: today };
   const makeWindow = (start: string, end: string): Window => ({ from: start, to: end, query: europePmcQuery(String(source.config.url), start, end), cursor: "*", read: 0, hitCount: 0 });
-  if (!state.windows.length) { state.windows.push(makeWindow(from, today)); state.queuedThrough = today; }
-  else if (state.queuedThrough < today) {
+  if (!state.windows.length) {
+    const recent = makeWindow(from, today);
+    // A completed chain still has a coverage boundary. A long outage can
+    // leave dates before the newest page's range, even with no pending token.
+    if (state.queuedThrough < from) {
+      const gap = makeWindow(state.queuedThrough, from);
+      if (gap.query !== recent.query) state.windows.push(gap);
+    }
+    state.windows.push(recent);
+    state.queuedThrough = today;
+  } else if (state.queuedThrough < today) {
     // Date boundaries overlap deliberately: a repeated paper is a discovery, never a missing day.
     state.windows.push(makeWindow(state.queuedThrough, today)); state.queuedThrough = today;
   }
@@ -232,7 +257,16 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     const token = data.nextCursorMark;
     const next = typeof token === "string" && token.trim() && token !== cursor && token !== "*" ? token : null;
     // Count rows in this fixed window only. A short page need not be the last one.
-    if (alreadyRead + count < hitCount && (!next || !count)) throw new FetchError("Europe PMC missing continuation cursor");
+    if (alreadyRead + count < hitCount && (!next || !count)) {
+      // An empty page cannot advance even with a fresh token. Only report a
+      // fixed category, never the upstream token, response or window.
+      if (!count) throw new FetchError("Europe PMC empty page before total");
+      if (token == null) throw new FetchError("Europe PMC missing continuation cursor");
+      if (typeof token !== "string") throw new FetchError("Europe PMC non-string cursor");
+      if (!token.trim()) throw new FetchError("Europe PMC blank cursor");
+      if (token === "*") throw new FetchError("Europe PMC restart cursor");
+      throw new FetchError("Europe PMC unchanged cursor");
+    }
     return { next, hitCount, count };
   };
   const advance = (window: Window, result: Awaited<ReturnType<typeof fetchPage>>) => {
@@ -242,7 +276,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
       // Detect cycles across runs without copying old raw tokens or mixing date windows.
       const recent = Array.isArray(window.recentCursorHashes) ? window.recentCursorHashes.slice(-7) : [];
       if (window.cursor !== "*") recent.push(cursorHash(window.cursor));
-      if (recent.includes(cursorHash(result.next))) throw new FetchError("Europe PMC missing continuation cursor");
+      if (recent.includes(cursorHash(result.next))) throw new FetchError("Europe PMC missing continuation cursor: cycle");
       window.recentCursorHashes = recent;
       window.cursor = result.next;
     }
@@ -252,10 +286,17 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   latestCount = latest.count;
   latestHasUnread = latest.count < latest.hitCount && !!latest.next;
   // Reuse this page when it is exactly the start of the pending window.
-  if (state.windows[0]?.query === latestQuery && state.windows[0]?.cursor === "*") advance(state.windows[0], latest);
-  while (pages < 3 && state.windows.length) {
+  // A gap can end on request three. Reusing the page once costs no extra request.
+  let canReuseLatest = true;
+  while (state.windows.length) {
     const window = state.windows[0]!;
-    advance(window, await fetchPage(window.query, window.cursor, window.read));
+    if (canReuseLatest && window.query === latestQuery && window.cursor === "*") {
+      canReuseLatest = false;
+      advance(window, latest);
+    } else {
+      if (pages >= 3) break;
+      advance(window, await fetchPage(window.query, window.cursor, window.read));
+    }
   }
   const unique = await consolidatePages(candidates, options.readOwners);
   return { candidates: unique, cursor: state, detail: {

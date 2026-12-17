@@ -32,6 +32,8 @@ export function hrefWith(base: string, params: URLSearchParams, patch: Record<st
   }
   sp.delete("page");
   sp.delete("cursor");
+  // The search shortcut requests focus only for its initial visit.
+  if (base === "/all") sp.delete("search");
   const s = sp.toString();
   return s ? `${base}?${s}` : base;
 }

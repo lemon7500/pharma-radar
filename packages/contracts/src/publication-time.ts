@@ -96,6 +96,16 @@ export function publicationTime(item: {
   return date ? { date, time: null, precision: "day" } : { date: null, time: null, precision: "unknown" };
 }
 
+/** Compare calendar days only. Neither record supplies missing precision for the other. */
+export function mergedPublicationNotice(date: string | null, mainDate?: string | null): string {
+  const intro = "同一 DOI 的资料已归并，此处保留旧记录。";
+  if (mainDate === undefined) return intro;
+  if (!mainDate) return intro + "主记录的发表日期待确认。";
+  if (!date) return intro + `主记录的发表日期为 ${mainDate}。`;
+  return date === mainDate ? intro
+    : intro + `两条记录的发表日期不同，主记录显示 ${mainDate}。请核对原文。`;
+}
+
 export function publicationLabel(value: PublicationTime): string {
   return value.date ? `${value.date}${value.time ? ` ${value.time} (UTC+08:00)` : ""}` : "发表时间待确认";
 }

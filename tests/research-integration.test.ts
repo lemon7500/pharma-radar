@@ -6,7 +6,7 @@ import {upsertMaterial} from '@aihot/backend/content/materials';
 import {normalizeBibliography,validateResearchExtraction} from '@aihot/backend/research/profile';
 import {publishArticle} from '@aihot/backend/publication/publish';
 import {loadPool} from '@aihot/backend/publication/pool';
-import {loadItemDetail,exportMarkdown} from '@aihot/backend/publication/detail';
+import {loadItemDetail,siteItemDetail,exportMarkdown} from '@aihot/backend/publication/detail';
 import {loadItemShare} from '@aihot/backend/publication/og';
 import {overrideFields,rerun,setVisibility} from '@aihot/backend/admin/content';
 import {reconcileResearchDoi} from '@aihot/backend/research/enrich';
@@ -52,6 +52,89 @@ test('own DOI deduplicates across sources and keeps discoveries; existing aliase
  await setVisibility(representative!.article_id,{visibility:'withdrawn',version:0,reason:'撤回来源测试'},'test-editor');
  const [remaining]=await sql`SELECT article_id FROM publications WHERE article_id=ANY(${affected}) AND eligible AND visibility='public'`;
  assert.ok(remaining);assert.notEqual(remaining!.article_id,representative!.article_id);
+});
+test('old DOI links distinguish corrected publication dates without copying the main record',async()=>{
+ const doi=`10.1234/${T}-dates`;
+ const first=await record(121,doi),other=await record(122);
+ await sql`UPDATE articles SET bibliography=${sql.json({...bib,doi} as never)} WHERE id=${other}`;
+ for (const id of await reconcileResearchDoi(other)) await publishArticle(id);
+ const [pair]=await sql`SELECT id,canonical_article_id AS parent FROM articles WHERE id IN (${first},${other}) AND canonical_article_id IS NOT NULL`;
+ const {id,parent}=pair!;
+ const beforeDay=await loadItemDetail(id,new Date('2026-09-19T15:59:59Z'));
+ assert.equal(beforeDay.kind,'found');
+ assert.equal(beforeDay.detail.publicationTime?.date,null);
+ assert.equal(beforeDay.detail.canonicalPublicationDate,null);
+ const read=async()=>{
+  const page=await loadItemDetail(id);
+  assert.equal(page.kind,'found');
+  const note=await exportMarkdown(id);
+  assert.ok(note);
+  return {detail:page.detail,note:note.body};
+ };
+ const same=await read();
+ assert.equal(same.detail.canonicalId,parent);
+ assert.equal(same.detail.canonicalPublicationDate,'2026-09-20');
+ assert.ok(same.note.includes(`/items/${parent}`));
+ assert.doesNotMatch(same.note,/日期不同/);
+ await overrideFields(parent,{fields:{researchBibliography:{...bib,doi,publishedDate:'2026-08-15'}},version:0,reason:'核对主记录发表日期'},'test-editor');
+ const corrected=await read();
+ for(const original of [false,true]){
+  const site=siteItemDetail(corrected.detail,original);
+  assert.equal(site.id,id);assert.equal(site.canonicalId,parent);
+  assert.equal(site.publicationTime?.date,'2026-09-20');assert.equal(site.canonicalPublicationDate,'2026-08-15');
+ }
+ assert.equal(corrected.detail.id,id);
+ assert.equal(corrected.detail.publicationTime?.date,'2026-09-20');
+ assert.equal(corrected.detail.canonicalPublicationDate,'2026-08-15');
+ assert.match(corrected.note,/旧入口记录的发表时间：2026-09-20/);
+ assert.match(corrected.note,/日期不同.*2026-08-15/);
+ assert.ok(corrected.note.includes(`/items/${parent}`));
+ const primary=await exportMarkdown(parent);
+ assert.ok(primary);assert.match(primary.body,/发表时间：2026-08-15/);
+ assert.doesNotMatch(primary.body,/旧入口|2026-09-20/);
+ await overrideFields(parent,{fields:{},clear:['researchBibliography'],version:1,reason:'撤销测试更正'},'test-editor');
+ assert.equal((await read()).detail.canonicalPublicationDate,'2026-09-20');
+ // Simulate an unavailable day in the public projection, never infer one from discovery time.
+ await sql`UPDATE publications SET published_at=NULL,research=jsonb_set(research,'{bibliography,publishedDate}','null') WHERE article_id=${parent}`;
+ const missing=await read();
+ assert.equal(missing.detail.canonicalId,parent);
+ assert.equal(missing.detail.canonicalPublicationDate,null);
+ assert.match(missing.note,/主记录的发表日期待确认/);
+ assert.doesNotMatch(missing.note,/日期不同/);
+ await publishArticle(parent);
+ await sql`UPDATE publications SET published_at=NULL,research=jsonb_set(research,'{bibliography,publishedDate}','null') WHERE article_id=${id}`;
+ const oldUnknown=await read();
+ assert.equal(oldUnknown.detail.publicationTime?.date,null);
+ assert.equal(oldUnknown.detail.canonicalPublicationDate,'2026-09-20');
+ assert.match(oldUnknown.note,/主记录的发表日期为 2026-09-20/);
+ assert.doesNotMatch(oldUnknown.note,/日期不同/);
+});
+test('an outdated DOI pointer cannot supply a restricted main link, date or source',async()=>{
+ const id=await record(123),parent=await record(124);
+ await sql`UPDATE articles SET canonical_article_id=${parent} WHERE id=${id}`;
+ const restricted=async()=>{
+  const page=await loadItemDetail(id);
+  assert.equal(page.kind,'found');
+  assert.equal(page.detail.canonicalId,null);
+  assert.equal(page.detail.canonicalPublicationDate,undefined);
+  assert.ok(!page.detail.researchSources?.some(s=>s.url.endsWith('/124')));
+  const note=await exportMarkdown(id);
+  assert.ok(note);assert.ok(!note.body.includes(parent));assert.doesNotMatch(note.body,/查看主记录/);
+ };
+ await restricted(); // different DOI
+ await sql`UPDATE publications SET research=jsonb_set(research,'{bibliography,doi}',to_jsonb(${`10.1234/${T}-123`}::text)),visibility='summary-only' WHERE article_id=${parent}`;
+ await restricted();
+ await sql`UPDATE publications SET visibility='withdrawn' WHERE article_id=${parent}`;
+ await restricted();
+ await sql`UPDATE publications SET visibility='public',source_id=${S2} WHERE article_id=${parent}`;
+ const valid=await loadItemDetail(id);assert.equal(valid.kind,'found');
+ assert.equal(valid.detail.canonicalId,parent);assert.equal(valid.detail.canonicalPublicationDate,'2026-09-20');
+ const ancestor=await record(125);
+ await sql`UPDATE articles SET canonical_article_id=${ancestor} WHERE id=${parent}`;
+ await restricted();
+ await sql`UPDATE articles SET canonical_article_id=NULL WHERE id=${parent}`;
+ await sql`UPDATE sources SET participation_mode='hot_signal' WHERE id=${S2}`;
+ try {await restricted()} finally {await sql`UPDATE sources SET participation_mode='editorial' WHERE id=${S2}`}
 });
 test('share images and exported reading notes hide unverified legacy claims and retain supported research',async()=>{
  const id=await record(7);

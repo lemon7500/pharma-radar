@@ -191,7 +191,7 @@ export function publicResearchScope(row: Pick<ItemRow, "source_id" | "source_kin
   return confirmedBrief || legacyBrief ? { ...r, materialKind: "publisher-summary" } : r;
 }
 
-export function toItemSummary(row: ItemRow): ItemSummary {
+export function toItemSummary(row: ItemRow, now = new Date()): ItemSummary {
   const x = row.channel === "x" ? xView(row, true) : null;
   return {
     id: row.id,
@@ -212,7 +212,7 @@ export function toItemSummary(row: ItemRow): ItemSummary {
     },
     links: { aihot: `/items/${row.id}`, original: row.url },
     publishedAt: row.published_at?.toISOString() ?? null,
-    publicationTime: publicPublicationTime(row),
+    publicationTime: publicPublicationTime(row, now),
     discoveredAt: row.discovered_at.toISOString(),
     timelineAt: row.timeline_at.toISOString(),
     category: (row.category as CategoryKey | null) ?? null,

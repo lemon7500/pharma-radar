@@ -145,10 +145,13 @@ async function prepareUpload(seed: string, draft: FeedbackDraft, file: File, sig
 
 export class FeedbackSubmission {
   private text: { draft: FeedbackDraft; id: string } | null = null;
+  // Keep only the latest submitted or restored text in memory for undo after a lost receipt.
+  private retryText: typeof this.text = null;
   private seed?: string;
 
   restore(draft: FeedbackDraft, id?: string, attachmentSeed?: string) {
     this.text = isDraftKey(id) ? { draft: { ...draft }, id } : null;
+    this.retryText = this.text;
     this.seed = isDraftKey(attachmentSeed) ? attachmentSeed : undefined;
   }
 
@@ -156,12 +159,22 @@ export class FeedbackSubmission {
     return this.seed ??= crypto.randomUUID();
   }
 
-  prepareText(draft: FeedbackDraft): string {
-    const previous = this.text?.draft;
-    if (!previous || previous.content !== draft.content || previous.email !== draft.email || previous.pageUrl !== draft.pageUrl) {
-      this.text = { draft: { ...draft }, id: crypto.randomUUID() };
+  // Another tab or a reload may only see the last edit if saving at submit time fails.
+  saveEdit(store: FeedbackDraftStore, draft: FeedbackDraft, attached = false, legacyAttachment = false): DraftStatus {
+    if (attached || (!draft.content && !draft.email)) this.text = null;
+    let key: string | undefined;
+    if (typeof crypto.randomUUID === "function") {
+      if (attached && !legacyAttachment) key = this.attachmentSeed();
+      if (!attached && (draft.content || draft.email)) key = this.prepareText(draft);
     }
-    return this.text!.id;
+    return store.save(draft, attached, key);
+  }
+
+  prepareText(draft: FeedbackDraft): string {
+    const match = [this.text, this.retryText].find(entry => entry && entry.draft.content === draft.content
+      && entry.draft.email === draft.email && entry.draft.pageUrl === draft.pageUrl);
+    this.text = match ?? { draft: { ...draft }, id: crypto.randomUUID() };
+    return this.text.id;
   }
 
   async send(draft: FeedbackDraft, file: File | null, fetcher: typeof fetch = fetch, timeoutMs = 30_000): Promise<Response> {
@@ -174,10 +187,11 @@ export class FeedbackSubmission {
     form.set("pageUrl", draft.pageUrl);
     if (file) form.set("screenshot", file, "screenshot");
     signal.throwIfAborted();
+    if (!file) this.retryText = this.text;
     return fetcher("/api/site/feedback", { method: "POST", body: form, signal });
   }
 
-  complete() { this.text = null; this.seed = undefined; }
+  complete() { this.text = null; this.retryText = null; this.seed = undefined; }
 }
 
 /** Only prefill the public path. Query strings and fragments can contain private state. */

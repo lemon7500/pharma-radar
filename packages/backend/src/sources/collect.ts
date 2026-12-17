@@ -38,6 +38,12 @@ function pmcFailure(error: unknown, phase: PmcPhase, ordinal: number): string {
       case "Europe PMC unmapped records; cursor retained": return where + "文献字段映射失败";
       case "Europe PMC invalid hit count": return where + "命中数异常";
       case "Europe PMC missing continuation cursor": return where + "缺少续页标记";
+      case "Europe PMC empty page before total": return where + "未读完却返回空页";
+      case "Europe PMC non-string cursor": return where + "续页标记类型异常";
+      case "Europe PMC blank cursor": return where + "续页标记为空白";
+      case "Europe PMC restart cursor": return where + "续页标记指向起点";
+      case "Europe PMC unchanged cursor": return where + "续页标记未变化";
+      case "Europe PMC missing continuation cursor: cycle": return where + "续页标记回到已读位置";
     }
   }
   if (error instanceof Error) {

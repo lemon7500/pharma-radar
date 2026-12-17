@@ -1,6 +1,7 @@
 import { SITE, withSubject } from "@aihot/industry/site";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { isRouteErrorResponse, Link, useLoaderData, useLocation, useNavigate, useRouteError } from "react-router";
+import { isRouteErrorResponse, Link, useLoaderData, useLocation, useNavigate, useNavigation, useRevalidator, useRouteError } from "react-router";
+import { ordinaryVisit } from "../lib/library-return-focus";
 import { currentPageRetryHref, PageLoadError, restoreRetryAnchor } from "../components/ui/PageLoadError";
 import type { Route } from "./+types/item";
 import type { SiteItemDetail } from "@aihot/contracts/site";
@@ -36,7 +37,19 @@ export function ErrorBoundary() {
   // Fragments are absent from the HTTP request. Match SSR until hydration completes.
   const [mounted, setMounted] = useState(false);
   useEffect(() => { setMounted(true); }, []);
-  return <PageLoadError status={status} retryHref={currentPageRetryHref(pathname, search, mounted ? hash : "")} />;
+  const { state, revalidate } = useRevalidator();
+  const navigation = useNavigation();
+  // Retain the shell's per-entry library layout and focus. Fragment retries
+  // still need the document reload and anchor restoration in PageLoadError.
+  const retryHref = currentPageRetryHref(pathname, search, mounted ? hash : "");
+  return <PageLoadError status={status} retryHref={retryHref} retry={status === 503 && !hash ? {
+    pending: state === "loading",
+    onClick(event) {
+      if (!ordinaryVisit(event) || event.currentTarget.href !== window.location.href) return;
+      event.preventDefault();
+      if (state === "idle" && navigation.state === "idle") void revalidate();
+    },
+  } : undefined} />;
 }
 
 export function meta({ loaderData, error }: Route.MetaArgs) {
