@@ -68,6 +68,10 @@ async function seedCopy(db:ReturnType<typeof postgres>) {
       VALUES ('item','s1','item','http://127.0.0.1:1/item','Fixture',now(),now())`;
     await tx`INSERT INTO receipts(id,logical_key,service,purpose,status,origin)
       VALUES (1,'fixture','test','offline','completed','imported')`;
+    await tx`INSERT INTO receipts(id,logical_key,service,purpose,status,attempts)
+      VALUES (2,'blocked','llm','offline','unknown',1)`;
+    await tx`INSERT INTO receipt_attempts(id,receipt_id,attempt,service,status,workload_class)
+      VALUES (1,2,1,'llm','unknown','recent')`;
     await tx`INSERT INTO analyses(id,article_id,input_revision,origin) VALUES (1,'item',1,'rule')`;
     await tx`INSERT INTO publications(article_id,analysis_id,title,source_id,channel,url,discovered_at,timeline_at,sort_at)
       SELECT id,1,title,source_id,'news',url,discovered_at,timeline_at,timeline_at FROM articles`;
@@ -150,7 +154,7 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
     assert.equal(left!.n,0);
     await restored.unsafe("DROP TYPE public.sources");
     await restore();
-    for(const table of ["sources","receipts","analyses"]) {
+    for(const table of ["sources","receipts","receipt_attempts","analyses"]) {
       const [original]=await sql.unsafe(`SELECT count(*)::int AS n FROM ${table}`);
       const copiedRows:Array<{n:number}>=await restored.unsafe<{n:number}[]>(`SELECT count(*)::int AS n FROM ${table}`);
       assert.equal(copiedRows[0]!.n,original!.n,`${table} restored without losing rows`);
@@ -175,6 +179,12 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
         (SELECT count(*)::int FROM public.publications WHERE article_id='item' AND analysis_id=1) AS publications`;
       assert.equal(row!.sources,5);
       assert.equal(row!.publications,1);
+      const [blocked]=await db`SELECT count(*)::int AS n FROM public.receipts r
+        JOIN public.receipt_attempts a ON a.receipt_id=r.id AND a.attempt=r.attempts
+        WHERE r.logical_key='blocked' AND r.status='unknown' AND a.status='unknown'
+          AND r.origin='live' AND r.service='llm' AND r.attempts=1
+          AND a.origin='live' AND a.service='llm' AND a.workload_class='recent'`;
+      assert.equal(blocked!.n,1);
     };
     await seedCopy(restored);
     const stageAt=writes.length;
@@ -210,7 +220,7 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
       const publishAt=writes.length;
       const migrations=(await readdir("database/migrations")).filter(n=>n.endsWith(".sql")).length;
       const expected={cloudBackupRestored:true,sources:5,migrations,rlsAllPublicTables:true,
-        counts:{articles:1,analyses:1,receipts:1,publications:1}};
+        counts:{articles:1,analyses:1,receipts:2,publications:1}};
       await withVerifier(verifyUrl,async db=>{
         const result=await verify(manual);
         assert.ok(result===JSON.stringify(expected));
@@ -230,6 +240,32 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
         await assertFixture(db);
       });
       checkPublished();
+    });
+
+    await t.test("a missing live attempt stops publication and leaves both generations intact",async()=>{
+      // Isolate this failure in the in-memory storage stub.
+      const published=new Map(files);
+      const invalid={...manual,GITHUB_RUN_ID:"703"};
+      await restored!`DELETE FROM public.receipt_attempts WHERE receipt_id=2`;
+      const invalidAt=writes.length;
+      await stage(invalid);
+      const next=JSON.parse(JSON.parse(files.get(pending)!.toString()).after);
+      checkWrites(invalidAt,[["POST",pending],["POST",next.parts[0]]]);
+      for(const [name,data] of published) assert.ok(files.get(name)?.equals(data));
+      const checkInvalid=watchStorage(files,()=>writes.length);
+      await withVerifier(verifyUrl,async db=>{
+        await assert.rejects(verify(invalid),/^Error: Restored application schema validation failed$/);
+        const [row]=await db`SELECT count(*)::int AS n FROM public.receipts WHERE status='unknown'`;
+        assert.equal(row!.n,1);
+        const [missing]=await db`SELECT count(*)::int AS n FROM public.receipt_attempts`;
+        assert.equal(missing!.n,0);
+        checkInvalid();
+      });
+      // Reset only the synthetic fixtures for the independent source-count test below.
+      files.clear();
+      for(const [name,data] of published) files.set(name,data);
+      await seedCopy(restored!);
+      await assertFixture(restored!);
     });
 
     await t.test("successful SQL import with wrong source count cannot publish or retire latest",async()=>{

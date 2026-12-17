@@ -97,8 +97,47 @@ test("restore verification accepts a complete database and rejects incomplete sn
       });
     }
 
+    // Imported history may have no attempt, and 0022 retained only the last legacy ordinal.
+    // Use a real retry, a late earlier answer, both workload classes and all current outcomes.
+    await tx`INSERT INTO public.receipts(id,logical_key,service,purpose,status,attempts) VALUES
+      (2,'blocked','llm','offline','unknown',3), (3,'rejected','llm','offline','failed',1),
+      (4,'retry','llm','offline','completed',2), (5,'waiting','llm','offline','pending',1),
+      (6,'result','llm','offline','received',1), (7,'invalid','llm','offline','failed',1),
+      (8,'legacy','llm','offline','completed',0)`;
+    await tx`INSERT INTO public.receipts(id,logical_key,service,purpose,status,attempts,origin) VALUES
+      (9,'retried-import','llm','offline','unknown',2,'imported'),
+      (10,'retried-replay','llm','offline','unknown',2,'replay')`;
+    await tx`INSERT INTO public.receipt_attempts(id,receipt_id,attempt,service,status,workload_class) VALUES
+      (2,2,3,'llm','unknown','recent'), (3,3,1,'llm','failed','background'),
+      (4,4,1,'llm','received','recent'), (5,4,2,'llm','received','background'),
+      (6,5,1,'llm','pending','recent'), (7,6,1,'llm','received','background'),
+      (8,7,1,'llm','received','recent'), (9,8,1,'llm','received','background'),
+      (10,9,2,'llm','unknown','recent'), (11,10,2,'llm','unknown','background'),
+      (12,9,1,'llm','failed','background')`;
+    const populated = {...report, counts: {...report.counts, receipts: 10}};
+    await t.test("legacy ordinals, live retries and blocked attempts survive verification", async () => {
+      assert.deepEqual(await checkRestoredDatabase(tx), populated);
+    });
+
     // Renames preserve the table count. A count-only verifier must not pass these cases.
     const cases = [
+      ["missing current attempt despite earlier answer", "DELETE FROM public.receipt_attempts WHERE id=5"],
+      ["empty live history", "DELETE FROM public.receipt_attempts"],
+      ["unknown outcome silently released", "UPDATE public.receipts SET status='failed' WHERE id=2"],
+      ["unknown attempt lost", "UPDATE public.receipt_attempts SET status='failed' WHERE id=2"],
+      ["pending answer marked successful", "UPDATE public.receipt_attempts SET status='received' WHERE id=6"],
+      ["wrong attempt service", "UPDATE public.receipt_attempts SET service='other' WHERE id=4"],
+      ["live attempt excluded from budget", "UPDATE public.receipt_attempts SET origin='replay' WHERE id=2"],
+      ["invalid attempt number", "UPDATE public.receipt_attempts SET attempt=0 WHERE id=4"],
+      ["unexpected future attempt", "UPDATE public.receipt_attempts SET attempt=3 WHERE id=4"],
+      ["missing budget timestamp column", "ALTER TABLE public.receipt_attempts DROP COLUMN started_at"],
+      ["disabled workload guard", "ALTER TABLE public.receipt_attempts DISABLE TRIGGER receipt_attempt_workload_immutable"],
+      ["missing workload guard", "DROP TRIGGER receipt_attempt_workload_immutable ON public.receipt_attempts"],
+      ["missing legacy live mapping", "DELETE FROM public.receipt_attempts WHERE id=9"],
+      ["live retry on an imported receipt remains blocked", "UPDATE public.receipts SET status='failed' WHERE id=9"],
+      ["live retry on a replayed receipt remains blocked", "UPDATE public.receipts SET status='failed' WHERE id=10"],
+      ["missing latest live retry on imported history", "DELETE FROM public.receipt_attempts WHERE id=10"],
+      ["latest live retry relabeled as replay", "UPDATE public.receipt_attempts SET origin='replay' WHERE id=10"],
       ["missing migration", "DELETE FROM schema_migrations WHERE name='0049_feedback_screenshot_cleanup.sql'"],
       ["same number of migrations with an unrelated name", "UPDATE schema_migrations SET name='0049_unrelated.sql' WHERE name='0049_feedback_screenshot_cleanup.sql'"],
       ["missing screenshot cleanup column despite recorded migration", "ALTER TABLE public.feedback DROP COLUMN screenshot_cleanup_key"],
@@ -132,7 +171,7 @@ test("restore verification accepts a complete database and rejects incomplete sn
         }), error => error === rollback);
       });
     }
-    assert.deepEqual(await checkRestoredDatabase(tx), report);
+    assert.deepEqual(await checkRestoredDatabase(tx), populated);
     throw rollback;
   }), error => error === rollback);
 });
