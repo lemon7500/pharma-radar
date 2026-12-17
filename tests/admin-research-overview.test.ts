@@ -46,3 +46,41 @@ test("admin counts distinct waiting papers at the scanner's exact time boundarie
     throw rollback;
   }), err => err === rollback);
 });
+
+test("backfill history covers the whole day and only returns verified task and item counts", async () => {
+  assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(new URL(process.env.DATABASE_URL!).hostname));
+  const rollback = new Error("rollback task fixtures");
+  await assert.rejects(sql.begin("isolation level repeatable read", async tx => {
+    const before = (await researchOverview(tx)).history;
+    await tx`INSERT INTO job_runs(job,status,started_at,finished_at,detail)
+      SELECT 'research.backfill','ok',now()-interval '23 hours',now(),
+        '{"waiting":true,"reason":"priority-work"}'::jsonb FROM generate_series(1,81)`;
+    await tx`INSERT INTO job_runs(job,status,started_at,finished_at,detail) VALUES
+      ('research.backfill','running',now(),NULL,NULL),
+      ('research.backfill','failed',now(),now(),NULL),
+      ('research.backfill','skipped',now(),now(),NULL),
+      ('research.backfill','ok',now(),now(),'{"processed":0,"failed":0,"disabled":true}'),
+      ('research.backfill','ok',now(),now(),'{"processed":5,"failed":1,"waiting":true,"reason":"budget-or-receipt","deferred":1,"remainingDailyCapacity":10}'),
+      ('research.backfill','ok',now(),now(),'{"processed":2,"failed":0,"waiting":false,"deferred":0,"remainingDailyCapacity":0}'),
+      ('research.backfill','ok',now(),now(),'{"processed":0,"failed":0,"waiting":false,"deferred":0,"remainingDailyCapacity":20}'),
+      ('research.backfill','ok',now(),now(),'{"waiting":true,"reason":"private-marker"}'),
+      ('research.backfill','ok',now(),now(),'{"processed":1,"failed":0,"disabled":true}'),
+      ('research.backfill','ok',now(),now(),'{"processed":"1","failed":0,"waiting":false,"deferred":0,"remainingDailyCapacity":1}'),
+      ('research.backfill','ok',now(),now(),'{"processed":-1,"failed":1,"waiting":false,"deferred":0,"remainingDailyCapacity":1}'),
+      ('research.backfill','ok',now(),now(),'{"processed":0,"failed":0,"waiting":false,"deferred":1,"remainingDailyCapacity":1}'),
+      ('research.backfill','ok',now(),now(),'false'),
+      ('research.backfill','ok',now(),now(),'{"processed":123456789012345678901234567890,"failed":0,"waiting":false,"deferred":0,"remainingDailyCapacity":1}'),
+      ('research.backfill','ok',now(),now()+interval '1 second','{"waiting":true,"reason":"priority-work"}'),
+      ('research.backfill','ok',now(),NULL,NULL),
+      ('research.backfill','failed',now(),now()-interval '1 second',NULL),
+      ('research.backfill','running',now(),now(),NULL),
+      ('research.backfill','failed',now()-interval '24 hours',now(),NULL),
+      ('research.backfill','running',now()+interval '1 second',NULL,NULL),
+      ('other','failed',now(),now(),NULL)`;
+    const after = (await researchOverview(tx)).history;
+    const delta = Object.fromEntries(Object.entries(after).map(([key, n]) => [key, n - before[key as keyof typeof before]]));
+    assert.deepEqual(delta, { runs:99, priority:81, disabled:1, deferred:1, worked:1, empty:1,
+      running:1, failed:1, skipped:1, unverified:11, processedItems:7, failedItems:1 });
+    throw rollback;
+  }), err => err === rollback);
+});

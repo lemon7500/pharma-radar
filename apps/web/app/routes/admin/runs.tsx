@@ -7,8 +7,8 @@ import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
 import { budgetClock, budgetTiming, type ModelBudget } from "../../features/admin/budget";
 import { HEALTH_LABEL } from "../../features/admin/labels";
-import type { ResearchWait } from "@aihot/contracts/research-wait";
-import { backfillLabel, waitSummary } from "../../features/admin/research-wait";
+import type { BackfillHistory, ResearchWait } from "@aihot/contracts/research-wait";
+import { backfillLabel, backfillSummary, waitSummary } from "../../features/admin/research-wait";
 import type { SourceFetch } from "@aihot/contracts/source-fetch";
 import { cleanFetch, fetchLabel } from "../../features/admin/source-fetch";
 import { scheduleNote, sourceIssue, sourceTime, sourceTimes } from "../../features/admin/source-health";
@@ -31,7 +31,7 @@ interface Runs {
   };
   deferredEvents:Array<{queue:string;reason:string;service:string|null;n:number;next:string;oldest:string}>;
   modelBudget: ModelBudget;
-  research:{breakdown?:ResearchWait;rejected:number;rejectedFields:Array<{reason:string;count:number}>;processingVersion:string;total:number;ready:number;insufficient:number;waiting:number;retrying:number;attempted:number;database_bytes:string|number;requests:number;cost:string|null;paused:boolean;pauseReason:string|null};
+  research:{breakdown?:ResearchWait;history?:BackfillHistory;rejected:number;rejectedFields:Array<{reason:string;count:number}>;processingVersion:string;total:number;ready:number;insufficient:number;waiting:number;retrying:number;attempted:number;database_bytes:string|number;requests:number;cost:string|null;paused:boolean;pauseReason:string|null};
   checkedAt: string;
   processes: Array<{ role: string; pid: number; host: string; release: string; startedAt: string; at: string; alive: boolean; mode?:string; status?:string }>;
   jobs: Row[];
@@ -136,9 +136,29 @@ function SourceChecks({ checks, lagging }: { checks: Runs["sourceChecks"]; laggi
 
 function ResearchWaitPanel({ research, last }: { research: Runs["research"]; last?: Row }) {
   const summary = waitSummary(research);
+  const history = backfillSummary(research.history);
   return (
     <section className="mt-4 border-t border-line pt-4 text-[13px]" aria-label="研究整理等待明细">
       <p className="text-ink-2">最近一次旧稿任务{last && <>（{bj(last.started_at, true)} 开始）</>} · {backfillLabel(last)}</p>
+      {!history ? (
+        <p className="mt-2 text-ink-3">近 24 小时旧稿任务统计待核对。</p>
+      ) : history.runs === 0 ? (
+        <p className="mt-2 text-ink-3">近 24 小时没有旧稿任务的开始记录。请核对采集批次和剩余执行时间。</p>
+      ) : (
+        <details className="mt-2">
+          <summary className="cursor-pointer py-3 font-medium">近 24 小时旧稿任务共 {num(history.runs)} 次，查看执行情况</summary>
+          <p className="text-ink-3">按开始时间统计，每次任务只计一类。尚未进入回填步骤的采集批次不计入。</p>
+          <dl className="my-2 grid gap-x-8 gap-y-1 sm:grid-cols-2">
+            {history.outcomes.map(([name, value]) => (
+              <div key={name} className="flex justify-between gap-2">
+                <dt>{name}</dt><dd className="num shrink-0">{num(value)} 次</dd>
+              </div>
+            ))}
+          </dl>
+          <p>可核实的任务共记录处理 {num(history.processed)} 篇次，失败 {num(history.failed)} 篇次。</p>
+          <p className="mt-1 text-ink-3">含等待前已完成的工作。重复整理分别计数，模型请求、已占名额和新公开资料另计。</p>
+        </details>
+      )}
       {!summary ? (
         <p className="mt-2 text-ink-3">暂无可核对的等待明细。待整理和待重试可能重叠，请勿相加。</p>
       ) : (

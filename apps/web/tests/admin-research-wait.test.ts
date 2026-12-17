@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { backfillLabel, waitSummary } from "../app/features/admin/research-wait.ts";
+import { backfillLabel, backfillSummary, waitSummary } from "../app/features/admin/research-wait.ts";
 
 const breakdown = { both: 2, retryDue: 3, needsAnalysis: 1, current: 1, retryLater: 1, recentlyClaimed: 1, candidates: 3, routineCandidates: 5 };
 const input = { total: 12, waiting: 5, retrying: 4, breakdown };
@@ -36,4 +36,29 @@ test("an old batch does not diagnose individual deferrals or expose its payload"
   assert.equal(backfillLabel({ ...job, status:"failed" }), "任务失败");
   assert.equal(backfillLabel({ ...job, status:"running" }), "执行中");
   assert.equal(backfillLabel({ status:"ok" }), "任务已结束");
+});
+
+const zero = { runs:0, priority:0, disabled:0, deferred:0, worked:0, empty:0,
+  running:0, failed:0, skipped:0, unverified:0, processedItems:0, failedItems:0 };
+
+test("history counts task outcomes separately from papers processed before waiting", () => {
+  const h = backfillSummary({ ...zero, runs:6, priority:1, disabled:1, deferred:1, failed:1, empty:1,
+    unverified:1, processedItems:2, failedItems:3 });
+  assert.ok(h);
+  assert.equal(h.runs, 6);
+  assert.equal(h.processed, 2);
+  assert.equal(h.failed, 3);
+  assert.deepEqual(h.outcomes.map(([name]) => name), ["优先处理论文或事件", "未启用或已暂停",
+    "等待模型额度或已有请求结果", "已结束，未记录处理或失败", "任务失败", "待核对"]);
+  assert.equal(backfillSummary({ ...zero, runs:1, worked:1, processedItems:20 })?.processed, 20);
+});
+
+test("missing, contradictory or invalid backfill history is not an empty window", () => {
+  assert.equal(backfillSummary(), null);
+  assert.equal(backfillSummary(zero)?.runs, 0);
+  for (const patch of [{runs:1}, {failed:-1, running:1}, {priority:undefined}, {processedItems:1},
+    {runs:1, worked:1}, {runs:1, deferred:1, processedItems:20}, {runs:1, worked:1, failedItems:21},
+    {failedItems:NaN}, {runs:1, skipped:0.5, unverified:0.5}]) {
+    assert.equal(backfillSummary({ ...zero, ...patch } as typeof zero), null);
+  }
 });
