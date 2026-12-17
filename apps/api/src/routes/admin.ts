@@ -9,6 +9,7 @@ import { modelsOverview, switchModel } from "@aihot/backend/admin/models";
 import { contentChain, detachFromFact, mergeStories, overrideFields, rerun, searchContent, setSeoIndexed, setVisibility } from "@aihot/backend/admin/content";
 import { banSource, eraseFeedback, feedbackScreenshot, listFeedback, unbanSource, updateFeedback } from "@aihot/backend/admin/feedback";
 import { listMonitorEvents, listMonitorPosts, relinkPost, resolveMonitorPost, reviewReceipt, setWithdrawn, updateMonitorEvent } from "@aihot/backend/admin/monitor";
+import { batchHistory } from "@aihot/backend/admin/batch-history";
 import { releaseReceipt, requeueFailedArticles, resolveDelivery, runsOverview, setResearchBackfillPaused } from "@aihot/backend/admin/runs";
 import { listBudgets, listTargets, replaceContactQr, setTargetEnabled, updateBudget } from "@aihot/backend/admin/settings";
 import { createSource, fetchNow, listSources, previewSource, sourceDetail, updateSource } from "@aihot/backend/admin/sources";
@@ -95,6 +96,13 @@ export function registerAdmin(app: FastifyInstance) {
   }));
 
   // Runs (F20)
+  app.get("/api/admin/batch-history", adminHandler(async (req, reply) => {
+    try {
+      return await batchHistory();
+    } catch {
+      return sendProblem(req, reply, { status: 503, code: "history_unavailable", detail: "Batch history unavailable." });
+    }
+  }));
   app.get("/api/admin/runs", adminHandler(async () => runsOverview()));
   app.post("/api/admin/receipts/:id/release", adminHandler(async (req, reply, admin) => orNotFound(req, reply, await releaseReceipt(Number(param(req, "id")), body(req) as never, actorOf(admin)))));
   app.post("/api/admin/deliveries/:id/resolve", adminHandler(async (req, reply, admin) => orNotFound(req, reply, await resolveDelivery(Number(param(req, "id")), body(req) as never, actorOf(admin)))));
