@@ -101,6 +101,140 @@ async function pendingWindow() {
 const listingPage = (result: Record<string, unknown>[]) => ({ hitCount: result.length, resultList: { result } });
 const timedOut = () => new DOMException("do-not-record-test-value", "TimeoutError");
 
+
+// The saved search was unfinished yesterday. Today's independent paper
+// can disappear from the newest page while the old search is unavailable.
+async function olderScan(t: import("node:test").TestContext) {
+  const { sid, id, lead, tail, prev } = await pendingWindow();
+  // The suites share a database. Do not crowd later admin checks out of the first page.
+  t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${sid}`; });
+  const cursor = structuredClone(prev.cursor);
+  const window = cursor.europePmc.windows[0];
+  const today = new Date().toISOString().slice(0, 10);
+  const prior = new Date(Date.parse(today) - 86_400_000).toISOString().slice(0, 10);
+  window.query = window.query.replace(window.to, prior);
+  window.to = cursor.europePmc.queuedThrough = prior;
+  await sql`UPDATE sources SET cursor=${sql.json(cursor)} WHERE id=${sid}`;
+  const entry = { ...lead, firstPublicationDate: today, electronicPublicationDate: today };
+  return { sid, id, entry, tail, prev, cursor, prior, today };
+}
+
+for (const omitted of [true, false]) {
+  test(`empty saved continuation with ${omitted ? "absent" : "null"} token keeps only a later publication once`, async t => {
+    const { sid, id, entry, tail, prev, cursor, prior } = await olderScan(t);
+    const before = await snapshot(id);
+    const priorPaper = { ...tail, firstPublicationDate: prior, electronicPublicationDate: prior };
+    for (const added of [1, 0]) {
+      const tokens: string[] = [];
+      const result = await collectSource(sid, { europePmcRead: async url => {
+        tokens.push(new URL(url).searchParams.get("cursorMark")!);
+        if (tokens.length === 1) return listingPage([entry, priorPaper]);
+        return { ...listingPage([]), hitCount: 4, ...(omitted ? {} : { nextCursorMark: null }) };
+      } });
+      assert.deepEqual(tokens, ["*", "p3"]);
+      assert.deepEqual([result.status, result.created, result.revised], ["failed", added, 0]);
+      assert.equal(result.error, "Europe PMC · 第 2 次请求（固定窗口）· 未读完却返回空页");
+      const [s] = await sql`SELECT cursor, last_ok_at, fail_count, health, last_error,
+        next_fetch_at - last_fetch_at = interval '360 minutes' AS waiting FROM sources WHERE id=${sid}`;
+      assert.deepEqual([s!.cursor, s!.last_ok_at, s!.fail_count, s!.health, s!.last_error, s!.waiting],
+        [cursor, prev.last_ok_at, 2 - added, "degraded", result.error, true]);
+      const [f] = await sql`SELECT status, new_count, detail, error FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
+      assert.deepEqual([f!.status, f!.new_count, f!.detail, f!.error], ["failed", added, { partialLatest: true }, result.error]);
+      assert.deepEqual(await snapshot(id), before);
+    }
+    const rows = await sql`SELECT id FROM articles WHERE source_id=${sid} AND bibliography->>'doi'=${entry.doi}`;
+    assert.equal(rows.length, 1);
+    const kept = rows[0]!.id;
+    assert.equal(Number((await snapshot(kept)).jobs), 1);
+    const tokens: string[] = [];
+    const replay = await collectSource(sid, { europePmcRead: async url => {
+      tokens.push(new URL(url).searchParams.get("cursorMark")!);
+      return listingPage(tokens.length === 2 ? [priorPaper] : []);
+    } });
+    assert.deepEqual(tokens, ["*", "p3", "*"]);
+    assert.deepEqual([replay.status, replay.created, replay.revised], ["ok", 1, 0]);
+    const [s] = await sql`SELECT cursor, fail_count, health, last_error FROM sources WHERE id=${sid}`;
+    assert.deepEqual([s!.cursor.europePmc.windows, s!.fail_count, s!.health, s!.last_error], [[], 0, "ok", null]);
+    assert.equal((await read(sid, entry)).created, 0);
+    assert.equal(Number((await snapshot(kept)).jobs), 1);
+  });
+}
+
+for (const kind of ["fresh-token", "blank", "same-token", "restart", "number", "changed-total", "malformed", "lookalike",
+  "overlap", "wrong-day", "no-confirmation", "preprint", "sparse", "duplicate", "same-doi", "same-pmid", "existing", "initial",
+  "changed-config", "disabled", "newer-run", "same-query", "third", "exhausted", "star", "later-window", "outside-latest"]) {
+  test(`empty continuation does not permit a partial insert for ${kind}`, async t => {
+    const { sid, id, entry, tail, prev, cursor, prior, today } = await olderScan(t);
+    const before = await snapshot(id);
+    const window = cursor.europePmc.windows[0];
+    if (kind === "initial") delete cursor.initializedAt;
+    if (kind === "same-query") cursor.europePmc = prev.cursor.europePmc;
+    if (kind === "exhausted") window.hitCount = window.read;
+    if (kind === "star") Object.assign(window, { read: 0, hitCount: 0, cursor: "*", recentCursorHashes: [] });
+    if (kind === "later-window") {
+      cursor.europePmc.windows.push({ from: prior, to: today, query: window.query.replace(window.from, prior).replace(" TO " + prior, " TO " + today),
+        cursor: "*", read: 0, hitCount: 0 });
+      cursor.europePmc.queuedThrough = today;
+    }
+    const old = (n: number) => new Date(Date.parse(today) - n * 86_400_000).toISOString().slice(0, 10);
+    if (kind === "outside-latest") {
+      window.query = window.query.replace(window.from, old(20)).replace(prior, old(12));
+      window.from = old(20);
+      window.to = cursor.europePmc.queuedThrough = old(12);
+    }
+    await sql`UPDATE sources SET cursor=${sql.json(cursor)} WHERE id=${sid}`;
+    const day = kind === "overlap" ? prior : kind === "outside-latest" ? old(10) : today;
+    const article = { ...entry, firstPublicationDate: day, electronicPublicationDate: day };
+    const alt = { ...article, id: tail.id, doi: tail.doi };
+    const rows = kind === "wrong-day" ? [{ ...article, electronicPublicationDate: prior }]
+      : kind === "no-confirmation" ? [{ ...article, electronicPublicationDate: undefined }]
+      : kind === "preprint" ? [{ ...article, pubTypeList: { pubType: ["Preprint"] } }]
+      : kind === "sparse" ? [{ ...article, abstractText: "" }]
+      : kind === "duplicate" ? [article, article]
+      : kind === "same-doi" ? [article, { ...alt, doi: article.doi }]
+      : kind === "same-pmid" ? [article, { ...alt, id: article.id }]
+      : kind === "existing" ? [{ ...article, doi: before.bibliography.doi, id: before.bibliography.pmid }] : [article];
+    let calls = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++calls === 1) return listingPage(rows);
+      if (kind === "third" && calls === 2) return { ...listingPage([tail]), hitCount: 5, nextCursorMark: "p4" };
+      if (kind === "lookalike") throw new FetchError("Europe PMC empty page before total");
+      if (kind === "changed-config") await sql`UPDATE sources SET config=${sql.json({ ...config, sortByPublishedAt: true })} WHERE id=${sid}`;
+      if (kind === "disabled") await sql`UPDATE sources SET enabled=false WHERE id=${sid}`;
+      if (kind === "newer-run") await sql`INSERT INTO fetch_runs (source_id) VALUES (${sid})`;
+      if (kind === "malformed") return { hitCount: 4, resultList: {} };
+      const nextCursorMark = kind === "fresh-token" ? "p4" : kind === "blank" ? " " : kind === "same-token" ? "p3"
+        : kind === "restart" ? "*" : kind === "number" ? 4 : null;
+      return { ...listingPage([]), hitCount: kind === "changed-total" || kind === "third" ? 5 : 4, nextCursorMark };
+    } });
+    assert.deepEqual([calls, result.status, result.created, result.revised], [kind === "third" ? 3 : 2, "failed", 0, 0]);
+    const [state] = await sql`SELECT cursor,last_ok_at,(SELECT count(*) FROM articles WHERE source_id=${sid}) AS n FROM sources WHERE id=${sid}`;
+    assert.deepEqual([state!.cursor, state!.last_ok_at, Number(state!.n)], [cursor, prev.last_ok_at, 1]);
+    assert.deepEqual(await snapshot(id), before);
+  });
+}
+
+for (const kind of ["other-array", "substituted-id", "other-text", "unrelated-title"]) {
+  test(`empty continuation cannot use ${kind} to confirm another record`, async t => {
+    const { sid, entry, cursor, prev, tail } = await olderScan(t);
+    const alternate = kind === "other-array" ? { itemsPath: "other" }
+      : kind === "substituted-id" ? { urlTemplate: config.urlTemplate.replace("{id}", "{pmid}") }
+      : kind === "other-text" ? { summaryPaths: ["notes"] } : { titlePaths: ["headline"] };
+    await sql`UPDATE sources SET config=${sql.json({ ...config, ...alternate })} WHERE id=${sid}`;
+    const substitute = { ...entry, electronicPublicationDate: undefined };
+    const item = kind === "substituted-id" ? { ...entry, pmid: tail.id }
+      : kind === "other-text" ? { ...entry, notes: entry.abstractText, abstractText: "" }
+      : kind === "unrelated-title" ? { ...entry, headline: entry.title, title: "" } : entry;
+    let calls = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => ++calls === 1
+      ? { ...listingPage([item]), other: [substitute] }
+      : { ...listingPage([]), hitCount: 4, other: [] } });
+    assert.deepEqual([calls, result.status, result.created, result.revised], [2, "failed", 0, 0]);
+    const [state] = await sql`SELECT cursor,last_ok_at,(SELECT count(*) FROM articles WHERE source_id=${sid}) AS n FROM sources WHERE id=${sid}`;
+    assert.deepEqual([state!.cursor, state!.last_ok_at, Number(state!.n)], [cursor, prev.last_ok_at, 1]);
+  });
+}
+
 // A previous scan finished normally. A later scan can have more than one
 // page even though there is no unfinished window in the saved cursor.
 async function completedWindow() {

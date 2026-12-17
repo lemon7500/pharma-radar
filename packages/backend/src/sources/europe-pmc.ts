@@ -167,9 +167,13 @@ function standaloneLatest(rows: Candidate[], count: number, now: number, overlap
   });
 }
 
+// Only the validated second response below can produce this failure.
+class EmptySavedContinuation extends FetchError {}
+
 // A saved-window outage may outlast a paper's stay on the newest page.
 // The response status must come from the HTTP adapter, never from error text.
 export function canKeepLatestAfter(error: unknown): error is Error {
+  if (error instanceof EmptySavedContinuation) return true;
   if (error instanceof FetchError) return error.status === 503;
   return error instanceof Error && error.name === "TimeoutError";
 }
@@ -215,6 +219,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   }
   const read = options.read ?? (url => fetchJsonData(source, url));
   let pages = 0, seen = 0, latestCount = 0;
+  const confirmedLatest = new Set<Candidate>();
   let latestHasUnread = false;
   let secondWindow: Window | undefined;
   const candidates: Candidate[] = [];
@@ -249,6 +254,19 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     if (!Array.isArray(data?.resultList?.result)) throw new FetchError("Europe PMC missing result list");
     const mapped = jsonListCandidates(source, data);
     if (mapped.length !== data.resultList.result.length) throw new FetchError("Europe PMC unmapped records; cursor retained");
+    // Keep the raw date check tied to the same row. No response body or token
+    // needs to be carried across requests.
+    const config = source.config;
+    if (pages === 1 && config.itemsPath === "resultList.result" && config.publishedAtPath === "firstPublicationDate"
+      && isDeepStrictEqual(config.titlePaths, ["title"]) && isDeepStrictEqual(config.summaryPaths, ["abstractText"])) {
+      mapped.forEach((row, i) => {
+        const item = data.resultList.result[i];
+        if (item?.source === "MED" && typeof item.id === "string" && item.id === row.bibliography?.pmid
+          && typeof item.title === "string" && typeof item.abstractText === "string"
+          && item.firstPublicationDate === item.electronicPublicationDate
+          && item.firstPublicationDate === row.bibliography?.publishedDate) confirmedLatest.add(row);
+      });
+    }
     candidates.push(...mapped); seen += data.resultList.result.length;
     const rawHits = data.hitCount;
     const hitCount = typeof rawHits === "string" && /^\d+$/.test(rawHits) ? Number(rawHits) : rawHits;
@@ -260,6 +278,22 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     if (alreadyRead + count < hitCount && (!next || !count)) {
       // An empty page cannot advance even with a fresh token. Only report a
       // fixed category, never the upstream token, response or window.
+      // A different, older search returned no rows despite the same outstanding
+      // total. Do not let that erase independent discoveries newer than every
+      // saved window. Never consume the empty page or change the retry position.
+      const prior = resume && saved.windows[0];
+      if (!count && token == null && pages === 2 && latestCount && prior
+        && cursor !== "*" && cursor === prior.cursor && query === prior.query && query !== latestQuery
+        && alreadyRead === prior.read && alreadyRead > 0 && hitCount === prior.hitCount) {
+        const rows = standaloneLatest(candidates, latestCount, now).filter(row => {
+          const date = row.bibliography?.publishedDate;
+          return confirmedLatest.has(row) && date && date >= from && date <= today && date > saved.queuedThrough;
+        });
+        if (rows.length) {
+          options.onContinuationInterruption?.(rows);
+          throw new EmptySavedContinuation("Europe PMC empty page before total");
+        }
+      }
       if (!count) throw new FetchError("Europe PMC empty page before total");
       if (token == null) throw new FetchError("Europe PMC missing continuation cursor");
       if (typeof token !== "string") throw new FetchError("Europe PMC non-string cursor");
