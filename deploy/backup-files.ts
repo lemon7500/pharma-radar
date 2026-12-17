@@ -73,14 +73,23 @@ function requireRun(runId?:string,attempt?:string):Run {
   return {runId,attempt};
 }
 
-// Incident reads are local only. Never fall through to a publishing mode
-// on an unrecognised option or on a runner.
+function validFingerprint(input:unknown):input is string {
+  return typeof input==="string" && /^[a-f0-9]{64}$/.test(input);
+}
+
+// Local inspection options never fall through to publishing.
 export function verificationMode(args:string[],env:NodeJS.ProcessEnv) {
   if(args.length) {
-    if(args.length!==3 || args[0]!=="--inspect-pending" || env.GITHUB_ACTIONS || env.CI) {
-      throw new BackupError("Invalid backup inspection options or environment");
+    if(env.GITHUB_ACTIONS===undefined && env.CI===undefined) {
+      if(args.length===1 && args[0]==="--describe-current") return {kind:"describe"} as const;
+      if(args.length===2 && args[0]==="--verify-current" && validFingerprint(args[1])) {
+        return {kind:"pinned",fingerprint:args[1]} as const;
+      }
+      if(args.length===3 && args[0]==="--inspect-pending") {
+        return {kind:"inspect",run:requireRun(args[1],args[2])} as const;
+      }
     }
-    return {kind:"inspect",run:requireRun(args[1],args[2])} as const;
+    throw new BackupError("Invalid backup inspection options or environment");
   }
   const run=manualBackupRun(env);
   if(run) return {kind:"publish",run} as const;
@@ -317,20 +326,60 @@ export async function downloadBackup(store:BackupStore,expected?:Run):Promise<Bu
   return readPayload(store,manifest);
 }
 
-// A standalone drill can read an existing archive, but cannot publish or retire it.
-// These checks bracket the restore. They are not a lock on a concurrent rotation.
-export async function verifyCurrentBackup<T>(store:BackupReader,restore:(payload:Buffer)=>Promise<T>):Promise<T> {
-  async function requireIdle() {
-    if(await readManifest(store,PENDING,true)) throw new BackupError("Unresolved backup rotation. Inspect before retrying.");
-  }
-  await requireIdle();
+// A local drill can only read from storage. Writers must be idle throughout.
+// Observing the pointer twice detects changes, but is not a storage lock.
+async function requireIdle(store:BackupReader) {
+  if(await readManifest(store,PENDING,true)) throw new BackupError("Unresolved backup rotation. Inspect before retrying.");
+}
+async function currentManifest(store:BackupReader) {
+  await requireIdle(store);
   const bytes=await readManifest(store,LATEST);
   if(!bytes) throw new BackupError("Backup manifest download failed");
-  const expected=bytes.toString("utf8");
-  const result=await restore(await readPayload(store,parseManifest(expected)));
-  await checkCurrent(store,expected);
-  await requireIdle();
+  const text=bytes.toString("utf8");
+  if(!Buffer.from(text).equals(bytes)) throw new BackupError("Invalid backup manifest");
+  return {text,manifest:parseManifest(text),fingerprint:hash(bytes)};
+}
+async function unchanged(store:BackupReader,text:string) {
+  await checkCurrent(store,text);
+  await requireIdle(store);
+}
+
+// The raw manifest identifies the selection, not the validity of the dump.
+// Only emit bounded metadata. Do not forward arbitrary fields from storage.
+function describe({manifest:m,fingerprint}:Awaited<ReturnType<typeof currentManifest>>) {
+  if(typeof m.at!=="string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(m.at)
+      || !Number.isFinite(Date.parse(m.at)) || new Date(m.at).toISOString()!==m.at) {
+    throw new BackupError("Invalid backup timestamp");
+  }
+  return {fingerprint,createdAt:m.at,encryptedBytes:m.bytes,partCount:m.parts.length};
+}
+
+export async function describeCurrentBackup(store:BackupReader) {
+  const selection=await currentManifest(store);
+  const metadata=describe(selection);
+  await unchanged(store,selection.text);
+  return metadata;
+}
+
+async function verifySelection<T>(store:BackupReader,selection:Awaited<ReturnType<typeof currentManifest>>,
+    restore:(payload:Buffer)=>Promise<T>):Promise<T> {
+  await unchanged(store,selection.text);
+  const payload=await readPayload(store,selection.manifest);
+  await unchanged(store,selection.text);
+  const result=await restore(payload);
+  await unchanged(store,selection.text);
   return result;
+}
+export async function verifyPinnedBackup<T>(store:BackupReader,expected:string,restore:(payload:Buffer)=>Promise<T>) {
+  if(!validFingerprint(expected)) throw new BackupError("Invalid backup fingerprint");
+  const selection=await currentManifest(store);
+  if(selection.fingerprint!==expected) throw new BackupError("Selected backup manifest changed");
+  const metadata=describe(selection);
+  const result=await verifySelection(store,selection,restore);
+  return {selection:metadata,result};
+}
+export async function verifyCurrentBackup<T>(store:BackupReader,restore:(payload:Buffer)=>Promise<T>):Promise<T> {
+  return verifySelection(store,await currentManifest(store),restore);
 }
 
 // A stopped manual rotation may have no usable previous generation. Inspect

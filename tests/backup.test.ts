@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 import {mkdir,mkdtemp,readFile,readdir,rmdir,writeFile} from "node:fs/promises";
 import path from "node:path";
 import {tmpdir} from "node:os";
-import { randomBytes } from "node:crypto";
-import { encryptBackup,decryptBackup,uploadBackup,downloadBackup,downloadPreviousBackup,verifyCurrentBackup,restoreTarget,verifyPendingBackup,verificationMode,inspectPendingBackup,manualBackupRun,withTemporaryDump,type BackupStore } from "../deploy/backup-files.ts";
+import { createHash,randomBytes } from "node:crypto";
+import { encryptBackup,decryptBackup,uploadBackup,downloadBackup,downloadPreviousBackup,describeCurrentBackup,verifyPinnedBackup,verifyCurrentBackup,restoreTarget,verifyPendingBackup,verificationMode,inspectPendingBackup,manualBackupRun,withTemporaryDump,type BackupStore } from "../deploy/backup-files.ts";
 function memoryStore() {
   const files=new Map<string,Buffer>();
   let failPart=false;
@@ -594,4 +594,121 @@ test("incident inspection stops on ambiguous missing pointer even for a first ge
   const reader={download:async(key:string)=>key===latest
     ? {data:null,error:{statusCode:"404",status:503}} : store.download(key)} as unknown as Pick<BackupStore,"download">;
   await assert.rejects(inspectPendingBackup(reader,manual,async()=>assert.fail()),/Cannot read/);
+});
+
+test("selecting a current generation is explicit, local only and never a publish fallback",()=>{
+  const fingerprint="a".repeat(64);
+  const read=["--describe-current"],verify=["--verify-current",fingerprint];
+  assert.deepEqual(verificationMode(read,{}),{kind:"describe"});
+  assert.deepEqual(verificationMode(verify,{}),{kind:"pinned",fingerprint});
+  for(const args of [read,verify]) {
+    for(const env of [{CI:"true"},{CI:""},{GITHUB_ACTIONS:"true",GITHUB_EVENT_NAME:"workflow_dispatch",
+      GITHUB_RUN_ID:"71",GITHUB_RUN_ATTEMPT:"2"}]) assert.throws(()=>verificationMode(args,env),/options/);
+    assert.throws(()=>verificationMode([...args,"extra"],{}),/options/);
+  }
+  for(const value of ["",fingerprint.slice(1),fingerprint+"0",fingerprint.toUpperCase(),fingerprint+"\n","x".repeat(64)]) {
+    assert.throws(()=>verificationMode(["--verify-current",value],{}),/options/);
+  }
+  assert.throws(()=>verificationMode(["--verify-current"],{}),/options/);
+});
+
+async function currentFixture() {
+  const {files,store}=memoryStore();
+  const key=randomBytes(32);
+  await uploadBackup(store,encryptBackup(Buffer.from("synthetic data"),key));
+  const latest="daily/latest.json",pending="daily/pending.json";
+  const bytes=files.get(latest)!;
+  const manifest=JSON.parse(bytes.toString());
+  const part=manifest.parts[0] as string;
+  const reader={download:store.download};
+  const fingerprint=createHash("sha256").update(bytes).digest("hex");
+  return {files,reader,latest,pending,part,key,manifest,bytes,fingerprint};
+}
+
+test("metadata only reads pointers and emits a stable minimal selection without inspecting ciphertext",async()=>{
+  const {reader,files,latest,part,manifest,fingerprint,key}=await currentFixture();
+  const before=new Map([...files].map(([k,v])=>[k,Buffer.from(v)] as const));
+  const calls:string[]=[];
+  const read={download:async(name:string)=>{calls.push(name);return reader.download(name);}} as typeof reader;
+  const summary=await describeCurrentBackup(read);
+  assert.deepEqual(summary,{fingerprint,createdAt:manifest.at,encryptedBytes:manifest.bytes,partCount:1});
+  assert.equal(calls.filter(k=>k===latest).length,2);
+  assert.ok(calls.every(k=>k===latest || k==="daily/pending.json"));
+  const checked=await verifyPinnedBackup(read,fingerprint,async payload=>{
+    assert.equal(decryptBackup(payload,key).toString(),"synthetic data");
+    return true;
+  });
+  assert.deepEqual(checked,{selection:summary,result:true});
+  assert.equal(calls.filter(k=>k===part).length,1);
+  assert.deepEqual(files,before);
+});
+
+test("a changed selection blocks part downloads even with the same encrypted data",async()=>{
+  const {reader,files,latest,bytes,manifest,fingerprint}=await currentFixture();
+  let downloads=0,restores=0;
+  const read={download:async(name:string)=>{
+    if(name.endsWith(".enc")) downloads++;
+    return reader.download(name);
+  }} as typeof reader;
+  for(const text of [bytes.toString()+" ",JSON.stringify({...manifest,at:"2000-01-01T00:00:00.000Z"}),
+      JSON.stringify({...manifest,parts:["daily/"+"0".repeat(36)+"/part-000.enc"]})]) {
+    files.set(latest,Buffer.from(text));
+    await assert.rejects(verifyPinnedBackup(read,fingerprint,async()=>restores++),/Selected backup manifest changed/);
+  }
+  await assert.rejects(verifyPinnedBackup(read,"",async()=>restores++),/Invalid backup fingerprint/);
+  assert.deepEqual([downloads,restores],[0,0]);
+});
+
+test("malformed or noncanonical timestamps and invalid UTF-8 cannot supply a selection",async()=>{
+  const {files,reader,latest,manifest,bytes}=await currentFixture();
+  let restored=0;
+  const invalid=[null,123,"private-field","2026-02-29T03:00:00.000Z","2026-02-01T03:00:00+08:00"]
+    .map(at=>Buffer.from(JSON.stringify({...manifest,at})));
+  invalid.push(Buffer.concat([bytes.subarray(0,-1),Buffer.from(',"value":"'),Buffer.from([255]),Buffer.from('"}')]));
+  for(const value of invalid) {
+    files.set(latest,value);
+    await assert.rejects(describeCurrentBackup(reader),/^Error: Invalid backup (manifest|timestamp)$/);
+    const pin=createHash("sha256").update(value).digest("hex");
+    await assert.rejects(verifyPinnedBackup(reader,pin,async()=>restored++),/Invalid backup/);
+  }
+  assert.equal(restored,0);
+});
+
+for(const change of ["journal","replacement","ambiguous"] as const) {
+  for(const when of ["selection","download","restore"] as const) {
+    test("pinned verification refuses "+change+" during "+when,async()=>{
+      const {files,reader,latest,part,pending,bytes,fingerprint}=await currentFixture();
+      let downloads=0,restores=0,changed=false;
+      function rotate() {
+        changed=true;
+        if(change==="journal") files.set(pending,Buffer.from("busy"));
+        if(change==="replacement") files.set(latest,Buffer.from(bytes.toString()+" "));
+      }
+      const read={download:async(name:string)=>{
+        if(name===pending && changed && change==="ambiguous") return {data:null,error:{status:503,statusCode:"404"}};
+        if(name===part) downloads++;
+        const res=await reader.download(name);
+        if(!changed && ((when==="selection" && name===latest) || (when==="download" && name===part))) rotate();
+        return res;
+      }} as typeof reader;
+      const reason=change==="journal"?/Unresolved backup rotation/:change==="replacement"?/readback mismatch/:/Cannot read backup manifest/;
+      await assert.rejects(verifyPinnedBackup(read,fingerprint,async()=>{
+        restores++;
+        if(when==="restore") rotate();
+        return true;
+      }),reason);
+      assert.equal(downloads,when==="selection"?0:1);
+      assert.equal(restores,when==="restore"?1:0);
+    });
+  }
+}
+
+test("a matching selection never bypasses decryption or the payload checksum",async()=>{
+  const {files,reader,part,fingerprint}=await currentFixture();
+  let restores=0;
+  const restore=async(payload:Buffer)=>{restores++;decryptBackup(payload,randomBytes(32));};
+  await assert.rejects(verifyPinnedBackup(reader,fingerprint,restore),/authentication failed/);
+  files.get(part)![13]^=1;
+  await assert.rejects(verifyPinnedBackup(reader,fingerprint,restore),/integrity check failed/);
+  assert.equal(restores,1);
 });

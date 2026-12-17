@@ -1,7 +1,7 @@
 // Linux CI supplies PostgreSQL 17 clients. All Storage calls go to a local HTTP server.
 import "./setup.ts";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash,randomBytes } from "node:crypto";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { writeFile,unlink,readdir } from "node:fs/promises";
@@ -23,7 +23,7 @@ function run(command:string,args:string[],env:NodeJS.ProcessEnv) {
     child.on("close",code=>{
       if(code===0 && !message && output.length<=4096) return resolve(output.trim());
       // Do not print raw database diagnostics or command output on assertion failures.
-      const known=["Application restore failed","Restored application schema validation failed",
+      const known=["Selected backup manifest changed","Backup authentication failed","Application restore failed","Restored application schema validation failed",
         "Restore refused: target application schemas contain tables\nCloud backup restore verification failed"];
       const reason=message.trim();
       reject(new Error(code===1 && !output && known.includes(reason) ? reason : "Unexpected backup command result"));
@@ -170,10 +170,24 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
     const verify=(identity:NodeJS.ProcessEnv,...args:string[])=>run(process.execPath,
       ["deploy/verify-cloud-backup.ts",...args],identity);
     const latest="daily/latest.json",pending="daily/pending.json";
+    // Use the controlled five-source database for the scheduled drill too.
+    // The shared suite database is intentionally not a verification fixture.
+    await seedCopy(restored);
+    await stage({...local,GITHUB_EVENT_NAME:"schedule"});
     const previous=files.get(latest)!;
     const previousPart=JSON.parse(previous.toString()).parts[0];
     const previousData=files.get(previousPart)!;
     assert.ok(previousData);
+    const metadata={...clientEnv,SUPABASE_URL:storageUrl,SUPABASE_SERVICE_ROLE_KEY:local.SUPABASE_SERVICE_ROLE_KEY,
+      SUPABASE_BACKUPS_BUCKET:local.SUPABASE_BACKUPS_BUCKET};
+    const scheduledPin=createHash("sha256").update(previous).digest("hex");
+    await t.test("select an existing scheduled archive without a decryption key or database",async()=>{
+      const stable=watchStorage(files,()=>writes.length);
+      const selection=JSON.parse(await verify(metadata,"--describe-current"));
+      const m=JSON.parse(previous.toString());
+      assert.deepEqual(selection,{fingerprint:scheduledPin,createdAt:m.at,encryptedBytes:m.bytes,partCount:m.parts.length});
+      stable();
+    });
     const assertFixture=async(db:ReturnType<typeof postgres>)=>{
       const [row]=await db`SELECT (SELECT count(*)::int FROM public.sources) AS sources,
         (SELECT count(*)::int FROM public.publications WHERE article_id='item' AND analysis_id=1) AS publications`;
@@ -186,7 +200,17 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
           AND a.origin='live' AND a.service='llm' AND a.workload_class='recent'`;
       assert.equal(blocked!.n,1);
     };
-    await seedCopy(restored);
+    await t.test("restore a pinned scheduled generation including a blocked request",async()=>{
+      const stable=watchStorage(files,()=>writes.length);
+      assert.equal(JSON.parse(previous.toString()).run,undefined);
+      await withVerifier(verifyUrl,async db=>{
+        const checked=JSON.parse(await verify(local,"--verify-current",scheduledPin));
+        assert.equal(checked.selection.fingerprint,scheduledPin);
+        assert.equal(checked.result.cloudBackupRestored,true);
+        await assertFixture(db);
+      });
+      stable();
+    });
     const stageAt=writes.length;
     await stage(manual);
     assert.ok(files.get(latest)?.equals(previous));
@@ -215,7 +239,7 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
       });
     });
 
-    await t.test("retry the same encrypted generation in a fresh database, then restore latest read-only",async()=>{
+    await t.test("retry the same encrypted generation in a fresh database, then restore latest read-only",async t=>{
       checkStaged();
       const publishAt=writes.length;
       const migrations=(await readdir("database/migrations")).filter(n=>n.endsWith(".sql")).length;
@@ -234,6 +258,25 @@ test("a real PostgreSQL archive uploads privately, decrypts and restores its app
       assert.equal(files.has(pending),false);
       assert.equal(files.size,2);
       const checkPublished=watchStorage(files,()=>writes.length);
+      await t.test("only the selected generation can be restored and verified without storage writes",async()=>{
+        const selection=JSON.parse(await verify(metadata,"--describe-current"));
+        const pin=createHash("sha256").update(files.get(latest)!).digest("hex");
+        assert.equal(selection.fingerprint,pin);
+        assert.notEqual(pin,scheduledPin);
+        checkPublished();
+        await withVerifier(verifyUrl,async db=>{
+          await assert.rejects(verify(local,"--verify-current",scheduledPin),/^Error: Selected backup manifest changed$/);
+          await assert.rejects(verify({...local,BACKUP_ENCRYPTION_KEY:randomBytes(32).toString("hex")},
+            "--verify-current",pin),/^Error: Backup authentication failed$/);
+          checkPublished();
+          const checked=JSON.parse(await verify(local,"--verify-current",pin));
+          assert.deepEqual(checked,{selection,result:expected});
+          await assertFixture(db);
+          await assert.rejects(verify(local,"--verify-current",pin),
+            /^Error: Restore refused: target application schemas contain tables\nCloud backup restore verification failed$/);
+        });
+        checkPublished();
+      });
       await withVerifier(verifyUrl,async db=>{
         const result=await verify(local);
         assert.ok(result===JSON.stringify(expected));
