@@ -11,7 +11,7 @@ import { publicPublicationTime } from "@aihot/backend/publication/time";
 import { itemFeed } from "@aihot/backend/publication/feeds";
 import { CATEGORY_LABELS, PUBLIC_API_CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
 import { publishArticle } from "@aihot/backend/publication/publish";
-import { selectedSnapshot, selectedChanges } from "@aihot/backend/publication/v1";
+import { selectedSnapshot, selectedChanges, v1Items } from "@aihot/backend/publication/v1";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { loadPool } from "@aihot/backend/publication/pool";
 import { MCP_TOOL_NAMES } from "@aihot/contracts/mcp";
@@ -349,5 +349,139 @@ test("reading list dates opt in to the detail projection without leaking restric
   for (const id of [corrected, timed, unknown]) {
     const detail = JSON.parse(await get("/api/site/items/" + id));
     assert.deepEqual(checked[id].publicationTime, detail.publicationTime);
+  }
+});
+
+async function rssIds(kind: "all" | "selected" | "selected-full", at: Date) {
+  const $ = cheerio.load(await itemFeed(kind, kind === "all" ? null : "tip", at), { xml: true });
+  const ids = $("item > guid").map((_i, el) => $(el).text()).get();
+  const api = await v1Items({ mode: kind === "all" ? "all" : "selected", by: "published", window: "7d",
+    category: kind === "all" ? null : "tip", limit: 50, cursor: null, q: null }, at);
+  assert.deepEqual(ids, api.items.map(item => item.id));
+  return ids;
+}
+
+test("seven-day feeds include the exact lower bound and exclude earlier clocks", async () => {
+  const clock = new Date("2013-04-12T09:35:00.000Z");
+  const edge = new Date(clock.getTime() - 7 * 86400_000);
+  const old = new Date(edge.getTime() - 1);
+  const inside = await record("feed-edge", edge, null, sourcePublicationTime(edge.toISOString(), edge), true, undefined, clock);
+  const outside = await record("feed-older", old, null, sourcePublicationTime(old.toISOString(), old), true, undefined, clock);
+  for (const kind of ["all", "selected", "selected-full"] as const) {
+    const ids = await rssIds(kind, clock);
+    assert.ok(ids.includes(inside), kind + " must include the v1 lower bound");
+    assert.ok(!ids.includes(outside));
+  }
+});
+
+test("a future source clock enters a category only at that instant", async () => {
+  const clock = new Date("2014-04-12T09:35:00Z");
+  const at = new Date(clock.getTime() + 30 * 60_000);
+  const id = await record("feed-later", at, null, sourcePublicationTime(at.toISOString(), at), true, undefined, clock);
+  for (const kind of ["selected", "selected-full", "all"] as const) {
+    assert.ok((await rssIds(kind, at)).includes(id));
+    assert.ok(!(await rssIds(kind, new Date(+at - 1))).includes(id), kind + " too early");
+  }
+});
+
+test("a Beijing date is eligible before UTC midnight, but a proved instant with the same storage time waits", async () => {
+  const date = "2015-04-12", clock = new Date(date + "T07:45:00+08:00"), stamp = new Date(date);
+  const dated = await record("feed-day", stamp, date, sourcePublicationTime(date, stamp), true, undefined, clock);
+  const zoned = await record("feed-clock", stamp, date, sourcePublicationTime(stamp.toISOString(), stamp), true, undefined, clock);
+  const query = { mode: "selected" as const, by: "published" as const, window: "24h" as const,
+    category: "tip" as const, limit: 1, q: null };
+  const other = await record("feed-before", new Date(+clock - 1), date, undefined, true, undefined, clock);
+  const page = await v1Items({ ...query, cursor: null }, clock);
+  assert.equal(page.items[0]?.id, dated);
+  assert.equal(page.items[0]?.publicationTime?.precision, "day");
+  assert.ok(page.page.nextCursor);
+  const next = await v1Items({ ...query, cursor: page.page.nextCursor }, clock);
+  assert.equal(next.items[0]?.id, other);
+  assert.equal(next.page.hasMore, false);
+  for (const kind of ["selected-full", "selected", "all"] as const) {
+    const ids = await rssIds(kind, clock);
+    assert.ok(ids.includes(dated), kind + " missing current day");
+    const $ = cheerio.load(await itemFeed(kind, kind === "all" ? null : "tip", clock), { xml: true });
+    const entry = $("item").filter((_i, el) => $(el).find("guid").text() === dated);
+    assert.equal(entry.find("dc\\:date").text(), date);
+    assert.equal(entry.find("pubDate").length, 0);
+    assert.ok(!ids.includes(zoned), kind + " too early for UTC");
+    assert.ok((await rssIds(kind, stamp)).includes(zoned));
+  }
+});
+
+test("the newest 50 in-window releases survive future, pending and withdrawn rows", async () => {
+  const clock = new Date("2015-05-12T11:30:00Z");
+  const make = (key: string, offset: number) => {
+    const stamp = new Date(+clock + offset);
+    return record("cap-" + key, stamp, null, sourcePublicationTime(stamp.toISOString(), stamp), true, undefined, clock);
+  };
+  await make("future", 1);
+  const held = await make("unreleased", -1);
+  const withdrawn = await make("withdrawn", -2);
+  await sql`UPDATE publications SET visible_after=${new Date(+clock + 1)}, first_public_at=null WHERE article_id=${held}`;
+  await sql`UPDATE publications SET visibility='withdrawn' WHERE article_id=${withdrawn}`;
+  const ids: string[] = [];
+  for (let i = 0; i < 51; i++) ids.push(await make(String(i), -10 - i));
+  for (const kind of ["selected", "selected-full", "all"] as const) {
+    assert.deepEqual(await rssIds(kind, clock), ids.slice(0, 50));
+  }
+  const query = { mode: "selected" as const, by: "published" as const, window: "7d" as const,
+    category: "tip" as const, limit: 50, q: null };
+  const first = await v1Items({ ...query, cursor: null }, clock);
+  assert.ok(first.page.nextCursor);
+  const last = await v1Items({ ...query, cursor: first.page.nextCursor }, clock);
+  assert.deepEqual(last.items.map(i => i.id), ids.slice(50));
+});
+
+test("category full feeds respect live rights and withdrawal across all public categories", async () => {
+  const at = new Date("2016-06-10T11:30:00Z"), stamp = new Date(+at - 1000);
+  const ids = new Map<string, string>();
+  const marker = "FEED-BODY-" + T;
+  try {
+    await sql`UPDATE sources SET site_fulltext=true,syndicate_fulltext=true WHERE id=${S}`;
+    for (const key of PUBLIC_API_CATEGORY_KEYS) {
+      const id = await record("feed-" + key, stamp, null, sourcePublicationTime(stamp.toISOString(), stamp), true, undefined, at);
+      await sql`UPDATE analyses SET category=${key} WHERE article_id=${id}`;
+      await sql`UPDATE articles SET body_status='ok',body_html=${"<p>" + marker + "</p>"} WHERE id=${id}`;
+      await publishArticle(id, { now: at, releasedAt: new Date(+at - 60000) });
+      ids.set(key, id);
+    }
+    for (const key of PUBLIC_API_CATEGORY_KEYS) {
+      const api = await v1Items({ mode: "selected", by: "published", window: "7d", category: key, q: null, limit: 50, cursor: null }, at);
+      assert.deepEqual(new Set(api.items.map(i => i.id)), new Set(key === "tip" ? [ids.get(key), ids.get("opinion")] : [ids.get(key)]));
+      for (const kind of ["selected", "selected-full"] as const) {
+        const xml = await itemFeed(kind, key, at);
+        publicOnly(xml);
+        const $ = cheerio.load(xml, { xml: true });
+        assert.deepEqual($("item > guid").map((_i, e) => $(e).text()).get(), api.items.map(i => i.id));
+        api.items.forEach((article, i) => {
+          const entry = $("item").eq(i);
+          assert.equal(entry.find("title").text(), article.title);
+          assert.equal(entry.find("link").text(), article.links.aihot);
+          assert.equal(cheerio.load(entry.find("description").text())("a").first().attr("href"), article.links.original);
+          assert.equal(entry.find("dc\\:date").text(), stamp.toISOString());
+          assert.equal(entry.find("pubDate").text(), stamp.toUTCString());
+          assert.equal(entry.find("content\\:encoded").text().includes(marker), kind === "selected-full");
+        });
+        if (kind === "selected") assert.ok(!xml.includes(marker));
+      }
+    }
+    // Source changes take effect even before the worker republishes each article.
+    for (const web of [true, false]) {
+      await sql`UPDATE sources SET site_fulltext=${web},syndicate_fulltext=${!web} WHERE id=${S}`;
+      for (const key of PUBLIC_API_CATEGORY_KEYS) {
+        const feed = await itemFeed("selected-full", key, at);
+        assert.ok(feed.includes(ids.get(key)!));
+        assert.ok(!feed.includes(marker));
+      }
+    }
+    const id = ids.get(PUBLIC_API_CATEGORY_KEYS[0])!;
+    await sql`UPDATE publications SET visibility='withdrawn' WHERE article_id=${id}`;
+    for (const kind of ["selected", "selected-full"] as const) {
+      assert.ok(!(await itemFeed(kind, PUBLIC_API_CATEGORY_KEYS[0], at)).includes(id));
+    }
+  } finally {
+    await sql`UPDATE sources SET site_fulltext=false,syndicate_fulltext=false WHERE id=${S}`;
   }
 });
