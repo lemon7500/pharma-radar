@@ -11,7 +11,7 @@ import { fetchRss } from "./rss.ts";
 import { allowed, fetchDetail, fetchWebList, type DetailNeed } from "./web-list.ts";
 import { unsupportedConfig } from "./config-keys.ts";
 import { fetchJsonList, isEuropePmcSource } from "./json-list.ts";
-import { fetchEuropePmc } from "./europe-pmc.ts";
+import { canKeepLatestAfter, fetchEuropePmc } from "./europe-pmc.ts";
 import { outsidePharmacy } from "../research/profile.ts";
 import { fetchXSearch, planXShards, readXSearch, shardHandle, shardQuery, SHARDABLE_SQL, tweetToCandidate, type XBacklog, type XRead } from "./x.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
@@ -123,6 +123,9 @@ const DAY_MS = 86_400_000;
 const needsTitle = (title: string) => title.length > 100 || /^(read more|learn more|continue reading|more|阅读全文|阅读更多|查看详情|了解更多)$/i.test(title.trim());
 
 interface PmcProgress {
+  config: SourceRow["config"];
+  enabled: boolean;
+  partial: boolean;
   runId: number;
   cursor: SourceRow["cursor"];
   conflicts: number;
@@ -136,6 +139,7 @@ interface PmcProgress {
 async function checkProgress(tx: Tx, sourceId: string, progress: PmcProgress) {
   const [owner] = await tx`SELECT 1 FROM sources
     WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${progress.cursor ? tx.json(progress.cursor as never) : null}
+      AND kind = 'json_list' AND enabled = ${progress.enabled} AND config = ${tx.json(progress.config as never)}
     FOR NO KEY UPDATE`;
   if (!owner || (await tx`SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId}
       AND id > ${progress.runId} LIMIT 1`).length) throw new FetchError("source collection superseded");
@@ -155,7 +159,7 @@ async function store(sourceId: string, candidates: Candidate[], backfill: string
     // failed projection must not turn the next cursor replay into a no-op.
     const res = pmc ? await sql.begin(async tx => {
       await checkProgress(tx, sourceId, pmc);
-      const result = await upsertMaterial(material, tx);
+      const result = await upsertMaterial(material, tx, { europePmc: pmc.partial ? "partial" : "complete" });
       if (result.created || result.revised || result.bibliographyChanged) {
         await publishArticleTx(tx, result.articleId);
       }
@@ -191,6 +195,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
   let found = 0;
   let pmc = false;
   let progress: PmcProgress | undefined;
+  let interrupted: Error | undefined;
   let phase: PmcPhase = "配置检查";
   let ordinal = 0;
   try {
@@ -213,12 +218,27 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     else if (source.kind === "web_list") candidates = await fetchWebList(source);
     else if (pmc) {
       phase = "准备检索";
-      const result = await fetchEuropePmc(source, {
-        read: opts.europePmcRead,
-        onRequest: n => { ordinal = n; },
-      });
+      let recovered: Candidate[] = [];
+      try {
+        const result = await fetchEuropePmc(source, {
+          read: opts.europePmcRead,
+          onRequest: n => { ordinal = n; },
+          readOwners: async urls => {
+            phase = "整理候选资料";
+            return sql<{ sameSource: boolean; url: string; doi: string | null; pmid: string | null }[]>`
+              SELECT source_id = ${sourceId} AS "sameSource", url, bibliography->>'doi' AS doi, bibliography->>'pmid' AS pmid
+              FROM articles WHERE url IN ${sql(urls)}`;
+          },
+          onContinuationInterruption: rows => { recovered = rows; },
+        });
+        candidates = result.candidates; nextCursor.europePmc = result.cursor; detail = result.detail;
+      } catch (error) {
+        if (!recovered.length || firstImport || source.config.detail || source.config.itemUrlPrefixRewrite
+          || !canKeepLatestAfter(error)) throw error;
+        candidates = recovered;
+        interrupted = error;
+      }
       phase = "整理候选资料";
-      candidates = result.candidates; nextCursor.europePmc = result.cursor; detail = result.detail;
     }
     else if (source.kind === "json_list") candidates = await fetchJsonList(source);
     else {
@@ -293,8 +313,16 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     }
 
     phase = "入库与排队";
-    if (pmc) progress = { runId: run!.id, cursor: source.cursor, conflicts: 0, created: 0, revised: 0 };
+    if (pmc) progress = {
+      runId: run!.id, cursor: source.cursor, config: source.config, enabled: source.enabled,
+      conflicts: 0, created: 0, revised: 0, partial: !!interrupted,
+    };
     ({ created, revised } = await store(sourceId, candidates, firstImport ? "first-import" : null, progress));
+    // Only a complete scan may move the fixed cursor or reset the backoff.
+    if (interrupted) {
+      phase = "准备检索";
+      throw interrupted;
+    }
     if (progress?.conflicts) detail = { ...detail, bibliographyConflicts: progress.conflicts };
     phase = "保存采集进度";
 
@@ -328,10 +356,15 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
         next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 ELSE LEAST(interval_minutes * (fail_count + 2), 360) END),
         updated_at = now()
       WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}
+        AND ${pmc ? sql`kind = 'json_list' AND enabled = ${source.enabled} AND config = ${sql.json(source.config as never)}` : sql`true`}
         AND (NOT ${pmc} OR NOT EXISTS (SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId} AND id > ${run!.id}))`;
     const conflictCount = progress?.conflicts;
+    const failedDetail = {
+      ...(conflictCount ? { bibliographyConflicts: conflictCount } : {}),
+      ...(interrupted ? { partialLatest: true } : {}),
+    };
     await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created},
-      detail = coalesce(${conflictCount ? sql.json({ bibliographyConflicts: conflictCount }) : null}::jsonb, detail),
+      detail = coalesce(${conflictCount || interrupted ? sql.json(failedDetail) : null}::jsonb, detail),
       error = ${message} WHERE id = ${run!.id} AND status <> 'ok'`;
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
