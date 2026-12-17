@@ -32,6 +32,8 @@ export interface XPostData {
 
 export interface MaterialInput {
   bibliography?: Bibliography | null;
+  /** Transient confirmation from the MED row that owns the date, never from a merged field. */
+  confirmedPmcDay?: boolean;
   sourceId: string;
   url: string;
   title: string;
@@ -166,6 +168,12 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   const title = collapseWhitespace(m.title).slice(0, 1000) || m.url;
 
   const rawRecord = m.raw && typeof m.raw === "object" ? m.raw as Record<string, unknown> : null;
+  // Only the locked replay below may mint an index-date correction.
+  let initialRaw = m.raw;
+  if (rawRecord && Object.hasOwn(rawRecord, "pmcIndexCorrection")) {
+    const { pmcIndexCorrection: _untrusted, ...rest } = rawRecord;
+    initialRaw = rest;
+  }
   // A verified calendar day is stored at UTC midnight, up to eight hours ahead of Beijing dawn.
   // Keep the ordinary future tolerance for clocks and claims without matching day evidence.
   const sourceDay = storedSourcePublicationTime(rawRecord?.publicationTime, m.publishedAt);
@@ -183,7 +191,7 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
       ${t.publishedAt}, ${m.publishedAt ?? null}, ${discoveredAt}, ${m.sourceUpdatedAt ?? null}, ${t.timelineAt},
       ${t.backfill}, ${t.backfillReason}, 1, ${hash}, ${m.excerpt ?? null}, ${m.bodyText ?? null}, ${m.bodyHtml ?? null},
       ${m.bodyStatus ?? (m.bodyText ? "ok" : "pending")}, ${db.json((m.media ?? []) as never)},
-      ${m.xPost ? db.json(m.xPost as never) : null}, ${m.raw === undefined ? null : db.json(m.raw as never)}, ${hasBibliography ? db.json(bibliography as never) : null})
+      ${m.xPost ? db.json(m.xPost as never) : null}, ${initialRaw === undefined ? null : db.json(initialRaw as never)}, ${hasBibliography ? db.json(bibliography as never) : null})
     ON CONFLICT (identity_key) DO NOTHING RETURNING id`;
   if (inserted) {
     await db`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)
@@ -193,8 +201,8 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
     return { articleId: newId, created: true, revised: false, backfill: t.backfill };
   }
 
-  const [existing] = await db<{ id: string; source_id: string; revision: number; content_hash: string | null; backfill: boolean; title: string; body_text: string | null; excerpt: string | null; published_at:Date|null; raw:Record<string,unknown>|null; bibliography: Bibliography | null; url: string }[]>`
-    SELECT id, source_id, revision, content_hash, backfill, title, body_text, excerpt, published_at, raw, bibliography, url FROM articles WHERE identity_key = ${identityKey} FOR UPDATE`;
+  const [existing] = await db<{ id: string; source_id: string; revision: number; content_hash: string | null; backfill: boolean; backfill_reason: string | null; title: string; body_text: string | null; excerpt: string | null; published_at:Date|null; raw:Record<string,unknown>|null; bibliography: Bibliography | null; url: string }[]>`
+    SELECT id, source_id, revision, content_hash, backfill, backfill_reason, title, body_text, excerpt, published_at, raw, bibliography, url FROM articles WHERE identity_key = ${identityKey} FOR UPDATE`;
   const unchanged: MaterialResult = { articleId: existing!.id, created: false, revised: false, backfill: existing!.backfill };
   const prior = normalizeBibliography(existing!.bibliography);
   if (conflict || (prior.pmid && bibliography.pmid && prior.pmid !== bibliography.pmid)
@@ -209,13 +217,32 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   // between the two sources' versions on every fetch. Only the article's own source revises it.
   if (existing!.source_id !== m.sourceId) return unchanged;
   if (m.bibliography && existing!.url !== m.url) return unchanged;
+  // On a first import the archive reason takes precedence. Keep the conflict
+  // separately so a DOI lookup or an unconfirmed listing cannot pick a side.
+  const held = existing!.backfill_reason === "pmc-issue-month" || existing!.backfill_reason === "pmc-day-conflict";
+  const sameMed = m.via === "fetch" && !!prior.pmid && prior.pmid === bibliography.pmid
+    && m.url === "https://europepmc.org/article/MED/" + prior.pmid;
+  const incomingConflict = sameMed && rawRecord?.pmcDayConflict === true;
+  const disputed = existing!.raw?.pmcDayConflict === true;
+  const sourceTime = storedSourcePublicationTime(rawRecord?.publicationTime, t.publishedAt);
+  const confirmed = sameMed && m.confirmedPmcDay && !m.backfill && sourceTime?.precision === "day"
+    && sourceTime.date === bibliography.publishedDate;
+  const conflictingDay = (held && prior.publishedDate && bibliography.publishedDate
+    && prior.publishedDate !== bibliography.publishedDate) || (disputed && bibliography.publishedDate && !confirmed);
+  if (incomingConflict || conflictingDay) unchanged.bibliographyConflict = true;
+  if (incomingConflict && !disputed) {
+    await db`UPDATE articles SET raw = jsonb_set(CASE WHEN jsonb_typeof(raw) = 'object' THEN raw ELSE '{}'::jsonb END,
+      '{pmcDayConflict}', 'true'::jsonb) WHERE id = ${existing!.id}`;
+  } else if (disputed && confirmed && !conflictingDay) {
+    await db`UPDATE articles SET raw = raw - 'pmcDayConflict' WHERE id = ${existing!.id}`;
+  }
   if (hasBibliography) {
     const merged: Bibliography = {
       doi: bibliography.doi ?? prior.doi,
       pmid: bibliography.pmid ?? prior.pmid,
       authors: bibliography.authors.length ? bibliography.authors : prior.authors,
       journal: bibliography.journal ?? prior.journal,
-      publishedDate: bibliography.publishedDate ?? prior.publishedDate,
+      publishedDate: conflictingDay ? prior.publishedDate : bibliography.publishedDate ?? prior.publishedDate,
       publicationTypes: bibliography.publicationTypes.length ? bibliography.publicationTypes : prior.publicationTypes,
       isPreprint: prior.isPreprint === true || (bibliography.isPreprint ?? prior.isPreprint),
     };
@@ -224,8 +251,39 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
       WHERE id = ${existing!.id} AND bibliography IS DISTINCT FROM ${value}`;
     if (refreshed.count) unchanged.bibliographyChanged = true;
   }
-  const sourceTime = storedSourcePublicationTime(rawRecord?.publicationTime, t.publishedAt);
+  // Restore only an existing job's clock. Discovery, backfill and receipts stay intact.
+  if (confirmed && !conflictingDay && existing!.backfill && !existing!.published_at) {
+    const restored = await db`UPDATE articles a SET published_at = ${t.publishedAt}, published_at_claim = ${t.publishedAt}
+      WHERE a.id = ${existing!.id} AND a.backfill AND a.backfill_reason IN ('pmc-issue-month', 'pmc-day-conflict')
+        AND a.published_at IS NULL AND a.published_at_claim IS NULL AND a.processing_state = 'new'
+        AND a.discovered_at >= now() - interval '48 hours'
+        AND ${t.publishedAt}::timestamptz >= now() - interval '48 hours'
+        AND NOT EXISTS (SELECT 1 FROM analyses WHERE article_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM editorial_overrides WHERE article_id = a.id)`;
+    if (restored.count) unchanged.bibliographyChanged = true;
+  }
   const existingTime = storedSourcePublicationTime(existing!.raw?.publicationTime, existing!.published_at);
+  // A correction can justify the bibliographic index only. Do not move the
+  // first source clock, its claim, timeline, job or paid-analysis revision.
+  if (existing!.revision === 1 && confirmed && !incomingConflict && !conflictingDay && !held && prior.doi && prior.doi === bibliography.doi
+      && existingTime?.precision === "day" && existingTime.value === existingTime.date
+      && existingTime.at === existingTime.date + "T00:00:00.000Z"
+      && sourceTime && sourceTime.value === sourceTime.date && sourceTime.date !== existingTime.date
+      && sourceTime.at === sourceTime.date + "T00:00:00.000Z" && t.publishedAt && t.publishedAt <= discoveredAt) {
+    const proof = db.json({ original: existingTime.date, corrected: sourceTime.date, pmid: prior.pmid, doi: prior.doi, revision: existing!.revision });
+    const changed = await db`UPDATE articles a SET raw = jsonb_set(a.raw, '{pmcIndexCorrection}', ${proof})
+      WHERE a.id = ${existing!.id} AND a.raw->'pmcIndexCorrection' IS DISTINCT FROM ${proof}
+        AND a.processing_state = 'new' AND a.canonical_article_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM analyses WHERE article_id = a.id)
+        AND NOT EXISTS (SELECT 1 FROM editorial_overrides WHERE article_id = a.id)
+        AND EXISTS (SELECT 1 FROM publications p WHERE p.article_id = a.id AND p.visibility = 'public'
+          AND p.first_public_at IS NOT NULL AND NOT p.selected AND p.analysis_id IS NULL)`;
+    if (changed.count) unchanged.bibliographyChanged = true;
+  } else if (existing!.raw?.pmcIndexCorrection && (incomingConflict || conflictingDay
+      || (bibliography.publishedDate && bibliography.publishedDate !== prior.publishedDate))) {
+    await db`UPDATE articles SET raw = raw - 'pmcIndexCorrection' WHERE id = ${existing!.id}`;
+    unchanged.bibliographyChanged = true;
+  }
   if (sourceTime && !(existingTime?.precision === "time" && sourceTime.precision === "day")) await db`UPDATE articles SET raw = jsonb_set(
     CASE WHEN jsonb_typeof(raw) = 'object' THEN raw ELSE '{}'::jsonb END,
     '{publicationTime}', ${db.json(sourceTime as never)})
@@ -263,11 +321,12 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
       body_status = CASE WHEN ${m.bodyText ?? null}::text IS NULL THEN body_status ELSE ${m.bodyStatus ?? "ok"} END,
       media = CASE WHEN ${m.media ? db.json(m.media as never) : null}::jsonb IS NULL THEN media ELSE ${m.media ? db.json(m.media as never) : null}::jsonb END,
       x_post = coalesce(${m.xPost ? db.json(m.xPost as never) : null}, x_post),
+      raw = CASE WHEN raw->'pmcIndexCorrection' IS NOT NULL THEN raw - 'pmcIndexCorrection' ELSE raw END,
       revision = revision + 1, content_hash = ${next}, processing_state = 'new', updated_at = now(),
       research_abstract = NULL, research_source_url = NULL, research_enriched_at = NULL
     WHERE id = ${existing!.id}
     RETURNING revision`;
   await db`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)
            VALUES (${existing!.id}, ${row!.revision}, ${next}, ${title}, ${bodyText})`;
-  return { articleId: existing!.id, created: false, revised: true, backfill: existing!.backfill };
+  return { ...unchanged, revised: true };
 }

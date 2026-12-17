@@ -23,6 +23,7 @@ import {
 
 interface ArticleRow {
   source_publication_time?: unknown;
+  pmc_index_correction?: { original: string; corrected: string; pmid: string; doi: string; revision: number } | null;
   processing_state: string;
   canonical_article_id: string | null;
   revision: number;
@@ -126,6 +127,23 @@ export interface PublishResult {
   reduced: boolean;
 }
 
+// For pending, previously public MED entries only. This copy is used by the
+// free index gate, never by scheduling, analysis, selected feeds or the ledger.
+function indexCandidate(article: ArticleRow, previous: PublicationRow | undefined, override: OverrideRow | undefined, now: Date): ArticleRow {
+  const proof = article.pmc_index_correction;
+  const b = article.bibliography;
+  if (!proof || proof.revision !== 1 || proof.revision !== article.revision || override
+      || !previous?.first_public_at || previous.visibility !== "public" || previous.selected
+      || article.processing_state !== "new" || !article.published_at || article.published_at > now
+      || !b?.pmid || !b.doi || !b.publishedDate || b.doi !== proof.doi || b.pmid !== proof.pmid
+      || article.url !== "https://europepmc.org/article/MED/" + b.pmid
+      || proof.original + "T00:00:00.000Z" !== article.published_at.toISOString()
+      || proof.corrected !== b.publishedDate) return article;
+  const corrected = new Date(proof.corrected + "T00:00:00.000Z");
+  if (!Number.isFinite(corrected.getTime()) || corrected > now) return article;
+  return { ...article, published_at: corrected };
+}
+
 function pickString(override: unknown, fallback: string | null): string | null {
   return typeof override === "string" && override.trim() !== "" ? override.trim() : fallback;
 }
@@ -173,7 +191,11 @@ export async function publishArticle(articleId: string, options: PublishOptions 
 
 export async function publishArticleTx(tx: Tx, articleId: string, options: PublishOptions = {}): Promise<PublishResult | null> {
   const [article] = await tx<ArticleRow[]>`
-    SELECT id, processing_state, revision, bibliography, research_profile, research_support, research_revision, research_material_kind, canonical_article_id, source_id, url, title, language, published_at, raw->'publicationTime' AS source_publication_time, discovered_at, timeline_at, backfill, body_status,
+    SELECT id, processing_state, revision, bibliography, research_profile, research_support, research_revision, research_material_kind, canonical_article_id, source_id, url, title, language, published_at, raw->'publicationTime' AS source_publication_time,
+      CASE WHEN raw->'pmcIndexCorrection' IS NOT NULL THEN
+        CASE WHEN NOT EXISTS (SELECT 1 FROM analyses WHERE article_id = articles.id)
+          THEN raw->'pmcIndexCorrection' END
+      END AS pmc_index_correction, discovered_at, timeline_at, backfill, body_status,
            coalesce(research_abstract,body_text) AS body_text, excerpt, x_post, grouped_at
     FROM articles WHERE id = ${articleId} FOR UPDATE`;
   if (!article) return null;
@@ -209,7 +231,9 @@ export async function publishArticleTx(tx: Tx, articleId: string, options: Publi
     f.research ? f.researchSupport : article.research_support,
     material,
   ), editorial);
-  const indexOnly = !analysis && f.relevance !== "pass" && f.relevance !== "block" && preliminaryAdmission({ source, article, material, now });
+  const indexOnly = !analysis && f.relevance !== "pass" && f.relevance !== "block" && preliminaryAdmission({
+    source, article: indexCandidate(article, previous, override, now), material, now,
+  });
   if (indexOnly) research = preliminaryResearch(material);
   const isChineseTitle = article.language === "zh" || /[一-鿿]/.test(article.title);
   // An X post carries its Chinese in the summary and translation; without a Chinese title its own
