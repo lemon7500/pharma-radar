@@ -185,6 +185,63 @@ function ResearchWaitPanel({ research, last }: { research: Runs["research"]; las
   );
 }
 
+type BatchWindow = {
+  from: string; checkedAt: string; skipped: number; unmatched: number; truncated: boolean;
+  batches: Array<{
+    admittedAt: string; endedAt: string | null; ok: number; waits: number;
+    retention: boolean; state: "ordered" | "missing" | "failed" | "running" | "uncertain";
+  }>;
+};
+
+const labels = { ordered: "顺序相符", missing: "记录未齐", failed: "阶段失败", running: "尚未结束", uncertain: "需核对" };
+
+function BatchRows({ data }: { data: BatchWindow }) {
+  if (data.truncated) return <p role="status">记录过多，无法核对完整区间。请查看任务时间线。</p>;
+  return <>
+    <p className="mb-2 text-[13px]" role="status">
+      北京时间 {bj(data.from, true)} 至 {bj(data.checkedAt, true)} · 准入记录 {data.batches.length} 条 · 跳过 {data.skipped} 次
+      {data.unmatched > 0 && <strong> · 另有 {data.unmatched} 条记录无法归组</strong>}
+    </p>
+    <p className="mb-3 text-[12px] leading-5 text-ink-3">按准入时间和 12 个常规阶段的顺序推定归组，清理任务另计。配置或时间限制可能使部分阶段跳过。只计明确标注的等待。顺序相符无法证明属于同一次运行，也不能确认信源抓取成功。请用 UTC 时间核对 GitHub 日志，另查派发 CPU。</p>
+    <div className="max-h-96 overflow-y-auto">
+      <DataTable dense rows={data.batches} rowKey={b => data.batches.indexOf(b)} empty="这段时间没有可核对的准入记录" columns={[
+        { key: "at", label: "准入时间", render: b => <time dateTime={b.admittedAt} className="num whitespace-nowrap">
+          {attemptTime(b.admittedAt)}<small className="block text-ink-3">UTC {b.admittedAt}</small>
+        </time> },
+        { key: "result", label: "记录核对", render: b => <Badge tone={b.state === "ordered" ? "info" : b.state === "failed" ? "bad" : "warn"}>{labels[b.state]}</Badge> },
+        { key: "ok", label: "常规阶段 OK（含等待）", render: b => b.state === "uncertain" ? "—" : b.ok + " / 12" },
+        { key: "waits", label: "标注等待", render: b => b.state === "uncertain" ? "—" : b.waits },
+        { key: "last", label: "最近阶段结束", render: b => b.state === "uncertain" ? "—" : <span className="num whitespace-nowrap">{attemptTime(b.endedAt)}</span> },
+        { key: "extra", label: "含清理", render: b => b.state === "uncertain" ? "—" : b.retention ? "是" : "未见" },
+      ]} />
+    </div>
+  </>;
+}
+
+function BatchHistory() {
+  const [state, setState] = useState<BatchWindow | "idle" | "loading" | "failed">("idle");
+  async function load() {
+    setState("loading");
+    try {
+      const response = await fetch("/api/admin/batch-history", {
+        credentials: "same-origin", mode: "same-origin", redirect: "error", cache: "no-store",
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (!Array.isArray(data?.batches) || typeof data.truncated !== "boolean") throw new Error();
+      setState(data);
+    } catch { setState("failed"); }
+  }
+  return <Card className="mt-5" title="采集批次核对" right={<Button size="sm" busy={state === "loading"} onClick={load}>
+    {state === "failed" ? "重试" : state === "loading" ? "读取中" : "读取近 26 小时"}
+  </Button>}>
+    {typeof state === "object" ? <BatchRows data={state} /> : <p role="status" className="text-[13px] text-ink-3">
+      {state === "failed" ? "未能读取批次，请检查登录状态后重试。" : state === "loading" ? "正在核对准入与阶段记录…" : "手动读取一次快照，方便核对过去一天的采集记录。此表不会随页面自动刷新。"}
+    </p>}
+  </Card>;
+}
+
 export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
   const refresh = useFetcher<typeof loader>();
   const r = refresh.data ?? loaderData;
@@ -423,6 +480,8 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
           </div>
         </Card>
       )}
+
+      <BatchHistory />
 
       <div className="mt-5 grid gap-5 xl:grid-cols-2">
         <Card title="任务时间线" pad={false}>
