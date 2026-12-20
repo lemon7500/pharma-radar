@@ -41,6 +41,7 @@ export function useAdminAction() {
         success?: string;
         label?: string;
         revalidate?: boolean;
+        onConflict?: () => void;
         signal?: AbortSignal;
         accept?: (result: unknown) => boolean;
         onFailure?: (requestId: unknown) => void;
@@ -62,6 +63,11 @@ export function useAdminAction() {
         });
         if (res.status === 401) {
           window.location.href = `/api/auth/login?return=${encodeURIComponent(window.location.pathname)}`;
+          return null;
+        }
+        if (res.status === 409 && opts.onConflict) {
+          void res.body?.cancel().catch(() => {});
+          opts.onConflict();
           return null;
         }
         const text = await res.text();

@@ -1,8 +1,9 @@
 // Admin sign-in: the admin password (ADMIN_PASSWORD), and Feishu when it is configured. The form posts
 // straight to the API, which sets the session cookie and sends the browser on.
-import { useLoaderData } from "react-router";
+import { redirectDocument, useLoaderData } from "react-router";
 import type { Route } from "./+types/admin-login";
 import { SITE } from "@aihot/industry/site";
+import { loginTarget } from "../lib/admin.server";
 import { adminLoginState } from "../lib/admin-login";
 import { apiGet } from "../lib/api.server";
 import { Wordmark } from "../components/Logo";
@@ -10,12 +11,21 @@ import { buttonClass } from "../components/ui/Controls";
 
 export async function loader({ request }: Route.LoaderArgs) {
   const url = new URL(request.url);
-  const target = url.searchParams.get("return") ?? "/admin";
+  // Older links may refer to the dashboard data route. Keep the admin-only guard below.
+  const raw = url.searchParams.get("return") ?? "/admin";
+  const target = raw.replace(/^\/admin\.data(?=\?|$)/, "/admin/_.data");
   let returnTo = "/admin";
   if (/^\/admin(?:\/|\?|$)/.test(target)) {
     const destination = new URL(target, url.origin);
     if (destination.origin === url.origin && /^\/admin(?:\/|$)/.test(destination.pathname)) {
-      returnTo = destination.pathname + destination.search;
+      returnTo = loginTarget(destination);
+      // Canonicalize old feedback return links before rendering the form or retry link.
+      if (returnTo !== destination.pathname + destination.search) {
+        const params = new URLSearchParams({ return: returnTo });
+        const error = url.searchParams.get("error");
+        if (error) params.set("error", ["too-many", "unset", "wrong"].includes(error) ? error : "failed");
+        throw redirectDocument(`/admin/login?${params}`);
+      }
     }
   }
   const options = await apiGet<{ password: boolean; feishu: boolean }>("/api/auth/options", { signal: request.signal }).catch(() => null);
