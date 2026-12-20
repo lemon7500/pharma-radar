@@ -64,3 +64,20 @@ export function backfillSummary(h?: BackfillHistory) {
   return { runs: h.runs, outcomes: outcomes.filter(([, n]) => n > 0),
     processed: h.processedItems, failed: h.failedItems };
 }
+
+export type BackfillState = { paused: boolean; pauseReason: string | null };
+
+export function backfillChanged(opened: BackfillState, current: BackfillState) {
+  return opened.paused !== current.paused || opened.pauseReason !== current.pauseReason;
+}
+
+export function backfillFailure(requestId: unknown) {
+  const message = "操作结果未确认。请先核对当前状态和审计记录，再决定是否重试。";
+  return typeof requestId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(requestId)
+    ? message + "请求编号 " + requestId
+    : message;
+}
+
+export function confirmsBackfill(result: unknown, target: boolean) {
+  return !!result && typeof result === "object" && "paused" in result && result.paused === target;
+}

@@ -1,5 +1,5 @@
 import { SITE } from "@aihot/industry/site";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Link, useFetcher } from "react-router";
 import { useEffect } from "react";
 import type { Route } from "./+types/runs";
@@ -8,7 +8,7 @@ import { useAdminAction } from "../../features/admin/action";
 import { budgetClock, budgetTiming, type ModelBudget } from "../../features/admin/budget";
 import { HEALTH_LABEL } from "../../features/admin/labels";
 import type { BackfillHistory, ResearchWait } from "@aihot/contracts/research-wait";
-import { backfillLabel, backfillSummary, waitSummary } from "../../features/admin/research-wait";
+import { backfillChanged, backfillFailure, backfillLabel, confirmsBackfill, backfillSummary, waitSummary, type BackfillState } from "../../features/admin/research-wait";
 import type { SourceFetch } from "@aihot/contracts/source-fetch";
 import { cleanFetch, fetchLabel } from "../../features/admin/source-fetch";
 import { scheduleNote, sourceIssue, sourceTime, sourceTimes } from "../../features/admin/source-health";
@@ -244,9 +244,9 @@ function BatchHistory() {
 
 export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
   const refresh = useFetcher<typeof loader>();
-  const r = refresh.data ?? loaderData;
+  const r = refresh.data && refresh.data.checkedAt > loaderData.checkedAt ? refresh.data : loaderData;
   const timing = budgetTiming(r.modelBudget);
-  const { run, pending } = useAdminAction();
+  const { run, pending, busy } = useAdminAction();
   const [receipt, setReceipt] = useState<Row | null>(null);
   const [billed, setBilled] = useState("");
   const closeReceipt = useCallback(() => setReceipt(null), []);
@@ -254,7 +254,18 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
   const [outcome, setOutcome] = useState<"sent" | "drop" | "resend">("sent");
   // Failure group to put back into processing ("" = every failure of the last 30 days).
   const [requeue, setRequeue] = useState<string | null>(null);
-  const [researchPause,setResearchPause] = useState(false);
+  const [backfill, setBackfill] = useState<BackfillState | null>(null);
+  const [backfillError, setBackfillError] = useState("");
+  const openedBackfill = useRef<BackfillState | null>(null);
+  const submittingBackfill = useRef(false);
+  // ReasonDialog resets its input when the close callback changes.
+  const closeBackfill = useCallback(() => {
+    if (submittingBackfill.current) return;
+    openedBackfill.current = null;
+    setBackfill(null);
+    setBackfillError("");
+  }, []);
+  const staleBackfill = backfill !== null && backfillChanged(backfill, r.research);
 
   // Live view: refresh every 20 s while visible.
   useEffect(() => {
@@ -307,8 +318,41 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
         <p className="mt-4 text-[12px] leading-6 text-ink-3">等待资料尚需基本检查或整理，并不代表它们应当公开。近期发表指来源日期在过去 48 小时内，其余归为历史或日期未知。耗时仅从站内发现算到真实首次公开，样本仅含新增可追踪的公开记录；只有日期的发表记录不计算小时延迟，旧稿缺少首次公开记录时不补造时间。</p>
       </Card></div>
 
-      <ReasonDialog open={researchPause} title={r.research.paused?'恢复渐进回填':'暂停渐进回填'} description="只改变旧稿研究整理的运行状态，正常采集与阅读继续运行；恢复后仍遵守每日 20 篇上限。" confirmLabel="应用" busy={pending==='research-pause'} onClose={()=>setResearchPause(false)} onSubmit={async reason=>(await run('POST','/api/admin/research/backfill',{paused:!r.research.paused,reason},{label:'research-pause',success:'回填状态已更新'}))!==null} />
-      <div className="mb-5"><Card title="研究整理与资源用量" right={<Button size="sm" onClick={()=>setResearchPause(true)}>{r.research.paused?'恢复渐进回填':'暂停渐进回填'}</Button>}>
+      <ReasonDialog
+        open={backfill !== null}
+        title={backfill?.paused ? "恢复渐进回填" : "暂停渐进回填"}
+        description="此操作只影响旧稿整理。采集与阅读照常运行，恢复后每天仍最多整理 20 篇。"
+        confirmLabel="应用"
+        busy={pending === "research-pause"}
+        reasonReadOnly={pending === "research-pause"}
+        confirmDisabled={staleBackfill}
+        onClose={closeBackfill}
+        onSubmit={async (reason) => {
+          if (!backfill || openedBackfill.current !== backfill || staleBackfill || submittingBackfill.current) return false;
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 20_000);
+          submittingBackfill.current = true;
+          setBackfillError("");
+          try {
+            return (await run("POST", "/api/admin/research/backfill", { paused: !backfill.paused, reason }, {
+              label: "research-pause", success: "回填状态已更新",
+              signal: controller.signal, accept: (result) => confirmsBackfill(result, !backfill.paused),
+              onFailure: (id) => setBackfillError(backfillFailure(id)),
+            })) !== null;
+          } finally {
+            clearTimeout(timer);
+            submittingBackfill.current = false;
+          }
+        }}
+      >
+        {staleBackfill && <p role="alert" className="text-hot">回填状态或原因已变更。请取消并重新核对。</p>}
+        {backfillError && <p role="alert" className="break-words text-hot">{backfillError}</p>}
+      </ReasonDialog>
+      <div className="mb-5"><Card title="研究整理与资源用量" right={<Button size="sm" disabled={busy || refresh.state !== "idle" || backfill !== null} onClick={() => {
+        const state = { paused: r.research.paused, pauseReason: r.research.pauseReason };
+        openedBackfill.current = state;
+        setBackfill(state);
+      }}>{r.research.paused?'恢复渐进回填':'暂停渐进回填'}</Button>}>
         {r.research.paused && <p className="mb-4 text-[13px] text-hot">已暂停：{r.research.pauseReason || '管理员暂停'}</p>}
         <div className="grid grid-cols-2 gap-4 text-[13px]"><p>导读已整理 <strong>{r.research.ready}</strong> / {r.research.total}</p><p>材料不足 <strong>{r.research.insufficient}</strong></p><p>未整理或版本待更新 <strong>{r.research.waiting}</strong></p><p>字段有拒收 <strong>{r.research.rejected}</strong></p><p>待重试 <strong>{r.research.retrying}</strong></p><p>全库近 24 小时已占名额 <strong>{r.research.attempted}</strong> / 20</p><p>数据库 <strong>{(Number(r.research.database_bytes)/1048576).toFixed(1)}</strong> MiB</p><p>24 小时回填模型请求 <strong>{r.research.requests}</strong> 次</p><p>已记录费用 <strong>{r.research.cost === null ? "服务商未提供" : Number(r.research.cost).toFixed(4)}</strong></p></div>
         <ResearchWaitPanel research={r.research} last={r.jobs.find(j => j.job === "research.backfill")} />

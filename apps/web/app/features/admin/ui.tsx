@@ -275,6 +275,8 @@ export function ReasonDialog({
   onClose,
   onSubmit,
   busy,
+  confirmDisabled = false,
+  reasonReadOnly = false,
 }: {
   open: boolean;
   title: ReactNode;
@@ -286,6 +288,8 @@ export function ReasonDialog({
   onClose: () => void;
   onSubmit: (reason: string) => Promise<boolean | void> | boolean | void;
   busy?: boolean;
+  confirmDisabled?: boolean;
+  reasonReadOnly?: boolean;
 }) {
   const [reason, setReason] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
@@ -315,7 +319,7 @@ export function ReasonDialog({
             className="relative max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-sheet bg-raised p-5 shadow-2xl ring-1 ring-line-strong"
             onSubmit={async (e) => {
               e.preventDefault();
-              if (requireReason && !reason.trim()) return;
+              if (busy || confirmDisabled || (requireReason && !reason.trim())) return;
               const closed = await onSubmit(reason.trim());
               if (closed !== false) onClose();
             }}
@@ -325,12 +329,12 @@ export function ReasonDialog({
             {children && <div className="mt-4 space-y-3">{children}</div>}
             <div className="mt-4">
               <Field label={requireReason ? "原因（写进审计记录）" : "备注（可选）"}>
-                <Textarea ref={ref} value={reason} onChange={(e) => setReason(e.target.value)} placeholder={requireReason ? "为什么做这个改动" : ""} rows={2} />
+                <Textarea ref={ref} readOnly={reasonReadOnly} value={reason} onChange={(e) => setReason(e.target.value)} placeholder={requireReason ? "为什么做这个改动" : ""} rows={2} />
               </Field>
             </div>
             <div className="mt-5 flex justify-end gap-2">
               <Button tone="ghost" onClick={onClose}>取消</Button>
-              <Button type="submit" tone={danger ? "danger" : "primary"} busy={busy} disabled={requireReason && !reason.trim()}>
+              <Button type="submit" tone={danger ? "danger" : "primary"} busy={busy} disabled={confirmDisabled || (requireReason && !reason.trim())}>
                 {confirmLabel}
               </Button>
             </div>

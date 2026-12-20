@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
-import { completeLogin, cookie, endSession, loginRedirect, parseCookies, passwordLogin, safeReturn, SESSION_COOKIE, sessionPrincipal } from "@aihot/backend/admin/auth";
+import { completeLogin, cookie, endSession, loginRedirect, parseCookies, passwordLogin, safeReturn, SESSION_COOKIE, STATE_COOKIE, sessionPrincipal } from "@aihot/backend/admin/auth";
 import { sha256 } from "@aihot/backend/lib/ids";
 import { buildApp } from "../apps/api/src/app.ts";
 import { adminHandler, createPasswordAttemptLimiter } from "../apps/api/src/routes/admin-auth.ts";
@@ -24,6 +24,21 @@ let app: Awaited<ReturnType<typeof buildApp>>;
 const users = new Set<number>();
 const tokens: string[] = [];
 
+// Inspect the fields passed to the request logger, never retain the exception.
+const diagnostics: { level: string; keys: string[]; route: string; id: string; leaked: boolean }[] = [];
+function captureDiagnostics(req: import("fastify").FastifyRequest) {
+  diagnostics.length = 0;
+  for (const level of ["error", "warn"] as const) {
+    req.log[level] = (fields: Record<string, string>, ...rest: unknown[]) => {
+      const message = level === "warn" ? "request"
+        : req.routeOptions.url === "/api/admin/test-error/:kind" ? "admin api error"
+        : req.routeOptions.url === "/api/auth/test-failure/:value" ? "unhandled" : "admin login failed";
+      diagnostics.push({ level, keys: Object.keys(fields).sort(), route: fields.route!, id: fields.requestId!,
+        leaked: rest.length !== 1 || rest[0] !== message || JSON.stringify(fields).includes("private-fixture") });
+    };
+  }
+}
+
 before(async () => {
   config.adminPassword = password;
   config.devAdmin = null;
@@ -39,7 +54,29 @@ before(async () => {
     throw new Error("Unexpected network request in auth test");
   }) as typeof fetch;
   app = await buildApp();
+  app.addHook("onRequest", async (req) => {
+    if (req.headers["x-test-diagnostics"] === "1") captureDiagnostics(req);
+  });
+  app.get("/api/auth/test-slow/:value", async (req, reply) => {
+    captureDiagnostics(req);
+    Object.defineProperty(reply, "elapsedTime", { value: 1200 });
+    return { id: req.id };
+  });
   app.post("/api/admin/auth-test-write", adminHandler(async () => ({ accepted: true })));
+  app.post("/api/admin/test-error/:kind", adminHandler(async (req) => {
+    captureDiagnostics(req);
+    const { kind } = req.params as { kind: string };
+    if (kind === "input") throw Object.assign(new Error("invalid step"), { statusCode: 400 });
+    if (kind === "conflict") throw Object.assign(new Error("revision mismatch"), { code: "conflict" });
+    if (kind === "parse") throw new SyntaxError("private-fixture");
+    if (kind === "schema") throw Object.assign(new Error("private-fixture"), { name: "ZodError" });
+    if (kind === "empty") throw null;
+    throw Object.assign(new Error("private-fixture"), { detail: "private-fixture", code: "23514" });
+  }));
+  app.get("/api/auth/test-failure/:value", async (req) => {
+    captureDiagnostics(req);
+    throw new Error("private-fixture");
+  });
 });
 
 after(async () => {
@@ -255,4 +292,98 @@ test("batch history is session-only, uncached and returns only timing and counte
   for (const row of response.json().batches) {
     assert.deepEqual(Object.keys(row).sort(), ["admittedAt", "endedAt", "ok", "retention", "state", "waits"]);
   }
+});
+
+test("admin errors disclose a server request ID without database or path details", async () => {
+  const { token, principal } = await passwordSession();
+  const headers = { cookie: header(token), "x-csrf-token": principal.csrf, "request-id": "private-fixture" };
+  for (const kind of ["private-fixture", "empty"]) {
+    const res = await app.inject({ method: "POST", url: `/api/admin/test-error/${kind}?q=private-fixture`, headers });
+    assert.equal(res.statusCode, 500);
+    assert.equal(res.headers["cache-control"], "no-store");
+    assert.equal(res.json().code, "internal_error");
+    const id: string = res.json().requestId;
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    assert.equal(id, res.headers["x-request-id"]);
+    assert.ok(res.json().detail.includes(id));
+    assert.ok(!res.body.includes("private-fixture"));
+    checkDiagnostics(id, "/api/admin/test-error/:kind");
+  }
+});
+
+function checkDiagnostics(id: string, route: string) {
+  assert.deepEqual(diagnostics, [
+    { level: "error", keys: ["method", "requestId", "route"], route, id, leaked: false },
+    { level: "warn", keys: ["method", "ms", "requestId", "route", "status"], route, id, leaked: false },
+  ]);
+}
+
+test("unhandled errors and failed-request warnings use route templates", async () => {
+  const res = await app.inject({ method: "GET", url: "/api/auth/test-failure/private-fixture?q=private-fixture" });
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.headers["retry-after"], "30");
+  assert.equal(res.headers["cache-control"], "no-store");
+  assert.ok(!res.body.includes("private-fixture"));
+  checkDiagnostics(res.json().requestId, "/api/auth/test-failure/:value");
+});
+
+test("admin input and conflict guidance survives without echoing parser messages", async () => {
+  const { token, principal } = await passwordSession();
+  const headers = { cookie: header(token), "x-csrf-token": principal.csrf };
+  for (const kind of ["input", "conflict", "parse", "schema"]) {
+    const res = await app.inject({ method: "POST", url: `/api/admin/test-error/${kind}`, headers });
+    assert.equal(res.statusCode, kind === "conflict" ? 409 : 400);
+    assert.ok(!res.body.includes("private-fixture"));
+    if (kind === "input") assert.equal(res.json().detail, "invalid step");
+    if (kind === "conflict") assert.equal(res.json().detail, "revision mismatch");
+    assert.ok(!diagnostics.some(d => d.level === "error"));
+  }
+});
+
+test("password login failures keep the redirect and do not log internal configuration errors", async () => {
+  const secret = process.env.SESSION_SECRET;
+  try {
+    process.env.SESSION_SECRET = "";
+    const res = await app.inject({ method: "POST", url: "/api/auth/password", headers: { "x-test-diagnostics": "1" }, payload: { password } });
+    assert.equal(res.statusCode, 303);
+    assert.match(res.headers.location!, /error=wrong/);
+    assert.equal(res.headers["set-cookie"], undefined);
+    checkLoginDiagnostic("/api/auth/password");
+  } finally { process.env.SESSION_SECRET = secret; }
+});
+
+test("unexpected provider errors stay out of callback responses and logs", async () => {
+  const provider = globalThis.fetch;
+  const { stateCookie } = loginRedirect("/admin");
+  try {
+    let calls = 0;
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith("/oauth/token")) calls++;
+      throw new Error("private-fixture");
+    };
+    const query = new URLSearchParams({ code: "private-fixture", state: stateCookie });
+    const res = await app.inject({ method: "GET", url: "/api/auth/callback?" + query,
+      headers: { "x-test-diagnostics": "1", cookie: STATE_COOKIE + "=" + encodeURIComponent(stateCookie) } });
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.headers["set-cookie"], undefined);
+    assert.ok(!res.body.includes("private-fixture"));
+    assert.equal(calls, 1);
+    checkLoginDiagnostic("/api/auth/callback");
+  } finally { globalThis.fetch = provider; }
+});
+
+function checkLoginDiagnostic(route: string) {
+  const errors = diagnostics.filter(row => row.level === "error");
+  assert.equal(errors.length, 1);
+  const id = errors[0]!.id;
+  assert.match(id, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(errors[0], { level: "error", keys: ["method", "requestId", "route"], route, id, leaked: false });
+}
+
+test("slow successful requests record only the route template and counters", async () => {
+  const res = await app.inject({ method: "GET", url: "/api/auth/test-slow/private-fixture?q=private-fixture" });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(diagnostics, [
+    { level: "warn", keys: ["method", "ms", "requestId", "route", "status"], route: "/api/auth/test-slow/:value", id: res.json().id, leaked: false },
+  ]);
 });
