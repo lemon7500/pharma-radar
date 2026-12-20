@@ -2,6 +2,7 @@ import { tag } from "./setup.ts";
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { closeDb, sql } from "@aihot/backend/db";
+import { researchBackfillCandidates } from "@aihot/backend/research/backfill";
 import { researchOverview } from "@aihot/backend/admin/research-overview";
 import { RESEARCH_PROCESSING_VERSION } from "@aihot/backend/research/material";
 
@@ -40,9 +41,54 @@ test("admin counts distinct waiting papers at the scanner's exact time boundarie
     assert.equal(after.attempted - before.attempted, 3); // includes ineligible row 12
     const delta = Object.fromEntries(Object.entries(after.breakdown).map(([key, n]) =>
       [key, n - before.breakdown[key as keyof typeof before.breakdown]]));
-    // Analysis 1, current 8, future 2 & 5, claim 4, candidates 3 & 9, routine 6, 7 & 10.
-    assert.deepEqual(delta, { both:4, retryDue:3, needsAnalysis:1, current:1, retryLater:2,
-      recentlyClaimed:1, candidates:2, routineCandidates:3 });
+    // Analysis 1, future 2 & 5, claim 4, candidates 3, 8 & 9, routine 6, 7 & 10.
+    assert.deepEqual(delta, { both:4, retryDue:3, needsAnalysis:1, current:0, retryLater:2,
+      recentlyClaimed:1, candidates:3, routineCandidates:3 });
+    const ids = Array.from({ length: 14 }, (_, i) => source + "-" + (i + 1));
+    const pick = async (limit: number) =>
+      (await researchBackfillCandidates(limit, ids, tx)).map(row => row.id.slice(source.length + 1));
+    // The scanner and the dashboard see the same snapshot, including the retry
+    // exactly at now() on paper 8, and the still active 24h claim on paper 4.
+    assert.deepEqual((await pick(20)).sort(), ["10", "3", "6", "7", "8", "9"]);
+    assert.deepEqual(await researchBackfillCandidates(20, [], tx), []);
+    assert.deepEqual(await pick(0), []);
+
+    // A much older unprocessed paper competes with newer routine checks and
+    // retries. A second paper in any lane must wait for each other first pick.
+    await tx`UPDATE articles SET research_backfill_attempted_at=NULL, research_checked_at=NULL,
+      discovered_at=now()-interval '90 days' WHERE id=${source+"-4"}`;
+    assert.deepEqual(await pick(1), ["4"]);
+    const round = await pick(3);
+    assert.equal(round.filter(id => ["3", "8", "9"].includes(id)).length, 1);
+    assert.equal(round.filter(id => ["6", "7", "10"].includes(id)).length, 1);
+    assert.ok(round.includes("4"));
+    assert.deepEqual(await pick(3), round);
+    assert.equal((await pick(20)).length, 7);
+
+    // A freshly checked, current-version paper should be counted as waiting
+    // for its retry rather than silently hidden until the next weekly review.
+    await tx`UPDATE articles SET research_checked_at=now(), research_retry_at=now()+interval '1 minute'
+      WHERE id=${source+"-8"}`;
+    const later = await researchOverview(tx);
+    assert.equal(later.breakdown.retryLater, after.breakdown.retryLater + 1);
+    assert.ok(!(await pick(20)).includes("8"));
+    // Seven days exactly is not yet a routine check. An explicit due retry
+    // still cannot override a claim exactly 24 hours old.
+    await tx`UPDATE articles SET research_checked_at=now()-interval '7 days', research_retry_at=NULL
+      WHERE id=${source+"-8"}`;
+    await tx`UPDATE articles SET research_backfill_attempted_at=now()-interval '24 hours'
+      WHERE id=${source+"-3"}`;
+    assert.deepEqual((await pick(20)).sort(), ["10", "4", "6", "7", "9"]);
+
+    // Only one or two slots may remain. Do not pick an already handled paper
+    // again, or take two from the routine lane while a retry can fit.
+    await tx`UPDATE articles SET discovered_at=now()-interval '45 days', research_checked_at=NULL
+      WHERE id=${source+"-6"}`;
+    assert.deepEqual(await pick(1), ["4"]);
+    await tx`UPDATE articles SET research_backfill_attempted_at=now() WHERE id=${source+"-4"}`;
+    assert.deepEqual(await pick(2), ["6", "9"]);
+    await tx`UPDATE articles SET research_backfill_attempted_at=now() WHERE id=${source+"-6"}`;
+    assert.ok(!(await pick(1)).includes("6"));
     throw rollback;
   }), err => err === rollback);
 });

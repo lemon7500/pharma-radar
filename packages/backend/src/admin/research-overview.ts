@@ -24,7 +24,7 @@ export async function researchOverview(db: Db = sql) {
   ), classified AS (
     SELECT *, waiting OR retrying AS tracked,
       CASE WHEN processing_state IS DISTINCT FROM 'analyzed' THEN 'analysis'
-           WHEN NOT (waiting OR review_due) THEN 'current'
+           WHEN NOT (waiting OR retrying OR review_due) THEN 'current'
            WHEN future_retry THEN 'retry'
            WHEN recent_claim THEN 'claimed'
            ELSE 'candidate' END AS gate

@@ -75,21 +75,30 @@ export const DEFAULT_UA = `Mozilla/5.0 (compatible; ${SITE.crawlerName}/1.0; +${
 type TimeoutPhase = "check" | "headers" | "redirect" | "body";
 
 // Keep the interrupted step separate from the original exception, without retaining requests.
-const timeoutPhases = new WeakMap<Error, TimeoutPhase>();
+const timeoutPhases = new WeakMap<Error, { phase: TimeoutPhase; redirected: boolean }>();
 export function guardedTimeoutPhase(error: unknown): TimeoutPhase | undefined {
-  return error instanceof Error ? timeoutPhases.get(error) : undefined;
+  return error instanceof Error ? timeoutPhases.get(error)?.phase : undefined;
+}
+
+/** A timeout after a redirect can also happen while awaiting headers. */
+export function initialHeaderTimeout(error: unknown): boolean {
+  const info = error instanceof Error ? timeoutPhases.get(error) : undefined;
+  return info?.phase === "headers" && !info.redirected;
 }
 
 export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}): Promise<GuardedResponse> {
   // One budget includes DNS, every redirect and the body. Restarting it at each hop allowed a
   // nominal 20 s image request to occupy the API for minutes.
   const signal = AbortSignal.timeout(opts.timeoutMs ?? 20_000);
-  let phase: TimeoutPhase = "check";
+  let phase: TimeoutPhase = "check", redirected = false;
   try {
-    return await fetchWithinDeadline(input, opts, signal, (step) => { phase = step; });
+    return await fetchWithinDeadline(input, opts, signal, (step) => {
+      phase = step;
+      if (step === "redirect") redirected = true;
+    });
   } catch (error) {
     if (signal.aborted && error instanceof Error && error.name === "TimeoutError") {
-      timeoutPhases.set(error, phase);
+      timeoutPhases.set(error, { phase, redirected });
     }
     throw error;
   }

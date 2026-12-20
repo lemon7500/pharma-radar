@@ -16,18 +16,21 @@ import { outsidePharmacy } from "../research/profile.ts";
 import { fetchXSearch, planXShards, readXSearch, shardHandle, shardQuery, SHARDABLE_SQL, tweetToCandidate, type XBacklog, type XRead } from "./x.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 
-type PmcPhase = "配置检查" | "准备检索" | "整理候选资料" | "入库与排队" | "保存采集进度" | "记录采集结果";
+type PmcPhase = "重试前核对" | "配置检查" | "准备检索" | "整理候选资料" | "入库与排队" | "保存采集进度" | "记录采集结果";
 
 /** Stored in the job result, source status and admin history. Never persist an
  * upstream message, URL, response fragment, SQL detail or continuation token. */
-function pmcFailure(error: unknown, phase: PmcPhase, ordinal: number): string {
+function pmcFailure(error: unknown, phase: PmcPhase, ordinal: number, retry: boolean): string {
   const prefix = "Europe PMC · ";
   if (error instanceof BudgetExceededError) return prefix + "预算等待";
   if (phase === "准备检索" && ordinal === 0 && error instanceof FetchError && error.message === "Europe PMC invalid saved progress") {
     return prefix + "已保存的检索进度异常，保留原进度";
   }
+  if (phase === "重试前核对" && error instanceof FetchError && error.message === "source collection superseded") {
+    return prefix + "采集状态已变，已取消重试";
+  }
   if (phase !== "准备检索" || ordinal === 0) return prefix + phase + "失败";
-  const where = prefix + `第 ${ordinal} 次请求（${ordinal === 1 ? "最新页" : "固定窗口"}）· `;
+  const where = prefix + `第 ${ordinal} 次请求（${retry ? "最新页重试" : ordinal === 1 ? "最新页" : "固定窗口"}）· `;
   if (error instanceof FetchError) {
     const status = error.status;
     if (status !== null && Number.isInteger(status) && status >= 100 && status <= 599) return where + "HTTP " + status;
@@ -123,6 +126,8 @@ const DAY_MS = 86_400_000;
 const needsTitle = (title: string) => title.length > 100 || /^(read more|learn more|continue reading|more|阅读全文|阅读更多|查看详情|了解更多)$/i.test(title.trim());
 
 interface PmcProgress {
+  config: SourceRow["config"];
+  enabled: boolean;
   runId: number;
   cursor: SourceRow["cursor"];
   conflicts: number;
@@ -133,9 +138,10 @@ interface PmcProgress {
 // Validate ownership after the response arrives. Lock only during a single
 // local write, never while waiting for Europe PMC. An older response cannot
 // replace a newer run's results before the final cursor comparison.
-async function checkProgress(tx: Tx, sourceId: string, progress: PmcProgress) {
+async function checkProgress(tx: Tx, sourceId: string, progress: Pick<PmcProgress, "runId" | "cursor" | "config" | "enabled">) {
   const [owner] = await tx`SELECT 1 FROM sources
     WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${progress.cursor ? tx.json(progress.cursor as never) : null}
+      AND kind = 'json_list' AND enabled = ${progress.enabled} AND config = ${tx.json(progress.config as never)}
     FOR NO KEY UPDATE`;
   if (!owner || (await tx`SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId}
       AND id > ${progress.runId} LIMIT 1`).length) throw new FetchError("source collection superseded");
@@ -192,7 +198,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
   let pmc = false;
   let progress: PmcProgress | undefined;
   let phase: PmcPhase = "配置检查";
-  let ordinal = 0;
+  let ordinal = 0, latestRetry = false;
   try {
     pmc = source.kind === "json_list" && isEuropePmcSource(source);
     // A config entry this kind does not implement fails the run, visibly, instead of being ignored.
@@ -215,7 +221,15 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
       phase = "准备检索";
       const result = await fetchEuropePmc(source, {
         read: opts.europePmcRead,
-        onRequest: n => { ordinal = n; },
+        // Release the lock before going back to the network. Every write rechecks ownership.
+        beforeLatestRetry: async () => {
+          phase = "重试前核对";
+          await sql.begin(async tx => checkProgress(tx, sourceId, {
+            runId: run!.id, cursor: source.cursor, config: source.config, enabled: source.enabled,
+          }));
+          phase = "准备检索";
+        },
+        onRequest: (n, retry) => { ordinal = n; latestRetry = retry; },
       });
       phase = "整理候选资料";
       candidates = result.candidates; nextCursor.europePmc = result.cursor; detail = result.detail;
@@ -293,7 +307,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     }
 
     phase = "入库与排队";
-    if (pmc) progress = { runId: run!.id, cursor: source.cursor, conflicts: 0, created: 0, revised: 0 };
+    if (pmc) progress = { runId: run!.id, cursor: source.cursor, config: source.config, enabled: source.enabled, conflicts: 0, created: 0, revised: 0 };
     ({ created, revised } = await store(sourceId, candidates, firstImport ? "first-import" : null, progress));
     if (progress?.conflicts) detail = { ...detail, bibliographyConflicts: progress.conflicts };
     phase = "保存采集进度";
@@ -319,7 +333,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
   } catch (error) {
     if (progress) ({ created, revised } = progress);
     const budget = error instanceof BudgetExceededError;
-    const message = pmc ? pmcFailure(error, phase, ordinal) : String(error instanceof Error ? error.message : error).slice(0, 1000);
+    const message = pmc ? pmcFailure(error, phase, ordinal, latestRetry) : String(error instanceof Error ? error.message : error).slice(0, 1000);
     await sql`
       UPDATE sources SET last_fetch_at = now(),
         fail_count = CASE WHEN ${budget} THEN fail_count ELSE fail_count + 1 END,
@@ -328,6 +342,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
         next_fetch_at = now() + make_interval(mins => CASE WHEN ${budget} THEN 15 ELSE LEAST(interval_minutes * (fail_count + 2), 360) END),
         updated_at = now()
       WHERE id = ${sourceId} AND cursor IS NOT DISTINCT FROM ${source.cursor ? sql.json(source.cursor as never) : null}
+        AND ${pmc ? sql`kind = 'json_list' AND enabled = ${source.enabled} AND config = ${sql.json(source.config as never)}` : sql`true`}
         AND (NOT ${pmc} OR NOT EXISTS (SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId} AND id > ${run!.id}))`;
     const conflictCount = progress?.conflicts;
     await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created},
