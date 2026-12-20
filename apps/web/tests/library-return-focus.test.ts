@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { libraryPanels, followOpening, focusVisibleTitle, openingFromList } from "../app/lib/library-return-focus.ts";
+import { anchorCorrection, libraryPanels, followOpening, focusVisibleTitle, openingFromList } from "../app/lib/library-return-focus.ts";
 
 const list = { key: "page", pathname: "/all", search: "?area=mechanisms&page=2", hash: "" };
 const item = "/items/example-11";
@@ -41,7 +41,7 @@ test("only a focused plain title activation in the library arms focus restoratio
   try {
     const target = new Target();
     const event = (extra = {}) => ({ target, detail: 0, button: 0, ...extra } as unknown as Parameters<typeof openingFromList>[0]);
-    assert.deepEqual(openingFromList(event(), list), { list, item });
+    assert.deepEqual(openingFromList(event(), list), { list, item, keyboard: true });
     for (const change of [
       { detail: 1 }, { button: 1 }, { metaKey: true }, { ctrlKey: true }, { shiftKey: true },
       { altKey: true }, { defaultPrevented: true }, { target: null },
@@ -175,4 +175,60 @@ test("a different breakpoint keeps its own filter default on return", () => {
 
 test("an absent filter panel cannot override another route", () => {
   assert.equal(libraryPanels({ querySelector: () => null } as unknown as HTMLElement, false), undefined);
+});
+
+test("a list anchor follows the title when fonts change line wraps above it", () => {
+  const saved = { width: 820, height: 1060, y: 2977, top: 488 };
+  assert.equal(anchorCorrection(saved, { ...saved, top: 390 }), -98);
+  assert.equal(anchorCorrection(saved, { ...saved, top: 514 }), 26);
+  assert.equal(anchorCorrection(saved, { ...saved, top: 486 }), 0);
+});
+
+test("user scroll, a different viewport and large list changes take precedence over reflow", () => {
+  const saved = { width: 820, height: 1060, y: 2977, top: 488 };
+  for (const override of [{ y: 3050 }, { width: 390 }, { height: 1030 }, { top: 1170 }]) {
+    assert.equal(anchorCorrection(saved, { ...saved, top: 390, ...override }), 0);
+  }
+});
+
+test("a pointer can anchor an unsettled title without moving keyboard focus", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "Element");
+  class Link {
+    ownerDocument = {
+      activeElement: null as Link | null,
+      fonts: { status: "loading" },
+      defaultView: { innerWidth: 820, innerHeight: 1060, scrollY: 2977 },
+    };
+    pathname = item;
+    closest() { return this; }
+    hasAttribute() { return false; }
+    getAttribute() { return item; }
+    getBoundingClientRect() { return { top: 488, bottom: 510 }; }
+  }
+  Object.defineProperty(globalThis, "Element", { configurable: true, value: Link });
+  try {
+    const target = new Link();
+    const activate = (detail = 1) => openingFromList({ target, detail, button: 0 } as unknown as Parameters<typeof openingFromList>[0], list);
+    const anchor = { top: 488, width: 820, height: 1060, y: 2977 };
+    assert.deepEqual(activate(), { list, item, keyboard: false, anchor });
+    target.ownerDocument.activeElement = target;
+    assert.deepEqual(activate(0), { list, item, keyboard: true, anchor });
+    target.ownerDocument.fonts.status = "loaded";
+    assert.equal(activate(), null);
+    assert.deepEqual(activate(0), { list, item, keyboard: true });
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "Element", descriptor);
+    else Reflect.deleteProperty(globalThis, "Element");
+  }
+});
+
+test("native anchoring may already account for part of a late font shift", () => {
+  const saved = { width: 820, height: 1060, y: 2977, top: 488 };
+  const partial = { ...saved, y: 2928, top: 439 };
+  assert.equal(anchorCorrection(saved, partial), 0);
+  assert.equal(anchorCorrection(saved, partial, true), -49);
+  assert.equal(anchorCorrection(saved, { ...saved, y: 3020, top: 519 }, true), 31);
+  assert.equal(anchorCorrection(saved, { ...saved, y: 3020, top: 445 }, true), 0);
+  assert.equal(anchorCorrection(saved, { ...saved, y: 2879 }, true), 0);
+  assert.equal(anchorCorrection(saved, { ...saved, y: 2577, top: 288 }, true), 0);
 });

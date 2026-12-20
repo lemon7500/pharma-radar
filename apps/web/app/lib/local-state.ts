@@ -23,6 +23,8 @@ export interface LocalStarredItem {
   summary: string | null;
   sourceName: string;
   savedAt: string;
+  /** V1 keeps a readable fallback timestamp for older clients. It is not a known save time. */
+  savedAtUnknown?: true;
   publishedAt: string | null;
   publishedDate?: string | null;
   publicationTime?: PublicationTime;
@@ -134,6 +136,26 @@ function savedPublicationTime(value:unknown, publishedAt:string|null, acceptCloc
   return {date:p.date,time:null,precision:"day"};
 }
 
+export function compareSaved(a: LocalStarredItem, b: LocalStarredItem): number {
+  if (a.savedAtUnknown || b.savedAtUnknown) return Number(!!a.savedAtUnknown) - Number(!!b.savedAtUnknown);
+  return Date.parse(b.savedAt) - Date.parse(a.savedAt);
+}
+
+function hasTitle(title: string) {
+  return /[^\s\p{Default_Ignorable_Code_Point}]/u.test(title);
+}
+
+export function bookmarkTitle(item: LocalStarredItem): string {
+  return hasTitle(item.title) ? item.title : `资料 ${item.id}（标题待补充）`;
+}
+
+// Older v1 clients retain savedAt verbatim but strip new properties on a write.
+// Keep the same instant in the expanded-year ISO form for placeholders. Older
+// readers can parse it, while it never passes the four-digit known-date check.
+function fallbackTimestamp(iso: string): string {
+  return /^\d{4}-/.test(iso) ? "+00" + iso : iso;
+}
+
 // A legacy entry can lack a usable save time. Use the same fallback for all
 // reads in this tab, including exports that must re-read storage for new edits.
 // Imports still use the actual import time. Never infer a publication date.
@@ -141,13 +163,24 @@ let legacyReadTime: string | undefined;
 function normalizeStarred(v: Record<string, unknown>, fromStorage = true): LocalStarredItem {
   const publishedAt=isDisplayableDate(v.publishedAt) ? v.publishedAt : null;
   const time=savedPublicationTime(v.publicationTime,publishedAt,fromStorage);
+  const saved = isDisplayableDate(v.savedAt) ? v.savedAt : null;
+  const explicit = saved && isValidDate(saved.slice(0,10))
+    && /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(saved);
+  const known = explicit && v.savedAtUnknown !== true;
+  let storedTime = saved;
+  if (!storedTime) {
+    const fallback = fromStorage ? (legacyReadTime ??= new Date().toISOString()) : new Date().toISOString();
+    storedTime = fallbackTimestamp(fallback);
+  } else if (explicit && !known) {
+    storedTime = fallbackTimestamp(new Date(storedTime).toISOString());
+  }
   return {
     id: String(v.id),
     title: String(v.title),
     summary: typeof v.summary === "string" ? v.summary : null,
     sourceName: typeof v.sourceName === "string" ? v.sourceName : "",
-    savedAt: isDisplayableDate(v.savedAt) ? v.savedAt
-      : fromStorage ? (legacyReadTime ??= new Date().toISOString()) : new Date().toISOString(),
+    savedAt: storedTime,
+    ...(!known ? { savedAtUnknown: true as const } : {}),
     publishedAt,
     ...(typeof v.publishedDate === "string" && isValidDate(v.publishedDate) ? { publishedDate:v.publishedDate } : {}),
     ...(time ? {publicationTime:time} : {}),
@@ -233,7 +266,7 @@ export function toggleStar(item: Omit<LocalStarredItem, "savedAt">, wanted?: boo
     return exists;
   }
   if (!exists && list.length >= STARRED_LIMIT) return "limit";
-  const next = exists ? list.filter(s => s.id !== item.id) : [{ ...item, savedAt: new Date().toISOString() }, ...list];
+  const next = exists ? list.filter(s => s.id !== item.id) : [{ ...item, savedAtUnknown: undefined, savedAt: new Date().toISOString() }, ...list];
   if (!writeRaw(KEYS.starred, JSON.stringify(next))) return null;
   invalidate(KEYS.starred);
   return !exists;
@@ -411,6 +444,7 @@ export function backupParts(bundle: ExportBundle): { parts: string[]; recovery: 
 
 export interface ImportReport {
   starredAdded: number;
+  titlesRestored: number;
   starredSkipped: number;
   readAdded: number;
   readSkipped: number;
@@ -419,7 +453,7 @@ export interface ImportReport {
   readFailed: boolean;
 }
 
-/** Merge: existing stars are not overwritten, read ids are unioned, theme only if unset. */
+/** Merge: existing values win, except missing titles, read ids are unioned, theme only if unset. */
 export function importBundle(text: string): ImportReport {
   if (text.length > IMPORT_MAX_CHARS) throw new Error("文件过大（上限 2,000,000 字符）");
   let data: unknown;
@@ -449,20 +483,31 @@ export function mergeLocalData(incoming: { starred: unknown[]; read: unknown[]; 
   if ((starIssue && incoming.starred.length) || (readIssue && incoming.read.length)) {
     throw new Error("本机原有记录未能完整读取，这次没有导入任何内容。请先检查浏览器存储。");
   }
-  const have = new Set(current.map((s) => s.id));
+  const have = new Map(current.map(s => [s.id, s]));
+  const restored = new Set<string>();
   const additions: LocalStarredItem[] = [];
   let starredSkipped = 0;
   for (const s of incoming.starred) {
     if (!isStarredItem(s)) { starredSkipped++; continue; }
-    if (have.has(s.id)) continue;
-    have.add(s.id);
-    additions.push(normalizeStarred(s as unknown as Record<string, unknown>,false));
+    const existing = have.get(s.id);
+    if (existing) {
+      // loadStars() and normalizeStarred() return fresh objects, never the React snapshot.
+      if (!hasTitle(existing.title) && hasTitle(s.title)) {
+        existing.title = s.title;
+        restored.add(s.id);
+      }
+      continue;
+    }
+    const item = normalizeStarred(s as unknown as Record<string, unknown>, false);
+    have.set(item.id, item);
+    additions.push(item);
   }
   const room = Math.max(0, STARRED_LIMIT - current.length);
   const accepted = additions.slice(0, room);
   starredSkipped += additions.length - accepted.length;
-  if (accepted.length) {
-    const merged = [...current, ...accepted].sort((a,b) => Date.parse(b.savedAt) - Date.parse(a.savedAt));
+  const titlesRestored = current.filter(s => restored.has(s.id)).length;
+  if (accepted.length || titlesRestored) {
+    const merged = accepted.length ? [...current, ...accepted].sort(compareSaved) : current;
     if (!writeRaw(KEYS.starred, JSON.stringify(merged))) throw new Error("浏览器存储已满或不可用，这次没有导入任何内容。");
   }
 
@@ -486,7 +531,7 @@ export function mergeLocalData(incoming: { starred: unknown[]; read: unknown[]; 
   }
   cache.clear();
   emit();
-  return { starredAdded: accepted.length, starredSkipped, readAdded: readFailed ? 0 : acceptedRead.length, readSkipped, themeApplied, readFailed };
+  return { starredAdded: accepted.length, titlesRestored, starredSkipped, readAdded: readFailed ? 0 : acceptedRead.length, readSkipped, themeApplied, readFailed };
 }
 
 // --- React hooks ---

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { Presence } from "../components/ui/Presence";
 import { pageMeta } from "../lib/seo";
-import { backupParts, STARRED_LIMIT, IMPORT_MAX_CHARS, retryLocalReading, useReadingIssues, exportBundle, restoreReading, discardStar, useStarred, useReadSet, type ImportReport } from "../lib/local-state";
+import { bookmarkTitle, compareSaved, backupParts, STARRED_LIMIT, IMPORT_MAX_CHARS, retryLocalReading, useReadingIssues, exportBundle, restoreReading, discardStar, useStarred, useReadSet, type ImportReport } from "../lib/local-state";
 import { publicationTime, publicationLabel } from "@aihot/contracts/publication-time";
 import { fullDateTime, shortSourceName } from "../lib/format";
 import { IconBookmark, IconDownload, IconClose } from "../components/icons";
@@ -20,6 +20,7 @@ export function meta() {
 
 function reportText(r: ImportReport): string {
   const parts = [`新增收藏 ${r.starredAdded} 条`, `已读记录 ${r.readAdded} 条`];
+  if (r.titlesRestored) parts.push(`补全已有收藏标题 ${r.titlesRestored} 条`);
   if (r.starredSkipped || r.readSkipped) parts.push(`超出上限或格式不对而跳过 ${r.starredSkipped + r.readSkipped} 条`);
   if (r.themeApplied) parts.push("已沿用导入的主题");
   if (r.readFailed) parts.push("已读记录没能保存（浏览器存储已满或不可用）");
@@ -48,10 +49,10 @@ export default function StarredPage() {
   const [availability, setAvailability] = useState<Record<string, BookmarkAvailability>>(() => Object.create(null));
   const timeOf = (s:typeof starred[number]) => availability[s.id]?.publicationTime ?? s.publicationTime ?? publicationTime({publishedAt:s.publishedAt,research:s.publishedDate ? {bibliography:{publishedDate:s.publishedDate}} : null});
   const visible = starred.filter(s => issues.read || !unread || !read.has(s.id)).slice().sort((a,b) => {
-    if(sort === "saved") return Date.parse(b.savedAt) - Date.parse(a.savedAt);
+    if(sort === "saved") return compareSaved(a, b);
     const at = timeOf(a).date, bt = timeOf(b).date;
-    if(!at || !bt) return at ? -1 : bt ? 1 : Date.parse(b.savedAt) - Date.parse(a.savedAt);
-    return `${bt} ${timeOf(b).time || ""}`.localeCompare(`${at} ${timeOf(a).time || ""}`) || Date.parse(b.savedAt) - Date.parse(a.savedAt);
+    if(!at || !bt) return at ? -1 : bt ? 1 : compareSaved(a, b);
+    return `${bt} ${timeOf(b).time || ""}`.localeCompare(`${at} ${timeOf(a).time || ""}`) || compareSaved(a, b);
   });
   const [mounted, setMounted] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -210,6 +211,8 @@ export default function StarredPage() {
             const status = availability[s.id]?.status;
             const published = timeOf(s);
             const unavailable = status === "unavailable";
+            const title = bookmarkTitle(s);
+            const savedLabel = s.savedAtUnknown ? "收藏时间待核对" : "收藏于 " + fullDateTime(s.savedAt);
             return (
               <li key={s.id} className={`relative border-b border-line-soft py-4 lg:card lg:px-[18px] lg:py-[15px] ${unavailable ? "opacity-70" : "lg:card-hover"}`}>
                 <div className="flex items-center gap-2 text-[12.5px] text-ink-4">
@@ -217,23 +220,23 @@ export default function StarredPage() {
                   <span className="num">· {publicationLabel(published)}{published.date && " · 发表"}
                     {published.date && !availability[s.id]?.publicationTime && "（本机记录）"}</span>
                   <span className="ml-auto hidden shrink-0 sm:inline">
-                    收藏于 <span className="num">{fullDateTime(s.savedAt)}</span>
+                    <span className="num">{savedLabel}</span>
                   </span>
                   <button type="button" aria-label="取消收藏" title="取消收藏" disabled={!!issues.starred} onClick={async () => { if (!await discardStar(s.id)) setNotice({ kind:"error", text:"未能取消收藏。请检查浏览器存储或稍后重试。" }); }} className="relative z-10 -my-1 ml-auto grid size-11 disabled:opacity-50 shrink-0 place-items-center rounded-full text-ink-4 transition-colors hover:bg-bg-sunk hover:text-ink sm:ml-0">
                     <IconClose size={14} />
                   </button>
                 </div>
-                <h2 className="mt-1.5 text-[16px] font-[650] leading-[1.55] text-ink">
+                <h2 className="mt-1.5 text-[16px] font-[650] leading-[1.55] text-ink [overflow-wrap:anywhere]">
                   {unavailable ? (
-                    s.title
+                    title
                   ) : (
                     <Link to={`/items/${s.id}`} className="transition-colors after:absolute after:inset-0 after:content-[''] hover:text-accent">
-                      {s.title}
+                      {title}
                     </Link>
                   )}
                 </h2>
                 {s.summary && <p className="mt-1.5 line-clamp-2 text-[14px] leading-[1.75] text-ink-3">{s.summary}</p>}
-                <p className="mt-2 text-[11px] text-ink-4">{read.has(s.id) ? "已读 · " : ""}收藏于 {fullDateTime(s.savedAt)}</p>
+                <p className="mt-2 text-[11px] text-ink-4">{read.has(s.id) ? "已读 · " : ""}{savedLabel}</p>
                 {!checking && !status && <p className="mt-2 text-[12.5px] text-ink-3">公开状态待核验</p>}
                 {unavailable && <p className="mt-2 text-[12.5px] text-hot">这条内容已不再公开，收藏会保留直到你手动移除。</p>}
                 {status === "summary-only" && <p className="mt-2 text-[12.5px] text-amber-ink">应来源方要求，这条内容现在只提供摘要。</p>}
