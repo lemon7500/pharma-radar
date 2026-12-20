@@ -1,6 +1,7 @@
 // Both the admin API and server loaders must exclude URLs, bodies and other
 // arbitrary provider text. The runs loader may also receive an already filtered label.
 const phases = new Set([
+  "重试前核对失败", "采集状态已变，已取消重试",
   "预算等待", "已保存的检索进度异常，保留原进度", "配置检查失败", "准备检索失败",
   "整理候选资料失败", "入库与排队失败", "保存采集进度失败", "记录采集结果失败",
 ]);
@@ -16,6 +17,7 @@ const failures = new Set([
 const provider = "Europe PMC · ";
 const requests = [
   "第 1 次请求（最新页）· ",
+  "第 2 次请求（最新页重试）· ",
   "第 2 次请求（固定窗口）· ",
   "第 3 次请求（固定窗口）· ",
 ];

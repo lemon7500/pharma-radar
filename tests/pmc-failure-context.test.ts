@@ -2,7 +2,8 @@ import { tag } from "./setup.ts";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { config as runtime } from "@aihot/backend/config";
-import { guardedFetch } from "@aihot/backend/lib/http-fetch";
+import { sourceIssue } from "@aihot/contracts/source-issue";
+import { guardedTimeoutPhase, guardedFetch } from "@aihot/backend/lib/http-fetch";
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { sql, closeDb } from "@aihot/backend/db";
@@ -137,6 +138,169 @@ const afterPause = (end: string): SourceRow => ({
   id: "paused", name: "paused", kind: "json_list", tier: "T1_5", participation_mode: "editorial",
   first_party: false, interval_minutes: 180, enabled: true, config: dated, fail_count: 0,
   cursor: { ...initial, europePmc: { ...pending(), windows: [], queuedThrough: end } },
+});
+
+const canonical = { ...dated, url: dated.url + "&format=json&resultType=core&pageSize=15" };
+
+test("bounded first-page recovery uses the original PMC request allowance", async t => {
+  const previous = runtime.allowPrivateNetworkFetch;
+  const server = createServer((req, res) => {
+    if (req.url === "/redirect") res.writeHead(302, { location: "/slow" }).end();
+    if (req.url === "/body") res.write("partial");
+  });
+  t.after(async () => {
+    runtime.allowPrivateNetworkFetch = previous;
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  runtime.allowPrivateNetworkFetch = true;
+  const deadline = async (path: string, phase: string) => {
+    try {
+      await guardedFetch("http://127.0.0.1:" + address.port + path, { route: "direct", timeoutMs: 900 });
+    } catch (error) {
+      assert.equal(guardedTimeoutPhase(error), phase);
+      return error;
+    }
+    throw new Error("deadline expected");
+  };
+  const first = await deadline("/slow", "headers");
+  const redirected = await deadline("/redirect", "headers");
+  const body = await deadline("/body", "body");
+  const now = Date.parse("2024-03-07T03:00:00Z");
+  const cursor = { ...initial, europePmc: pending() };
+  const source = { ...afterPause(to), config: canonical, cursor };
+
+  await t.test("one replay leaves one slot for the exact saved position", async () => {
+    const urls: string[] = [], ordinals: number[] = [];
+    const result = await fetchEuropePmc(source, { now, onRequest: n => ordinals.push(n), read: async url => {
+      urls.push(url);
+      if (urls.length === 1) throw first;
+      return page(urls.length);
+    } });
+    assert.deepEqual(ordinals, [1, 2, 3]);
+    assert.equal(urls[0], urls[1]);
+    assert.equal(new URL(urls[2]!).searchParams.get("cursorMark"), fixture);
+    assert.deepEqual([result.detail.requests, result.detail.pages, result.detail.read, result.detail.truncated], [3, 2, 2, true]);
+    assert.equal(result.cursor.windows[0]!.read, 16);
+    assert.equal(result.cursor.windows[0]!.cursor, fixture + 3);
+    assert.deepEqual(source.cursor.europePmc, pending());
+  });
+
+  await t.test("no retry on redirect, body, HTTP status, unmarked timeout or cancellation", async () => {
+    for (const error of [redirected, body, new FetchError(fixture, 429), new FetchError(fixture, 503),
+      new DOMException(fixture, "TimeoutError"), new DOMException(fixture, "AbortError"),
+      new Error(fixture, { cause: { code: "UND_ERR_HEADERS_TIMEOUT" } })]) {
+      let calls = 0;
+      await assert.rejects(fetchEuropePmc(source, { now, read: async () => { calls++; throw error; } }), e => e === error);
+      assert.equal(calls, 1);
+    }
+  });
+
+  await t.test("never replay configured headers, bodies, other endpoints or nonstandard queries", async () => {
+    for (const changes of [
+      { headers: { "x-test": fixture } }, { method: "POST" }, { bodyJson: {} }, { mode: "html_json_key" },
+      { url: canonical.url.replace("https:", "http:") }, { url: canonical.url.replace("www.", "alt.") },
+      { url: canonical.url.replace("/search?", "/other?") }, { url: canonical.url.replace("www.", "test@www.") },
+      { url: canonical.url + "&other=1" }, { url: canonical.url + "&query=two" }, { url: dated.url },
+    ]) {
+      let calls = 0;
+      const custom = { ...source, config: { ...canonical, ...changes } };
+      await assert.rejects(fetchEuropePmc(custom, { now, read: async () => { calls++; throw first; } }), e => e === first);
+      assert.equal(calls, 1);
+    }
+  });
+
+  await t.test("a saved-window timeout alone never triggers replay", async () => {
+    let calls = 0;
+    await assert.rejects(fetchEuropePmc(source, { now, read: async () => {
+      if (++calls === 1) return emptyPage();
+      throw first;
+    } }), e => e === first);
+    assert.equal(calls, 2);
+    assert.deepEqual(source.cursor.europePmc, pending());
+  });
+
+  for (const position of [2, 3]) {
+    await t.test("failure after first-page timeout at request " + position + " preserves progress and a single backoff", async () => {
+      const id = "retry-pmc-" + tag();
+      await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes)
+        VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(canonical)},${sql.json(cursor as never)},180)`;
+      t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${id}`; });
+      let calls = 0;
+      const failed = await collectSource(id, { europePmcRead: async () => {
+        calls++;
+        if (calls === 1 || calls === position) throw first;
+        return emptyPage();
+      } });
+      const label = (position === 2 ? "第 2 次请求（最新页重试）" : "第 3 次请求（固定窗口）") + "· 收到响应头前超时";
+      assert.deepEqual([calls, failed.status, failed.error], [position, "failed", "Europe PMC · " + label]);
+      assert.equal(sourceIssue(failed.error!), label);
+      assert.equal(sourceIssue(label, true), label);
+      assert.equal(sourceIssue(failed.error + fixture), "其他采集异常（原文已隐藏）");
+      const [record] = await sql`SELECT cursor,last_ok_at,fail_count,extract(epoch FROM (next_fetch_at-last_fetch_at))::int AS delay
+        FROM sources WHERE id=${id}`;
+      assert.deepEqual({ ...record }, { cursor, last_ok_at: null, fail_count: 1, delay: 21600 });
+    });
+  }
+
+  for (const when of ["before", "during", "after"]) for (const change of ["pause", "config", "newer"]) {
+    await t.test(change + " " + when + " replay never overwrites the new owner's state", async () => {
+      const id = "changed-pmc-" + tag();
+      await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes)
+        VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(canonical)},${sql.json(initial)},180)`;
+      t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${id}`; });
+      let calls = 0;
+      const result = await collectSource(id, { europePmcRead: async () => {
+        calls++;
+        if (calls === (when === "before" ? 1 : 2)) {
+          if (change === "pause") await sql`UPDATE sources SET enabled=false WHERE id=${id}`;
+          if (change === "config") await sql`UPDATE sources SET config='{}'::jsonb WHERE id=${id}`;
+          if (change === "newer") await sql`INSERT INTO fetch_runs(source_id,status,finished_at) VALUES(${id},'ok',now())`;
+        }
+        if (calls === 1 || when === "during") throw first;
+        return emptyPage();
+      } });
+      assert.equal(calls, when === "before" ? 1 : 2);
+      if (when === "before") assert.equal(sourceIssue(result.error!), "采集状态已变，已取消重试");
+      assert.equal(result.status, "failed");
+      const [row] = await sql`SELECT cursor,last_ok_at,last_fetch_at,last_error,fail_count,next_fetch_at
+        FROM sources WHERE id=${id}`;
+      assert.deepEqual({ ...row }, { cursor: initial, last_ok_at: null, last_fetch_at: null,
+        last_error: null, fail_count: 0, next_fetch_at: null });
+    });
+  }
+
+  await t.test("successful replay writes one receipt and clears the previous backoff", async () => {
+    const id = "recovered-pmc-" + tag();
+    await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes,fail_count,last_error)
+      VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(canonical)},${sql.json(initial)},180,3,'prior')`;
+    t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${id}`; });
+    let calls = 0;
+    const result = await collectSource(id, { europePmcRead: async () => {
+      if (++calls === 1) throw first;
+      return emptyPage();
+    } });
+    assert.deepEqual([calls, result.status], [2, "ok"]);
+    const records = await sql`SELECT s.health, s.fail_count, s.last_error, r.status, r.detail,
+      extract(epoch FROM (s.next_fetch_at-s.last_ok_at))::int AS delay
+      FROM sources s JOIN fetch_runs r ON s.id=r.source_id WHERE s.id=${id}`;
+    assert.equal(records.length, 1);
+    const row = records[0]!;
+    assert.deepEqual([row.health, row.fail_count, row.last_error, row.status, row.detail.pages, row.detail.requests, row.delay],
+      ["ok", 0, null, "ok", 1, 2, 10800]);
+  });
+
+  await t.test("a complete empty newest window after replay consumes only two requests", async () => {
+    let calls = 0;
+    const result = await fetchEuropePmc({ ...source, cursor: initial }, { now, read: async () => {
+      if (++calls === 1) throw first;
+      return emptyPage();
+    } });
+    assert.deepEqual([calls, result.detail.requests, result.detail.pages, result.cursor.windows.length], [2, 2, 1, 0]);
+  });
 });
 
 test("a completed Europe PMC window still covers a publication gap after a long pause", async () => {

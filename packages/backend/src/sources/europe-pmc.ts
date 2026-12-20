@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
+import { initialHeaderTimeout } from "../lib/http-fetch.ts";
 import { fetchJsonData, jsonListCandidates } from "./json-list.ts";
 import { materialBasis } from "../research/profile.ts";
 
@@ -42,6 +43,18 @@ function validProgress(saved: EuropePmcCursor, url: string): boolean {
     previousEnd = w.to;
   }
   return previousEnd === undefined || previousEnd === saved.queuedThrough;
+}
+
+// Check the configured URL before pageUrl normalizes or discards any keys.
+// Only the public core search is eligible. Never replay custom requests.
+function canReplayLatest(source: SourceRow): boolean {
+  const c = source.config;
+  if (!source.enabled || source.kind !== "json_list" || (c.method ?? "GET") !== "GET"
+    || c.bodyJson != null || c.headers != null || c.mode != null) return false;
+  const url = new URL(String(c.url)), params = url.searchParams;
+  return url.origin === "https://www.ebi.ac.uk" && url.pathname === "/europepmc/webservices/rest/search"
+    && !url.username && !url.password && !url.hash && params.size === 4 && !!params.get("query")?.trim()
+    && params.get("format") === "json" && params.get("resultType") === "core" && params.get("pageSize") === "15";
 }
 
 function pageUrl(source: SourceRow, query: string, cursor: string): string {
@@ -115,8 +128,9 @@ function consolidatePages(candidates: Candidate[]): Candidate[] {
  */
 export async function fetchEuropePmc(source: SourceRow, options: {
   now?: number; read?: (url: string) => Promise<Record<string, any>>;
+  beforeLatestRetry?: () => Promise<void>;
   /** One-based request ordinal for this run, never the cursor or the URL. */
-  onRequest?: (ordinal: number) => void;
+  onRequest?: (ordinal: number, latestRetry: boolean) => void;
 } = {}): Promise<{ candidates: Candidate[]; cursor: EuropePmcCursor; detail: Record<string, unknown> }> {
   const now = options.now ?? Date.now(), today = day(now), from = day(now - 7 * 86_400_000);
   const queryKey = europePmcQuery(String(source.config.url), "DATE_FROM", "DATE_TO");
@@ -146,12 +160,27 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     state.windows.push(makeWindow(state.queuedThrough, today)); state.queuedThrough = today;
   }
   const read = options.read ?? (url => fetchJsonData(source, url));
+  // One replay may replace a continuation request. Page provenance and
+  // cursor advancement count responses, never attempts.
+  let requests = 0;
+  const readPage = async (url: string) => {
+    requests++;
+    options.onRequest?.(requests, false);
+    try {
+      return await read(url);
+    } catch (error) {
+      if (requests !== 1 || !initialHeaderTimeout(error) || !canReplayLatest(source)) throw error;
+      await options.beforeLatestRetry?.();
+      requests++;
+      options.onRequest?.(requests, true);
+      return read(url);
+    }
+  };
   let pages = 0, seen = 0;
   const candidates: Candidate[] = [];
   const fetchPage = async (query: string, cursor: string, alreadyRead = 0) => {
     const url = pageUrl(source, query, cursor);
-    options.onRequest?.(pages + 1);
-    const data = await read(url); pages++;
+    const data = await readPage(url); pages++;
     if (!Array.isArray(data?.resultList?.result)) throw new FetchError("Europe PMC missing result list");
     const mapped = jsonListCandidates(source, data);
     if (mapped.length !== data.resultList.result.length) throw new FetchError("Europe PMC unmapped records; cursor retained");
@@ -198,13 +227,13 @@ export async function fetchEuropePmc(source: SourceRow, options: {
       canReuseLatest = false;
       advance(window, latest);
     } else {
-      if (pages >= 3) break;
+      if (requests >= 3) break;
       advance(window, await fetchPage(window.query, window.cursor, window.read));
     }
   }
   const unique = consolidatePages(candidates);
   return { candidates: unique, cursor: state, detail: {
-    provider: "europe-pmc", pages, pageSize: 15, read: seen, duplicates: candidates.length - unique.length,
+    provider: "europe-pmc", pages, ...(requests !== pages ? { requests } : {}), pageSize: 15, read: seen, duplicates: candidates.length - unique.length,
     latestHitCount: latest.hitCount, truncated: state.windows.length > 0,
     pendingWindows: state.windows.map(w => ({ from: w.from, to: w.to, read: w.read, hitCount: w.hitCount })),
   } };

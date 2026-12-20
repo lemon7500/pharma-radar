@@ -6,7 +6,7 @@ import { audit } from "./auth.ts";
 import { Conflict } from "./sources.ts";
 import { failureGroupSql, queueProcessing, requeueFailed } from "../jobs/content.ts";
 import { CAPABILITIES } from "../editorial/models.ts";
-import { researchBackfillPaused } from "../research/backfill.ts";
+import { lockResearchBackfill, researchBackfillPaused, researchBackfillState } from "../research/backfill.ts";
 import { RESEARCH_PROCESSING_VERSION } from "../research/material.ts";
 import { readServiceBudget } from "../providers/budget.ts";
 import { sourceFetch, type FetchEvidence } from "./source-fetch.ts";
@@ -150,7 +150,7 @@ export async function runsOverview() {
     publicationLatency: latency,
     deferredEvents,
     modelBudget: await readServiceBudget('llm'),
-    research:{...research,...modelUsage!,rejectedFields,processingVersion:RESEARCH_PROCESSING_VERSION,paused:await researchBackfillPaused(),pauseReason:(await sql`SELECT value->>'reason' AS reason FROM settings WHERE key='research.backfill.paused'`)[0]?.reason || null},
+    research:{...research,...modelUsage!,rejectedFields,processingVersion:RESEARCH_PROCESSING_VERSION,...await researchBackfillState()},
     checkedAt: new Date(now).toISOString(),
     processes: heartbeats.map((h) => ({
       role: h.key.slice("heartbeat.".length),
@@ -180,11 +180,15 @@ export async function runsOverview() {
 }
 
 export async function setResearchBackfillPaused(paused:boolean,reason:string,actor:string) {
-  if (!reason.trim()) throw Object.assign(new Error('reason is required'),{statusCode:400});
-  const before=await researchBackfillPaused();
-  await sql`INSERT INTO settings(key,value) VALUES('research.backfill.paused',${sql.json({paused,reason})}) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`;
-  await audit(actor,'research.backfill.pause','research.backfill',reason,{paused:before},{paused});
-  return {paused};
+  if (typeof reason !== "string" || !reason.trim()) throw Object.assign(new Error('reason is required'),{statusCode:400});
+  return sql.begin("isolation level read committed", async tx => {
+    await lockResearchBackfill(tx);
+    const before = await researchBackfillPaused(tx);
+    await tx`INSERT INTO settings(key,value) VALUES('research.backfill.paused',${tx.json({paused,reason})})
+      ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`;
+    await audit(actor,'research.backfill.pause','research.backfill',reason,{paused:before},{paused},undefined,tx);
+    return { paused };
+  });
 }
 
 const ARTICLE_STEPS = new Set([

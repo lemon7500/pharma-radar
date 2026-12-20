@@ -23,7 +23,7 @@ export function publisherResearchMaterial(html: string, title: string, url: stri
   return {bibliography,abstract:abstract.length>=100?abstract:null};
 }
 /** Fetches a free source record inside collection jobs only. Never called from a public request. */
-export async function enrichResearchMaterial(articleId: string): Promise<void> {
+export async function enrichResearchMaterial(articleId: string, options: { deferCheck?: boolean } = {}): Promise<void> {
   const [a] = await sql<{ url: string; title: string; body_text: string | null; excerpt: string | null; bibliography: Bibliography | null; revision: number; kind: string }[]>`
     SELECT a.url, a.title, coalesce(a.research_abstract,a.body_text) AS body_text, a.excerpt, a.bibliography, a.revision, s.kind
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
@@ -46,7 +46,7 @@ export async function enrichResearchMaterial(articleId: string): Promise<void> {
         await sql`UPDATE articles SET bibliography=${sql.json(merged as never)},
           research_abstract=coalesce(${publisher.abstract},research_abstract),research_source_url=${a.url},
           research_material_kind=${b.publicationTypes.some(t=>/news|highlight/i.test(t)) ? "publisher-summary" : "paper-abstract"},
-          research_checked_at=now(),updated_at=now() WHERE id=${articleId} AND revision=${a.revision}`;
+          research_checked_at=CASE WHEN ${options.deferCheck === true} THEN research_checked_at ELSE now() END,updated_at=now() WHERE id=${articleId} AND revision=${a.revision}`;
         if (publisher.abstract && merged.doi && merged.journal) return;
       }
     }
@@ -71,7 +71,7 @@ export async function enrichResearchMaterial(articleId: string): Promise<void> {
     research_abstract = CASE WHEN ${!!useful} THEN ${abstract} ELSE research_abstract END,
     research_source_url = ${endpoint.toString()},
     research_material_kind = ${bibliography.publicationTypes.some(t=>/news|highlight/i.test(t)) ? "publisher-summary" : "paper-abstract"},
-    research_checked_at = now(), updated_at = now()
+    research_checked_at = CASE WHEN ${options.deferCheck === true} THEN research_checked_at ELSE now() END, updated_at = now()
     WHERE id = ${articleId} AND revision = ${a.revision}`;
 }
 

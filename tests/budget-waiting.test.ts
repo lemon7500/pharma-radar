@@ -2,8 +2,11 @@
 import { stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { setResearchBackfillPaused } from "@aihot/backend/admin/runs";
+import { enrichResearchMaterial } from "@aihot/backend/research/enrich";
+import { MockAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { config } from "@aihot/backend/config";
-import { closeDb, sql } from "@aihot/backend/db";
+import { closeDb, sql, type Tx } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { invalidateModelCache } from "@aihot/backend/editorial/models";
 import { ARTICLE_QUEUES, EVENT_QUEUES, pendingPriorityWork, runWithBudgetWaiting } from "@aihot/backend/jobs/priority";
@@ -200,9 +203,12 @@ test("releasing an old claim preserves a later reservation and its retry schedul
   } finally { await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=${id}`; }
 });
 
-async function withBackfillProvider(run: (provider: Awaited<ReturnType<typeof stub>>, name: string) => Promise<void>) {
+async function withBackfillProvider(run: (provider: Awaited<ReturnType<typeof stub>>, name: string) => Promise<void>, beforeReply?: () => Promise<void>) {
   const name = await service(100), model = `budget-wait-model-${tag()}`;
-  const provider = await stub(() => ({ choices: [{ message: { content: JSON.stringify({ research: { areas: [], foci: [], evidenceStages: [], claims: {} } }) }, finish_reason: "stop" }] }));
+  const provider = await stub(async () => {
+    await beforeReply?.();
+    return { choices: [{ message: { content: JSON.stringify({ research: { areas: [], foci: [], evidenceStages: [], claims: {} } }) }, finish_reason: "stop" }] };
+  });
   const environment = ["RESEARCH_BACKFILL_ENABLED", "MODEL_CALLS_ENABLED", "STRUCTURE_MODEL", "BUDGET_WAIT_TEST_BASE_URL", "BUDGET_WAIT_TEST_API_KEY"];
   const savedEnv = Object.fromEntries(environment.map(key => [key, process.env[key]]));
   const enabled = config.modelCallsEnabled;
@@ -226,6 +232,76 @@ async function withBackfillProvider(run: (provider: Awaited<ReturnType<typeof st
     await provider.close();
   }
 }
+
+test("a retry deferred during free refresh cannot be consumed by a stale worker", async () => {
+  const id = await article();
+  const retry = new Date(Date.now() + 60 * 60 * 1000);
+  await withBackfillProvider(async provider => {
+    let refreshes = 0;
+    const result = await backfillResearch({ articleIds: [id], enrichMaterial: async key => {
+      refreshes++;
+      assert.equal(await claimResearchBackfill(key), true);
+      const [row] = await sql<{ at: Date }[]>`SELECT research_backfill_attempted_at AS at FROM articles WHERE id=${key}`;
+      assert.equal(await releaseResearchBackfillClaim(key, row!.at, retry), true);
+    } });
+    assert.equal(refreshes, 1);
+    const [saved] = await sql`SELECT research_retry_at,research_backfill_attempted_at FROM articles WHERE id=${id}`;
+    assert.deepEqual([provider.hits(), result.processed, result.failed, saved!.research_backfill_attempted_at,
+      saved!.research_retry_at?.getTime()], [0, 0, 0, null, retry.getTime()]);
+    await sql`UPDATE articles SET research_retry_at=now()-interval '1 second' WHERE id=${id}`;
+    const next = await backfillResearch({ articleIds: [id], enrichMaterial: async () => {} });
+    assert.deepEqual([provider.hits(), next.processed, next.failed], [1, 1, 0]);
+  });
+});
+
+test("a DOI merged by the first paper cannot spend a second slot on its alias", async () => {
+  const ids = [await article(), await article()];
+  await sql`UPDATE articles SET discovered_at=now()-interval '2 days' WHERE id=ANY(${ids}::text[])`;
+  // Align candidate order and DOI reconciliation even when the scan direction changes.
+  const rows = await sql<{ id: string }[]>`SELECT id FROM articles WHERE id=ANY(${ids}::text[]) ORDER BY id`;
+  const first = rows[0]!.id, second = rows[1]!.id;
+  await withBackfillProvider(async provider => {
+    const result = await backfillResearch({ articleIds: [first, second], enrichMaterial: async id => {
+      if (id === first) await sql`UPDATE articles SET bibliography=(SELECT bibliography FROM articles WHERE id=${second}) WHERE id=${first}`;
+    } });
+    const [alias] = await sql`SELECT canonical_article_id,research_backfill_attempted_at FROM articles WHERE id=${second}`;
+    assert.equal(alias!.canonical_article_id, first);
+    assert.deepEqual([provider.hits(), result.processed, result.failed, alias!.research_backfill_attempted_at], [1, 1, 0, null]);
+  });
+});
+
+test("withdrawn, ineligible and newly queued papers are skipped at automatic admission", async () => {
+  await withBackfillProvider(async provider => {
+    for (const change of ["withdrawn", "ineligible", "requeued"]) {
+      const id = await article();
+      let refreshes = 0;
+      const result = await backfillResearch({ articleIds: [id], enrichMaterial: async key => {
+        refreshes++;
+        if (change === "withdrawn") await sql`UPDATE publications SET visibility='withdrawn' WHERE article_id=${key}`;
+        if (change === "ineligible") await sql`UPDATE publications SET eligible=false WHERE article_id=${key}`;
+        if (change === "requeued") await sql`UPDATE articles SET processing_state='new' WHERE id=${key}`;
+      } });
+      const [row] = await sql`SELECT research_backfill_attempted_at FROM articles WHERE id=${id}`;
+      assert.deepEqual([refreshes, provider.hits(), result.processed, result.failed, row!.research_backfill_attempted_at], [1, 0, 0, 0, null]);
+    }
+  });
+});
+
+test("a busy paper does not hold the daily lock or bypass an in-flight withdrawal", async () => {
+  const busy = await article(), free = await article();
+  await withBackfillProvider(async () => {
+    await sql.begin(async tx => {
+      await tx`SET LOCAL idle_in_transaction_session_timeout='5s'`;
+      await tx`SELECT id FROM articles WHERE id=${busy} FOR UPDATE`;
+      await tx`UPDATE publications SET visibility='withdrawn' WHERE article_id=${busy}`;
+      assert.equal(await claimResearchBackfill(busy), false);
+      assert.equal(await claimResearchBackfill(free), true);
+    });
+    assert.equal(await claimResearchBackfill(busy), false);
+    const [saved] = await sql`SELECT research_backfill_attempted_at FROM articles WHERE id=${busy}`;
+    assert.equal(saved!.research_backfill_attempted_at, null);
+  });
+});
 
 test("budget-deferred backfill keeps free material updates readable without failure or daily-cap consumption", async () => {
   const id = await article();
@@ -259,6 +335,43 @@ test("budget-deferred backfill keeps free material updates readable without fail
   });
 });
 
+test("a refreshed paper resumes at the budget retry without waiting for the weekly check", async () => {
+  const id = await article();
+  await withBackfillProvider(async (provider, name) => {
+    const options = { limit: 1, articleIds: [id], enrichMaterial: async () => {} };
+    try {
+      // A successful past run left a current profile. Age its check and claim.
+      assert.equal((await backfillResearch(options)).processed, 1);
+      assert.equal(provider.hits(), 1);
+      await sql`UPDATE articles SET research_checked_at=now()-interval '8 days',
+        research_backfill_attempted_at=now()-interval '8 days' WHERE id=${id}`;
+      await sql`UPDATE budgets SET per_minute=1 WHERE service=${name}`;
+      const updated = body + " Additional data were obtained in a separate cell culture experiment.";
+      const delayed = await backfillResearch({ ...options, enrichMaterial: async () => {
+        await sql`UPDATE articles SET research_checked_at=now(), research_abstract=${updated} WHERE id=${id}`;
+      } });
+      assert.equal(delayed.deferred, 1);
+      assert.equal(provider.hits(), 1);
+      const [deferred] = await sql`SELECT research_retry_at, research_backfill_attempted_at FROM articles WHERE id=${id}`;
+      assert.ok(deferred!.research_retry_at);
+      assert.equal(deferred!.research_backfill_attempted_at, null);
+      await sql`UPDATE budgets SET per_minute=100 WHERE service=${name}`;
+      await sql`UPDATE articles SET research_retry_at=now()+interval '1 hour' WHERE id=${id}`;
+      assert.equal((await backfillResearch(options)).processed, 0);
+      assert.equal(provider.hits(), 1);
+      await sql`UPDATE articles SET research_retry_at=now() WHERE id=${id}`;
+      assert.equal((await backfillResearch(options)).processed, 1);
+      assert.equal(provider.hits(), 2);
+      const [done] = await sql`SELECT research_retry_at FROM articles WHERE id=${id}`;
+      assert.equal(done!.research_retry_at, null);
+      assert.equal((await backfillResearch(options)).processed, 0);
+      assert.equal(provider.hits(), 2);
+    } finally {
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=${id}`;
+    }
+  });
+});
+
 test("backfill reuses a completed receipt even after its provider budget is stopped", async () => {
   const id = await article();
   await withBackfillProvider(async (provider, name) => {
@@ -278,5 +391,345 @@ test("backfill reuses a completed receipt even after its provider budget is stop
     assert.equal(provider.hits(), 1);
     assert.equal((await sql`SELECT count(*)::int AS n FROM receipt_attempts WHERE service=${name}`)[0]!.n, 1);
     await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=${id}`;
+  });
+});
+
+// A failing audit insert must not make a rejected manual operation effective.
+async function pauseRow() {
+  return (await sql`SELECT value,updated_at::text AS stamp FROM settings WHERE key='research.backfill.paused'`)[0];
+}
+
+test("manual resume rolls back the whole setting when audit fails", async () => {
+  await withBackfillProvider(async () => {
+    await setResearchBackfillPaused(true, "keep this pause", T);
+    const before = await pauseRow();
+    await assert.rejects(setResearchBackfillPaused(false, "resume", null as unknown as string), { code: "23502" });
+    assert.deepEqual(await pauseRow(), before);
+    assert.equal(await researchBackfillPaused(), true);
+  });
+});
+
+test("rejected manual pause preserves an absent setting and rejects malformed reasons", async () => {
+  await withBackfillProvider(async () => {
+    await assert.rejects(setResearchBackfillPaused(true, "pause", null as unknown as string), { code: "23502" });
+    assert.equal(await pauseRow(), undefined);
+    for (const reason of ["   ", {} as string]) {
+      await assert.rejects(setResearchBackfillPaused(true, reason, T), { statusCode: 400 });
+    }
+    assert.equal(await pauseRow(), undefined);
+  });
+});
+
+test("manual backfill toggles record the state on both sides of each commit", async () => {
+  await withBackfillProvider(async () => {
+    const actor = tag();
+    await setResearchBackfillPaused(true, "waiting", actor);
+    assert.equal(await researchBackfillPaused(), true);
+    await setResearchBackfillPaused(false, "reviewed", actor);
+    assert.deepEqual((await pauseRow())!.value, { paused: false, reason: "reviewed" });
+    const rows = await sql`SELECT reason,before,after FROM audit_log WHERE actor=${actor} AND action='research.backfill.pause'
+      AND subject='research.backfill' ORDER BY id`;
+    assert.deepEqual([...rows], [
+      { reason: "waiting", before: { paused: false }, after: { paused: true } },
+      { reason: "reviewed", before: { paused: true }, after: { paused: false } },
+    ]);
+  });
+});
+
+test("a pause committed during free refresh prevents a new claim and preserves weekly review eligibility", async () => {
+  const id = await article();
+  await withBackfillProvider(async (provider, name) => {
+    const initial = await backfillResearch({ articleIds: [id], enrichMaterial: async () => {} });
+    assert.equal(initial.processed, 1);
+    const hits = provider.hits();
+    assert.equal(hits, 1);
+    await sql`UPDATE articles SET research_backfill_attempted_at=NULL,research_checked_at=now()-interval '8 days' WHERE id=${id}`;
+    const result = await backfillResearch({ articleIds: [id], enrichMaterial: async (key, options) => {
+      assert.equal(options?.deferCheck, true);
+      await sql`UPDATE articles SET bibliography=jsonb_set(bibliography,'{journal}','"New journal"') WHERE id=${key}`;
+      await setResearchBackfillPaused(true, "hold", T);
+    } });
+    assert.equal(provider.hits(), hits);
+    assert.equal(result.processed, 0);
+    assert.equal(result.failed, 0);
+    const [r] = await sql`SELECT research_backfill_attempted_at,research_retry_at FROM articles WHERE id=${id}`;
+    assert.equal(r!.research_backfill_attempted_at, null);
+    assert.equal(r!.research_retry_at, null);
+    assert.equal((await sql`SELECT count(*)::int AS n FROM receipts WHERE service=${name}`)[0]!.n, 1);
+    assert.equal((await sql`SELECT count(*)::int AS n FROM receipt_attempts WHERE service=${name}`)[0]!.n, 1);
+    await setResearchBackfillPaused(false, "reviewed", T);
+    const retry = await backfillResearch({ articleIds: [id], enrichMaterial: async () => {} });
+    assert.equal(retry.processed, 1);
+    assert.equal(provider.hits(), hits + 1);
+    assert.equal((await backfillResearch({ articleIds: [id], enrichMaterial: async () => {} })).processed, 0);
+  });
+});
+
+test("an existing reservation survives pause and a later claim is denied until resume", async () => {
+  const first = await article(), second = await article();
+  await withBackfillProvider(async () => {
+    assert.equal(await claimResearchBackfill(first), true);
+    await setResearchBackfillPaused(true, "hold", T);
+    assert.equal(await claimResearchBackfill(second), false);
+    const [row] = await sql`SELECT research_backfill_attempted_at AS at FROM articles WHERE id=${first}`;
+    assert.ok(row!.at);
+    await setResearchBackfillPaused(false, "reviewed", T);
+    assert.equal(await claimResearchBackfill(second), true);
+  });
+});
+
+async function waitForLockContender(tx: Tx) {
+  let blocked = false;
+  for (let i = 0; i < 100 && !blocked; i++) {
+    const [row] = await tx`SELECT EXISTS (SELECT 1 FROM pg_locks
+      WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS blocked`;
+    blocked = row!.blocked;
+    if (!blocked) await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(blocked, "fixture did not observe lock contention");
+}
+
+for (const change of ["abstract", "editorial bibliography", "revision"] as const) {
+  test(`backfill skips stale ${change} after waiting for the daily lock`, async () => {
+    const id = await article();
+    await withBackfillProvider(async (provider, name) => {
+      let task: ReturnType<typeof backfillResearch> | undefined;
+      try {
+        await sql.begin(async tx => {
+          await tx`SELECT pg_advisory_xact_lock(hashtext('research_backfill_daily'))`;
+          task = backfillResearch({ articleIds: [id], enrichMaterial: async () => {} });
+          void task.catch(() => {});
+          await waitForLockContender(tx);
+          if (change === "abstract") {
+            await tx`UPDATE articles SET research_abstract=${body + " A corrected abstract."} WHERE id=${id}`;
+          } else if (change === "editorial bibliography") {
+            await tx`INSERT INTO editorial_overrides(article_id,fields,reason)
+              SELECT id,jsonb_build_object('researchBibliography',bibliography || '{"journal":"Corrected journal"}'::jsonb),
+                'Bibliographic correction during claim' FROM articles WHERE id=${id}`;
+          } else {
+            await tx`UPDATE articles SET revision=revision+1 WHERE id=${id}`;
+          }
+        });
+      } finally {
+        if (task) await task;
+      }
+      assert.ok(task);
+      const result = await task;
+      const [saved] = await sql`SELECT research_backfill_attempted_at,research_retry_at FROM articles WHERE id=${id}`;
+      const [attempts] = await sql`SELECT count(*)::int AS n FROM receipt_attempts WHERE service=${name}`;
+      assert.deepEqual([provider.hits(), attempts!.n, result.processed, result.failed, saved!.research_backfill_attempted_at,
+        saved!.research_retry_at], [0, 0, 0, 0, null, null]);
+      if (change !== "revision") {
+        const fresh = await backfillResearch({ articleIds: [id], enrichMaterial: async () => {} });
+        assert.deepEqual([provider.hits(), fresh.processed, fresh.failed], [1, 1, 0]);
+      }
+    });
+  });
+}
+
+for (const owner of ["active", "deferred", "unchanged"] as const) {
+  test(`a failed free refresh respects the ${owner} retry schedule`, async () => {
+    const id = await article();
+    // Retain precision below a JS Date millisecond when comparing old due markers.
+    await sql`UPDATE articles SET research_retry_at=date_trunc('second',now()) - interval '2.123456 seconds',
+      research_backfill_attempted_at=date_trunc('second',now()) - interval '26 hours 0.123456 seconds' WHERE id=${id}`;
+    const [original] = await sql`SELECT research_retry_at::text AS retry FROM articles WHERE id=${id}`;
+    const retry = new Date(Date.now() + 3_600_000);
+    await withBackfillProvider(async provider => {
+      let claimed = false, released = false, refreshed = false;
+      const result = await backfillResearch({ articleIds: [id], enrichMaterial: async key => {
+        if (owner !== "unchanged") {
+          claimed = await claimResearchBackfill(key);
+          if (owner === "deferred") {
+            const [row] = await sql`SELECT research_backfill_attempted_at AS at FROM articles WHERE id=${key}`;
+            released = await releaseResearchBackfillClaim(key, row!.at, retry);
+          }
+        }
+        refreshed = true;
+        throw new Error("free refresh failed");
+      } });
+      assert.deepEqual([refreshed, claimed, released, provider.hits(), result.failed, result.processed],
+        [true, owner !== "unchanged", owner === "deferred", 0, 1, 0]);
+      const [saved] = await sql`SELECT research_retry_at AS retry, research_retry_at::text AS exact,
+        research_backfill_attempted_at AS at, research_retry_at BETWEEN now()+interval '23 hours 59 minutes' AND
+        now()+interval '24 hours' AS delayed FROM articles WHERE id=${id}`;
+      if (owner === "active") {
+        assert.ok(saved!.at);
+        assert.equal(saved!.exact, original!.retry);
+      } else if (owner === "deferred") {
+        assert.equal(saved!.at, null);
+        assert.equal(saved!.retry.getTime(), retry.getTime());
+      } else {
+        assert.equal(saved!.delayed, true);
+      }
+    });
+  });
+}
+
+for (const rescheduled of [false, true]) {
+  test(`post-claim material change respects ${rescheduled ? "new" : "original"} retry ownership`, async () => {
+    const id = await article();
+    await sql`UPDATE articles SET research_retry_at=date_trunc('second',now()) - interval '1.123456 seconds' WHERE id=${id}`;
+    const retry = new Date(Date.now() + 3_600_000);
+    let changed = false;
+    await withBackfillProvider(async provider => {
+      const result = await backfillResearch({ articleIds: [id], enrichMaterial: async () => {} });
+      const [saved] = await sql`SELECT research_enriched_at, research_backfill_attempted_at, research_retry_at,
+        research_retry_at BETWEEN now()+interval '23 hours 59 minutes' AND now()+interval '24 hours' AS delayed
+        FROM articles WHERE id=${id}`;
+      assert.deepEqual([changed, provider.hits(), result.processed, result.failed, saved!.research_enriched_at],
+        [true, 1, 0, 1, null]);
+      assert.ok(saved!.research_backfill_attempted_at);
+      if (rescheduled) assert.equal(saved!.research_retry_at.getTime(), retry.getTime());
+      else assert.equal(saved!.delayed, true);
+    }, async () => {
+      await sql`UPDATE articles SET research_abstract=${body + " Corrected after claim."},
+        research_retry_at=${rescheduled ? sql`${retry}` : sql`research_retry_at`} WHERE id=${id}`;
+      changed = true;
+    });
+  });
+}
+
+test("a blocked claimant checks the pause in a fresh statement after the daily lock", async () => {
+  const id = await article();
+  await withBackfillProvider(async () => {
+    let claim: Promise<boolean> | undefined;
+    try {
+      await sql.begin(async tx => {
+        await tx`SELECT pg_advisory_xact_lock(hashtext('research_backfill_daily'))`;
+        claim = claimResearchBackfill(id);
+        void claim.catch(() => {});
+        await waitForLockContender(tx);
+        await tx`INSERT INTO settings(key,value) VALUES('research.backfill.paused','{"paused":true}')`;
+      });
+    } finally {
+      if (claim) assert.equal(await claim, false);
+    }
+  });
+});
+
+test("auto-pause preserves a manual pause entered on the third failure", async () => {
+  const ids = [await article(), await article(), await article(), await article()];
+  await withBackfillProvider(async provider => {
+    let calls = 0;
+    const result = await backfillResearch({ articleIds: ids, enrichMaterial: async () => {
+      if (++calls === 3) await setResearchBackfillPaused(true, "operator hold", T);
+      throw new Error("local lookup failure");
+    } });
+    assert.equal(result.failed, 3);
+    assert.equal(calls, 3);
+    assert.equal(provider.hits(), 0);
+    assert.deepEqual((await pauseRow())!.value, { paused: true, reason: "operator hold" });
+  });
+});
+
+test("a failed automatic audit leaves protection active and surfaces the failure", async () => {
+  const ids = [await article(), await article(), await article(), await article()];
+  await withBackfillProvider(async provider => {
+    let calls = 0;
+    // This file runs serially against a throwaway local database only.
+    await sql`ALTER TABLE audit_log ADD CONSTRAINT test_backfill_auto_pause_audit
+      CHECK (actor <> 'research.backfill' OR action <> 'research.backfill.pause') NOT VALID`;
+    try {
+      await assert.rejects(backfillResearch({ articleIds: ids, enrichMaterial: async () => {
+        calls++;
+        throw new Error("local lookup failure");
+      } }), { code: "23514" });
+      assert.equal(calls, 3);
+      assert.equal(await researchBackfillPaused(), true);
+      assert.equal((await backfillResearch({ articleIds: ids })).disabled, true);
+      assert.equal(provider.hits(), 0);
+    } finally {
+      await sql`ALTER TABLE audit_log DROP CONSTRAINT test_backfill_auto_pause_audit`;
+    }
+  });
+});
+
+test("Nature and Europe PMC update free material without closing a deferred review", async () => {
+  const saved = getGlobalDispatcher();
+  const savedPrivate = config.allowPrivateNetworkFetch, savedProxy = config.egressProxyUrl;
+  const mock = new MockAgent();
+  mock.disableNetConnect();
+  setGlobalDispatcher(mock);
+  try {
+    config.allowPrivateNetworkFetch = true;
+    config.egressProxyUrl = "";
+    for (const kind of ["nature", "europepmc"]) {
+      const id = await article(), url = "https://www.nature.com/articles/" + id;
+      const [record] = await sql`SELECT title,bibliography->>'doi' AS doi FROM articles WHERE id=${id}`;
+      const { title, doi } = record!;
+      if (kind === "nature") await sql`UPDATE articles SET url=${url} WHERE id=${id}`;
+      await sql`UPDATE articles SET research_checked_at=now()-interval '8 days' WHERE id=${id}`;
+      const checked = async () => (await sql`SELECT research_checked_at::text AS stamp,bibliography->>'journal' AS journal
+        FROM articles WHERE id=${id}`)[0]!;
+      const initial = await checked();
+      for (const defer of [true, false]) {
+        const journal = defer ? "Deferred journal" : "Default journal";
+        if (kind === "nature") {
+          mock.get("https://www.nature.com").intercept({path: new URL(url).pathname})
+            .reply(200, `<meta name="citation_title" content="${title}"><meta name="citation_doi" content="${doi}">
+              <meta name="citation_journal_title" content="${journal}"><div id="Abs1-content">${body}</div>`);
+        } else {
+          mock.get("https://www.ebi.ac.uk").intercept({path: /^\/europepmc\/webservices\/rest\/search\?/})
+            .reply(200, { resultList: { result: [{ title,doi,abstractText:body,journalInfo:{journal:{title:journal}} }] } });
+        }
+        if (defer) await enrichResearchMaterial(id, { deferCheck: true });
+        else await enrichResearchMaterial(id);
+        const row = await checked();
+        assert.equal(row.journal, journal);
+        if (defer) assert.equal(row.stamp, initial.stamp);
+        else assert.notEqual(row.stamp, initial.stamp);
+      }
+    }
+    mock.assertNoPendingInterceptors();
+  } finally {
+    config.allowPrivateNetworkFetch = savedPrivate;
+    config.egressProxyUrl = savedProxy;
+    setGlobalDispatcher(saved);
+    await mock.close();
+  }
+});
+
+test("an overlapping manual operation audits the state committed by the previous lock holder", async () => {
+  await withBackfillProvider(async () => {
+    const actor = tag();
+    let resume: Promise<{ paused: boolean }> | undefined;
+    try {
+      await sql.begin(async tx => {
+        await tx`SELECT pg_advisory_xact_lock(hashtext('research_backfill_daily'))`;
+        resume = setResearchBackfillPaused(false, "reviewed after lock", actor);
+        void resume.catch(() => {});
+        await waitForLockContender(tx);
+        await tx`INSERT INTO settings(key,value) VALUES('research.backfill.paused','{"paused":true}')`;
+      });
+    } finally {
+      if (resume) await resume;
+    }
+    assert.equal(await researchBackfillPaused(), false);
+    const rows = await sql`SELECT before,after FROM audit_log WHERE actor=${actor} AND action='research.backfill.pause'`;
+    assert.deepEqual([...rows], [{ before: { paused: true }, after: { paused: false } }]);
+  });
+});
+
+test("three consecutive failures durably auto-pause with exactly one transition", async () => {
+  const ids = [await article(), await article(), await article(), await article()];
+  await withBackfillProvider(async provider => {
+    const [count] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM audit_log WHERE actor='research.backfill'
+      AND action='research.backfill.pause' AND subject='research.backfill'`;
+    let calls = 0;
+    const failed = await backfillResearch({ articleIds: ids, enrichMaterial: async () => {
+      calls++;
+      throw new Error("local lookup failure");
+    } });
+    assert.equal(failed.failed, 3);
+    assert.equal(calls, 3);
+    assert.equal(provider.hits(), 0);
+    assert.equal((await backfillResearch({ articleIds: ids })).disabled, true);
+    const rows = await sql`SELECT before,after,reason FROM audit_log WHERE actor='research.backfill'
+      AND action='research.backfill.pause' AND subject='research.backfill' ORDER BY id DESC`;
+    assert.equal(rows.length, count!.n + 1);
+    assert.deepEqual(rows[0]!.before, { paused: false });
+    assert.deepEqual(rows[0]!.after, { paused: true });
+    assert.deepEqual((await pauseRow())!.value, { paused: true, reason: rows[0]!.reason });
   });
 });
