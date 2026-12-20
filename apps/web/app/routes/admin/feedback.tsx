@@ -1,9 +1,10 @@
 import { SITE } from "@aihot/industry/site";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Form, useRevalidator, useSearchParams } from "react-router";
+import { Form, redirectDocument, useSearchParams } from "react-router";
 import type { Route } from "./+types/feedback";
-import { adminGet } from "../../lib/admin.server";
+import { adminGet, feedbackTarget } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
+import { toast } from "../../features/admin/toast";
 import { bj } from "../../features/admin/format";
 import { FEEDBACK_STATUS } from "../../features/admin/labels";
 import { AdminPage, Badge, Button, Card, Empty, FilterChips, Input, Pager, ReasonDialog, Select, Textarea, Time } from "../../features/admin/ui";
@@ -28,6 +29,7 @@ interface Feedback {
 }
 
 interface Data {
+  deferred?: true;
   page: number;
   rows: Feedback[];
   counts: Record<string, number>;
@@ -35,56 +37,206 @@ interface Data {
 }
 
 export async function loader({ request }: Route.LoaderArgs) {
-  return adminGet<Data>(request, `/api/admin/feedback${new URL(request.url).search}`);
+  // Authenticate direct and data requests without serializing private rows into
+  // the document or the router's long-lived loader data.
+  await adminGet(request, "/api/admin/me");
+  // Old tabs treat deferred rows as a real empty list. Only those clients
+  // still ask the server for this route's data during navigation.
+  const url = new URL(request.url);
+  if (url.pathname.endsWith(".data")) {
+    const target = new URL(feedbackTarget(url), url.origin);
+    target.searchParams.set("updated", "1");
+    throw redirectDocument("/admin/feedback?" + target.searchParams);
+  }
+  return feedbackShell();
 }
 
-export const meta: Route.MetaFunction = () => [{ title: `反馈 · ${SITE.name} 后台` }];
+function feedbackShell(): Data {
+  return { rows: [], counts: {}, bans: [], page: 1, deferred: true };
+}
+
+// The parent loader still checks the session. Every navigation gets a fresh
+// shell so that the mounted page reads the current filter via the protected API.
+export function clientLoader() {
+  return feedbackShell();
+}
+
+export const meta: Route.MetaFunction = () => [{ title: `反馈 · ${SITE.name} 后台` }, { name: "referrer", content: "strict-origin" }];
 
 const TONE: Record<string, "accent" | "warn" | "ok" | "muted"> = { new: "accent", triaged: "warn", replied: "ok", resolved: "ok", spam: "muted" };
 
 const ERASE_CHANNEL = "admin-feedback-changed";
 
-function notifyErasure() {
-  // No identifiers, drafts or reader data are shared with other tabs.
-  try {
-    const channel = new BroadcastChannel(ERASE_CHANNEL);
-    channel.postMessage("refresh");
-    channel.close();
-  } catch { /* Foreground revalidation also works without BroadcastChannel. */ }
+function validFeedbackList(data: Data) {
+  const optional = (text: unknown) => text === null || typeof text === "string";
+  const date = (at: string) => typeof at === "string" && Number.isFinite(Date.parse(at));
+  const ids = new Set<string>();
+  return !!data && Number.isSafeInteger(data.page) && data.page > 0 &&
+    !!data.counts && typeof data.counts === "object" && !Array.isArray(data.counts) &&
+    Object.values(data.counts).every(n => Number.isSafeInteger(n) && n >= 0) &&
+    Array.isArray(data.bans) && data.bans.every(b => b && typeof b.source_hash === "string" &&
+      optional(b.reason) && optional(b.created_by) && date(b.created_at)) &&
+    Array.isArray(data.rows) && data.rows.every(f => {
+      // PostgreSQL bigint identifiers may arrive as decimal strings.
+      if (!f || !["string", "number"].includes(typeof f.id) || !/^[1-9]\d*$/.test(String(f.id)) ||
+          ids.has(String(f.id))) return false;
+      ids.add(String(f.id));
+      return typeof f.content === "string" && typeof f.erased === "boolean" &&
+        typeof f.status === "string" && Object.hasOwn(FEEDBACK_STATUS, f.status) &&
+        typeof f.banned === "boolean" && typeof f.source_hash === "string" &&
+        [f.email, f.page_url, f.note, f.forward_error].every(optional) &&
+        Number.isSafeInteger(f.from_source) && date(f.created_at) && date(f.updated_at);
+    });
 }
 
-function useFeedbackRefresh() {
-  const { revalidate } = useRevalidator();
+type ReadMode = "conflict" | "retry" | "refresh" | "invalidate";
+
+// Notes live above the list. Only an explicit edit comparison can keep the
+// previous locked rows on failure. Background checks must hide stale data.
+export function feedbackReadPolicy(mode: ReadMode, pendingPrivacyCheck = false) {
+  return {
+    keepWhileChecking: mode !== "invalidate",
+    keepOnFailure: !pendingPrivacyCheck && (mode === "conflict" || mode === "retry"),
+  };
+}
+function useFeedbackList(source: Data) {
+  const [state, setState] = useState<{
+    source: Data;
+    result?: Data;
+    failed?: boolean;
+  }>();
+  const live = useRef<Data | null>(source);
+  const current = useRef<AbortController | null>(null);
+  const privacyCheck = useRef(false);
+  const check = useCallback(async (mode: ReadMode = "conflict") => {
+    if (live.current !== source) return;
+    current.current?.abort();
+    const request = new AbortController();
+    current.current = request;
+    // A late write conflict can supersede a foreground check. Carry its
+    // failure policy through the replacement read until the last one settles.
+    const policy = feedbackReadPolicy(mode, privacyCheck.current);
+    privacyCheck.current = !policy.keepOnFailure;
+    setState(prev => ({ source, result: policy.keepWhileChecking && prev?.source === source ? prev.result : undefined }));
+    const timer = setTimeout(() => request.abort(), 15_000);
+    try {
+      const response = await fetch("/api/admin/feedback" + window.location.search, {
+        credentials: "same-origin", cache: "no-store", redirect: "error",
+        signal: request.signal,
+      });
+      if (request.signal.aborted) throw new Error("cancelled");
+      if (response.status === 401 || response.status === 403) {
+        setState({ source, failed: true });
+        const params = new URLSearchParams(window.location.search);
+        const status = params.get("status");
+        const page = params.get("page");
+        const target = new URLSearchParams();
+        if (status && Object.hasOwn(FEEDBACK_STATUS, status)) target.set("status", status);
+        if (!params.has("q") && page && /^[1-9]\d{0,5}$/.test(page)) target.set("page", page);
+        const returnTo = "/admin/feedback" + (target.size ? "?" + target : "");
+        window.location.replace("/admin/login?" + new URLSearchParams({ return: returnTo }));
+        return;
+      }
+      if (!response.ok) throw new Error("feedback_read_failed");
+      const result: Data = await response.json();
+      if (!validFeedbackList(result)) throw new Error("invalid_feedback_list");
+      if (request.signal.aborted) throw new Error("cancelled");
+      if (request === current.current) {
+        setState({ source, result, failed: false });
+        if (mode === "conflict") toast("已读取最新反馈。上次修改未提交，请核对后再操作。");
+      }
+    } catch {
+      if (request === current.current) {
+        setState(prev => ({ source, result: policy.keepOnFailure && prev?.source === source ? prev.result : undefined, failed: true }));
+      }
+    } finally {
+      if (request === current.current) privacyCheck.current = false;
+      clearTimeout(timer);
+    }
+  }, [source]);
   useEffect(() => {
+    live.current = source;
+    if (source.deferred) void check("invalidate");
+    return () => {
+      live.current = null;
+      current.current?.abort();
+      current.current = null;
+      privacyCheck.current = false;
+    };
+  }, [source, check]);
+  const refresh = useCallback(() => { void check("refresh"); }, [check]);
+  const clearList = useCallback(() => { void check("invalidate"); }, [check]);
+  const match = state?.source === source ? state : undefined;
+  return {
+    data: match?.result ?? source, check, refresh, clearList,
+    checking: match ? match.failed === undefined : !!source.deferred, failed: !!match?.failed,
+  };
+}
+
+function useFeedbackRefresh(refresh: () => void, clearList: () => void) {
+  // An erase may finish after the initiating card has left this filter.
+  const clearCurrent = useRef<(() => void) | undefined>(undefined);
+  const sender = useRef<BroadcastChannel | undefined>(undefined);
+  useEffect(() => {
+    clearCurrent.current = clearList;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let channel: BroadcastChannel | undefined;
-    function refresh() {
-      if (document.visibilityState !== "visible") return;
+    function recheck() {
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (document.visibilityState === "visible" && navigator.onLine) void revalidate();
-      }, 80);
+      if (document.visibilityState !== "visible") return;
+      // An offline hint must hide private rows immediately. Still attempt
+      // the read. An ordinary online check keeps open dialogs locked in place.
+      if (!navigator.onLine) clearList();
+      else refresh();
+    }
+    function foreground() {
+      clearTimeout(timer);
+      if (document.visibilityState !== "visible") return;
+      if (!channel || !navigator.onLine) recheck();
+      else timer = setTimeout(recheck, 80);
+    }
+    function invalidate() {
+      clearTimeout(timer);
+      clearList();
     }
     function restore(event: PageTransitionEvent) {
-      if (event.persisted) refresh();
+      if (event.persisted) invalidate();
     }
     try {
       channel = new BroadcastChannel(ERASE_CHANNEL);
-      channel.onmessage = event => { if (event.data === "refresh") refresh(); };
-    } catch { /* No cross-tab transport on this browser. */ }
-    window.addEventListener("focus", refresh);
-    window.addEventListener("online", refresh);
+      sender.current = channel;
+      channel.onmessage = event => {
+        if (event.data === "refresh") invalidate();
+      };
+    } catch { /* Refresh on foreground if the browser lacks cross-tab transport. */ }
+    window.addEventListener("focus", foreground);
+    window.addEventListener("online", recheck);
     window.addEventListener("pageshow", restore);
-    document.addEventListener("visibilitychange", refresh);
+    document.addEventListener("visibilitychange", foreground);
     return () => {
       clearTimeout(timer);
+      clearCurrent.current = undefined;
+      sender.current = undefined;
       channel?.close();
-      window.removeEventListener("focus", refresh);
-      window.removeEventListener("online", refresh);
+      window.removeEventListener("focus", foreground);
+      window.removeEventListener("online", recheck);
       window.removeEventListener("pageshow", restore);
-      document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener("visibilitychange", foreground);
     };
-  }, [revalidate]);
+  }, [refresh, clearList]);
+  return useCallback(() => {
+    clearCurrent.current?.();
+    // The sender is the same channel used for reception. Other tabs need a
+    // refresh, but no identifiers, drafts or reader data should leave this tab.
+    try {
+      if (sender.current) sender.current.postMessage("refresh");
+      else {
+        // The route unmounted while the server was completing the request.
+        const channel = new BroadcastChannel(ERASE_CHANNEL);
+        try { channel.postMessage("refresh"); } finally { channel.close(); }
+      }
+    } catch { /* Refresh on focus. */ }
+  }, []);
 }
 
 interface NoteDraft {
@@ -93,12 +245,15 @@ interface NoteDraft {
   erased: boolean;
 }
 
-function FeedbackCard({ f, draft, changeDraft }: {
+function FeedbackCard({ f, draft, changeDraft, onConflict, locked, onErase }: {
+  onErase: () => void;
+  onConflict: () => void;
+  locked: boolean;
   f: Feedback;
   draft: NoteDraft | undefined;
   changeDraft: (id: number, draft: NoteDraft | null) => void;
 }) {
-  const { run, pending } = useAdminAction();
+  const { run, pending, busy } = useAdminAction();
   const setDraft = (next: Omit<NoteDraft, "erased"> | null) => changeDraft(f.id, next && { ...next, erased: f.erased });
   const original = f.note ?? "";
   const note = draft?.value ?? original;
@@ -135,21 +290,21 @@ function FeedbackCard({ f, draft, changeDraft }: {
         <Select
           aria-label={`处理状态 #${f.id}`}
           value={f.status}
-          disabled={!!pending}
-          onChange={(e) => run("PATCH", base, { status: e.target.value, version }, { label: "status", success: "状态已更新" })}
+          disabled={busy || locked}
+          onChange={(e) => run("PATCH", base, { status: e.target.value, version }, { label: "status", success: "状态已更新", onConflict })}
         >
           {Object.entries(FEEDBACK_STATUS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </Select>
         <Textarea rows={1} aria-label={`处理备注 #${f.id}（仅内部可见）`} className="min-h-11! min-w-0" placeholder="处理备注（仅内部可见）" value={note} onChange={(e) => setDraft(e.target.value === original ? null : { value: e.target.value, original: draft?.original ?? original })} />
         <div className="flex flex-wrap gap-1.5">
-          <Button size="md" disabled={!!pending || conflict || note === original} busy={pending === "note"} onClick={() => run("PATCH", base, { note: note || null, version }, { label: "note", success: "备注已保存" })}>
+          <Button size="md" disabled={busy || locked || conflict || note === original} busy={pending === "note"} onClick={() => run("PATCH", base, { note: note || null, version }, { label: "note", success: "备注已保存", onConflict })}>
             保存备注
           </Button>
-          <Button tone="ghost" onClick={() => setDialog(f.banned ? null : "ban")} disabled={f.banned} title="拒绝这个来源的后续反馈">封禁来源</Button>
-          {!f.erased && <Button tone="ghost" disabled={!!pending} onClick={() => setDialog("erase")} title="按隐私说明删除提交者的资料">删除资料</Button>}
+          <Button tone="ghost" onClick={() => setDialog(f.banned ? null : "ban")} disabled={f.banned || locked} title="拒绝这个来源的后续反馈">封禁来源</Button>
+          {!f.erased && <Button tone="ghost" disabled={busy || locked} onClick={() => setDialog("erase")} title="按隐私说明删除提交者的资料">删除资料</Button>}
         </div>
       </div>
-      {conflict && (
+      {conflict && !locked && (
         <div role="alert" className="mt-2 text-[13px] text-ink-2">
           <p>服务器上的备注已更新。你的草稿仍保留，请对照后再编辑。</p>
           <p className="whitespace-pre-wrap break-words">当前备注　{original || "（空）"}</p>
@@ -163,6 +318,8 @@ function FeedbackCard({ f, draft, changeDraft }: {
         description="同一来源之后提交反馈会被拒绝。来源标识不可还原成 IP。"
         danger
         confirmLabel="封禁"
+        busy={pending === "ban"}
+        confirmDisabled={locked || busy || f.banned}
         onClose={closeDialog}
         onSubmit={async (reason) => (await run("POST", "/api/admin/feedback-bans", { sourceHash: f.source_hash, reason }, { label: "ban", success: "已封禁" })) !== null}
       />
@@ -173,14 +330,16 @@ function FeedbackCard({ f, draft, changeDraft }: {
         description="删除正文、邮箱、页面地址和截图，只保留处理记录。不可恢复。"
         danger
         confirmLabel="删除"
+        confirmDisabled={locked || busy || f.erased}
         onClose={closeDialog}
         onSubmit={async (reason) => {
           if (erasing.current || f.erased) return false;
           erasing.current = true;
           try {
-            const result = await run("POST", `${base}/erase`, { reason }, { label: "erase", success: "资料已删除" });
+            const result = await run("POST", `${base}/erase`, { reason }, { label: "erase", success: "资料已删除", revalidate: false });
             if (result === null) return false;
-            notifyErasure();
+            changeDraft(f.id, null);
+            onErase();
             return true;
           } finally {
             erasing.current = false;
@@ -192,8 +351,10 @@ function FeedbackCard({ f, draft, changeDraft }: {
 }
 
 export default function FeedbackAdmin({ loaderData }: Route.ComponentProps) {
-  useFeedbackRefresh();
-  const { rows, counts, bans, page } = loaderData;
+  const { data, check, checking, failed, refresh, clearList } = useFeedbackList(loaderData);
+  const locked = checking || failed;
+  const onErase = useFeedbackRefresh(refresh, clearList);
+  const { rows, counts, bans, page } = data;
   // Keep notes in this route only. A background refresh may move a row out of
   // the filter or page. Never reattach its pre-erasure draft to an erased record.
   const [drafts, setDrafts] = useState(() => new Map<number, NoteDraft>());
@@ -225,10 +386,10 @@ export default function FeedbackAdmin({ loaderData }: Route.ComponentProps) {
   return (
     <AdminPage title="反馈" subtitle="查看提交者反馈，记录处理进度与回复结果；确认生产环境已修复后再标记解决。">
       <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between [&_a]:min-h-11">
-        <FilterChips
+        {!data.deferred && <FilterChips
           param="status"
           options={[{ value: "", label: "全部", count: total }, ...Object.entries(FEEDBACK_STATUS).map(([k, v]) => ({ value: k, label: v, count: counts[k] ?? 0 }))]}
-        />
+        />}
         <Form method="get" role="search" className="flex w-full max-w-xs items-center gap-2">
           {sp.get("status") && <input type="hidden" name="status" value={sp.get("status")!} />}
           {/* Only reset the field when navigating to different filters. Revalidation keeps unsent text. */}
@@ -236,19 +397,31 @@ export default function FeedbackAdmin({ loaderData }: Route.ComponentProps) {
           <Button type="submit">搜索</Button>
         </Form>
       </div>
-      {offPage.length > 0 && (
+      {sp.get("updated") === "1" && (
+        <p role="status" className="mb-4 text-sm text-ink">
+          反馈页已更新。请重新输入搜索词，并核对更新前尚未保存的备注。
+        </p>
+      )}
+      <noscript>请启用 JavaScript 后重新打开反馈页，以读取受保护的反馈。</noscript>
+      {locked && (
+        <div role="alert" className="mb-4 text-sm text-ink">
+          {failed ? <>{data.deferred ? "暂时无法加载反馈。" : "暂时无法核对最新反馈。"}请保留本页，稍后再试。 <Button onClick={() => check("retry")}>重新核对</Button></>
+            : data.deferred ? "正在加载反馈…" : "正在核对最新反馈，暂时无法提交修改。"}
+        </div>
+      )}
+      {!data.deferred && offPage.length > 0 && (
         <div role="status" className="mb-4 text-[13px] text-ink-2">
           以下反馈已移出当前列表。未保存的备注仅保留到离开反馈页或刷新浏览器，请切回相应列表查看。
           {offPage.map(id => <Button key={id} tone="ghost" onClick={() => changeDraft(id, null)}>放弃 #{id} 草稿</Button>)}
         </div>
       )}
       <div className="space-y-3">
-        {rows.length ? rows.map((f) => {
+        {data.deferred ? null : rows.length ? rows.map((f) => {
           const draft = drafts.get(f.id);
-          return <FeedbackCard key={`${f.id}-${f.erased}`} f={f} draft={draft?.erased === f.erased ? draft : undefined} changeDraft={changeDraft} />;
+          return <FeedbackCard key={`${f.id}-${f.erased}`} f={f} locked={locked} onConflict={check} onErase={onErase} draft={draft?.erased === f.erased ? draft : undefined} changeDraft={changeDraft} />;
         }) : <Card><Empty>没有符合条件的反馈</Empty></Card>}
       </div>
-      <div className="[&_a]:min-h-11"><Pager page={page} hasMore={rows.length === 50} /></div>
+      {!data.deferred && <div className="[&_a]:min-h-11"><Pager page={page} hasMore={rows.length === 50} /></div>}
       {bans.length > 0 && (
         <Card className="mt-8" title="已封禁的来源">
           <ul className="wrap-anywhere space-y-2 text-[13px]">
@@ -257,7 +430,7 @@ export default function FeedbackAdmin({ loaderData }: Route.ComponentProps) {
                 <span>
                   <span className="font-mono text-[12px] text-ink-3">{b.source_hash}</span> · {b.reason} · {b.created_by} · {bj(b.created_at, true)}
                 </span>
-                <Button size="sm" tone="ghost" onClick={() => run("DELETE", `/api/admin/feedback-bans/${encodeURIComponent(b.source_hash)}`, undefined, { label: `unban-${b.source_hash}`, success: "已解除封禁" })}>
+                <Button size="sm" tone="ghost" disabled={locked} onClick={() => run("DELETE", `/api/admin/feedback-bans/${encodeURIComponent(b.source_hash)}`, undefined, { label: `unban-${b.source_hash}`, success: "已解除封禁" })}>
                   解除
                 </Button>
               </li>

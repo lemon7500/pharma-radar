@@ -744,6 +744,39 @@ test("an interrupted admin read offers a document GET and a separate current-ses
   }
 });
 
+test("old feedback sign-in destinations are cleaned before checking login options", async () => {
+  const { loader: signIn } = await import("../app/routes/admin-login.tsx");
+  const previous = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; return Response.json({}); };
+  try {
+    const load = (target: string) => signIn({
+      request: new Request("http://local/admin/login?" + new URLSearchParams({ return: target, error: "wrong" })),
+    } as Parameters<typeof signIn>[0]);
+    for (const [before, after] of [
+      ["/admin/feedback.data?q=private&page=2&status=resolved", "/admin/feedback?status=resolved"],
+      ["/admin/feedback?status=spam&q=private", "/admin/feedback?status=spam"],
+      ["/admin/runs.data?_routes=internal&page=2", "/admin/runs?page=2"],
+    ] as const) {
+      const count = requests;
+      await assert.rejects(load(before), (response: unknown) => {
+        assert(response instanceof Response);
+        assert.equal(response.status, 302);
+        assert.equal(response.headers.get("Location"), "/admin/login?" + new URLSearchParams({ return: after, error: "wrong" }));
+        return true;
+      });
+      assert.equal(requests, count);
+      const page = await load(after);
+      assert.equal(page.returnTo, after);
+      assert.equal(page.canRecheck, true);
+      assert.equal(requests, count + 1);
+    }
+    assert.equal((await load("/admin/../outside")).returnTo, "/admin");
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
 test("admin access errors distinguish sign-in, rate limits and unavailable pages from reader routes", async () => {
   const login = await failedPage("/admin/login?return=%2Fadmin%2Fruns", 503);
   assert.match(login, /重新打开登录页/);
@@ -794,6 +827,162 @@ test("feedback search submits the active status and query without paging or inte
   } finally { router.dispose(); }
 });
 
+test("only opted-in conflicts request an in-place check and never replay or navigate", async () => {
+  const { useAdminAction } = await import("../app/features/admin/action.ts");
+  const previous = globalThis.fetch;
+  const path = "/admin/feedback?status=triaged&q=A%2BB&page=2";
+  const reads: string[] = [];
+  const writes: string[] = [];
+  let run!: ReturnType<typeof useAdminAction>["run"];
+  function Probe() {
+    run = useAdminAction().run;
+    return null;
+  }
+  const router = createMemoryRouter([{
+    path: "/admin/feedback", Component: Probe, loader: ({ request }) => {
+      reads.push(new URL(request.url).search);
+      return {};
+    },
+  }], { initialEntries: [path] });
+  try {
+    await idle(router);
+    render(router);
+    const edit = { note: "尚未提交", version: "2026-12-17T10:00:00Z" };
+    let status = 409;
+    globalThis.fetch = async (url, init) => {
+      writes.push(init?.method + " " + url);
+      return Response.json({ detail: "conflict" }, { status });
+    };
+    const endpoint = "/api/admin/feedback/31";
+    let checks = 0;
+    const options = { label: "note", onConflict: () => { checks++; } };
+    assert.equal(await run("PATCH", endpoint, edit, options), null);
+    assert.equal(checks, 1);
+    assert.deepEqual(reads, [path.slice(path.indexOf("?"))]);
+    assert.deepEqual(writes, ["PATCH " + endpoint]);
+    assert.equal(await run("PATCH", endpoint, edit), null);
+    status = 503;
+    assert.equal(await run("PATCH", endpoint, edit, options), null);
+    assert.equal(checks, 1);
+    assert.equal(reads.length, 1);
+    assert.equal(writes.length, 3);
+    assert.equal(router.state.location.pathname + router.state.location.search, path);
+  } finally {
+    globalThis.fetch = previous;
+    router.dispose();
+  }
+});
+
+test("feedback bootstrap authorizes the request without serializing private rows or query text", async () => {
+  const { loader } = await import("../app/routes/admin/feedback.tsx");
+  const previous = globalThis.fetch;
+  let status = 200;
+  const paths: string[] = [];
+  globalThis.fetch = async input => {
+    paths.push(new URL(String(input)).pathname);
+    return Response.json({ rows: [{ content: "private-sample" }], name: "fixture-admin" }, { status });
+  };
+  const load = () => loader({
+    request: new Request("http://local/admin/feedback?status=resolved&q=search-example&page=3"),
+  } as Parameters<typeof loader>[0]);
+  try {
+    const shell = await load();
+    assert.deepEqual(paths, ["/api/admin/me"]);
+    assert.doesNotMatch(JSON.stringify(shell), /private-sample|fixture-admin|search-example/);
+    assert.deepEqual(shell, { rows: [], counts: {}, bans: [], page: 1, deferred: true });
+    status = 401;
+    await assert.rejects(load(), (res: unknown) =>
+      res instanceof Response && res.status === 302 &&
+      res.headers.get("Location") === "/admin/login?return=%2Fadmin%2Ffeedback%3Fstatus%3Dresolved");
+    status = 503;
+    await assert.rejects(load(), (res: unknown) =>
+      typeof res === "object" && res !== null && "init" in res &&
+      (res.init as ResponseInit)?.status === 503);
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
+test("only legacy feedback data loads upgrade the document, after authorization", async () => {
+  const route = await import("../app/routes/admin/feedback.tsx");
+  const original = globalThis.fetch;
+  let code = 200;
+  const reads: string[] = [];
+  globalThis.fetch = async input => {
+    reads.push(new URL(String(input)).pathname);
+    return Response.json({ name: "fixture-admin" }, { status: code });
+  };
+  const read = (path: string) => route.loader({
+    request: new Request("http://local" + path),
+  } as Parameters<typeof route.loader>[0]);
+  const legacy = "/admin/feedback.data?status=new&q=private-search&page=3&_routes=routes%2Fadmin%2Ffeedback";
+  const trailing = "/admin/feedback/_.data?status=resolved&q=private-search&page=7";
+  const encoded = "/ADMIN/%66eedback/_.data?status=triaged&%71=private-search";
+  const reload = (expected: string) => (err: unknown) =>
+    err instanceof Response && err.status === 302 && err.headers.get("Location") === expected &&
+    err.headers.has("X-Remix-Reload-Document");
+  try {
+    await assert.rejects(read(legacy), reload("/admin/feedback?status=new&updated=1"));
+    await assert.rejects(read("/admin/feedback.data?status=spam&page=3"), reload("/admin/feedback?status=spam&page=3&updated=1"));
+    await assert.rejects(read("/admin/feedback.data?status=invalid&page=0&q=&return=other"), reload("/admin/feedback?updated=1"));
+    await assert.rejects(read(trailing), reload("/admin/feedback?status=resolved&updated=1"));
+    await assert.rejects(read(encoded), reload("/admin/feedback?status=triaged&updated=1"));
+    const shell = await read("/admin/feedback?status=new&updated=1");
+    assert.deepEqual(await route.clientLoader(), shell);
+    assert.notEqual(await route.clientLoader(), shell);
+    assert.notEqual(await route.clientLoader(), await route.clientLoader());
+    code = 401;
+    await assert.rejects(read(legacy), reload("/admin/login?return=%2Fadmin%2Ffeedback%3Fstatus%3Dnew"));
+    await assert.rejects(read(trailing), reload("/admin/login?return=%2Fadmin%2Ffeedback%3Fstatus%3Dresolved"));
+    await assert.rejects(read(encoded), reload("/admin/login?return=%2Fadmin%2Ffeedback%3Fstatus%3Dtriaged"));
+    code = 503;
+    await assert.rejects(read(legacy), (err: unknown) =>
+      typeof err === "object" && err !== null && "init" in err &&
+      (err.init as ResponseInit)?.status === 503);
+    assert.deepEqual(reads, Array(10).fill("/api/admin/me"));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("expired trailing-slash admin routes point back to the page and retain business filters", async () => {
+  const { loginTarget } = await import("../app/lib/admin.server.ts");
+  const { loader: signIn } = await import("../app/routes/admin-login.tsx");
+  const previous = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return Response.json({}); };
+  try {
+    const open = (path: string) => signIn({
+      request: new Request("http://local/admin/login?" + new URLSearchParams({ return: path })),
+    } as Parameters<typeof signIn>[0]);
+    for (const [path, target] of [
+      ["/admin/runs/_.data?page=3&_routes=admin-layout", "/admin/runs?page=3"],
+      ["/admin/content/a_b/_.data?_routes=admin-layout", "/admin/content/a_b"],
+      ["/admin/sources/_.data?enabled=1&_routes=a&_routes=b", "/admin/sources?enabled=1"],
+      ["/admin/audit/_.data?area=ai&area=drug", "/admin/audit?area=ai&area=drug"],
+      ["/admin/_.data?_routes=admin-layout", "/admin"],
+      ["/admin.data?page=2&_routes=admin-layout", "/admin?page=2"],
+      ["/admin/feedback/_.data?q=private&page=4&status=new", "/admin/feedback?status=new"],
+    ] as const) {
+      const before = calls;
+      assert.equal(loginTarget(new URL("http://local" + path)), target);
+      await assert.rejects(open(path), (error: unknown) => error instanceof Response &&
+        error.status === 302 && error.headers.get("Location") === "/admin/login?" + new URLSearchParams({ return: target }));
+      assert.equal(calls, before);
+      assert.equal((await open(target)).returnTo, target);
+      assert.equal(calls, before + 1);
+    }
+    for (const p of ["/admin/content/a_b", "/admin/content/_", "/admin/runs/?page=4"]) {
+      assert.equal((await open(p)).returnTo, p);
+    }
+    for (const p of ["/admin.data.extra", "/admin.data/other", "/admin.data-other?page=4", "/outside/_.data"]) {
+      assert.equal((await open(p)).returnTo, "/admin");
+    }
+  } finally {
+    globalThis.fetch = previous;
+  }
+});
+
 for (const status of [503, 404]) {
   test("library error " + status + " retains the page shell and restores the previous search", async () => {
     const library = await import("../app/routes/all.tsx");
@@ -828,3 +1017,19 @@ for (const status of [503, 404]) {
     } finally { router.dispose(); }
   });
 }
+
+test("feedback background checks hide stale data without breaking locked conflict comparisons", async () => {
+  const { feedbackReadPolicy } = await import("../app/routes/admin/feedback.tsx");
+  assert.deepEqual(feedbackReadPolicy("invalidate"), { keepWhileChecking: false, keepOnFailure: false });
+  assert.deepEqual(feedbackReadPolicy("refresh"), { keepWhileChecking: true, keepOnFailure: false });
+  for (const mode of ["conflict", "retry"] as const) {
+    assert.deepEqual(feedbackReadPolicy(mode), { keepWhileChecking: true, keepOnFailure: true });
+  }
+});
+
+test("a late conflict or retry cannot weaken an unfinished foreground check", async () => {
+  const { feedbackReadPolicy } = await import("../app/routes/admin/feedback.tsx");
+  for (const mode of ["conflict", "retry", "refresh", "invalidate"] as const) {
+    assert.equal(feedbackReadPolicy(mode, true).keepOnFailure, false);
+  }
+});
