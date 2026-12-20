@@ -19,6 +19,7 @@ let refreshAt: string;
 let metaDelayMs = 0;
 let statsUnavailable = false;
 let adminFailure: "unavailable" | "malformed" | null = null;
+let withdrawn = false;
 let optionsAvailable = false;
 const apiCookies: Array<string | undefined> = [];
 const api = createServer((req, res) => {
@@ -49,6 +50,14 @@ const api = createServer((req, res) => {
     return res.end(JSON.stringify({selected:[],latest:[],total:0,updatedAt:null,foci:[],areas:[],refreshAt}));
   }
   if (url.pathname === "/api/site/pool") return res.end(JSON.stringify({filters:{channel:"all",category:null,tag:null,q:null,tab:"time",sort:"newest",timeBasis:"publication",selectedOnly:url.searchParams.get("view") === "selected"},items:[],page:1,pageCount:1,total:0,todayCount:0,freshness:"2026-09-28T00:00:00Z",generatedAt:"2026-09-28T00:00:00Z"}));
+  if (url.pathname === "/api/site/research/topics") return res.end(JSON.stringify({ topics: [] }));
+  if (/^\/api\/site\/research\/topics\/(ai-pharma|tcm-natural-products)$/.test(url.pathname)) {
+    const slug = url.pathname.split("/").at(-1)!;
+    return res.end(JSON.stringify({
+      topic: { slug, name: "Focus fixture", definition: "Fixture", total: 0, indexable: true, related: [] },
+      items: [], page: Number(url.searchParams.get("page")), pageCount: 1, filteredTotal: 0, area: url.searchParams.get("area"),
+    }));
+  }
   if (url.pathname === "/api/site/stats") {
     if (statsUnavailable) {
       res.statusCode = 503;
@@ -59,7 +68,16 @@ const api = createServer((req, res) => {
   }
   if (url.pathname === "/api/site/hot") return res.end(JSON.stringify({ entries: [] }));
   if (url.pathname === "/api/site/echo-client") return res.end(JSON.stringify({ forwarded: req.headers["x-forwarded-for"], real: req.headers["x-real-ip"] }));
-  if (url.pathname === "/api/site/items/long-lived") return res.end(JSON.stringify({ id: "long-lived", title: "t" }));
+  if (["/api/site/items/long-lived", "/api/site/items/long-lived/original"].includes(url.pathname)) {
+    if (withdrawn) {
+      res.statusCode = 404;
+      return res.end(JSON.stringify({ code: "not_found" }));
+    }
+    return res.end(JSON.stringify({
+      id: "long-lived", title: "Publication fixture", source: { name: "Journal" },
+      contentStage: "index", publishedAt: "2026-09-28T00:00:00Z", links: { original: "/source" },
+    }));
+  }
   if (url.pathname === "/api/site/contact") return res.end(JSON.stringify({ wechatQr: "/qr.png", feishuQr: "/qr.png" }));
   if (url.pathname === "/api/site/stories/merged") {
     res.statusCode = 308;
@@ -103,12 +121,25 @@ after(async () => {
   await new Promise<void>((resolve) => api.close(() => resolve()));
 });
 
+test("topic counts, timelines and sections recheck even empty results before a restoration", async () => {
+  for (const path of ["/topics", "/topics/ai-pharma", "/topics/tcm-natural-products/page/2"]) {
+    for (const suffix of ["", ".data", ".data?view=areas&area=mechanisms&_routes=root"]) {
+      const res = await fetch(origin + path + suffix, { redirect: "error" });
+      const body = await res.text();
+      assert.equal(res.status, 200, path + suffix);
+      assert.match(body, path === "/topics" ? /持续追踪研究方向|routes\/topics/ : /Focus fixture/);
+      assert.equal(res.headers.get("Cache-Control"), "private, no-store", path + suffix);
+      assert.equal(res.headers.get("X-Accel-Expires"), "0", path + suffix);
+    }
+  }
+});
+
 test("public route subsets produce the same complete navigation data; filters still differ", async () => {
   const answers = await Promise.all(["", "?_routes=root", "?_routes=routes%2Fhome", "?_routes=unknown"].map(async (query) => {
     const res = await fetch(`${origin}/_.data${query}`);
     assert.equal(res.status, 200);
-    assert.match(res.headers.get("Cache-Control")!, /^public,/);
-    assert.equal(res.headers.get("X-Accel-Expires"), `@${deadline}`);
+    assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(res.headers.get("X-Accel-Expires"), "0");
     assert.doesNotMatch(res.headers.get("Cache-Control")!, /stale/);
     const body = await res.text();
     assert.ok(body.includes("root") && body.includes("routes/home"));
@@ -126,7 +157,8 @@ test("public route subsets produce the same complete navigation data; filters st
 test("HTML and navigation share freshness; cookies do not personalize public results", async () => {
   const html = await fetch(`${origin}/`);
   assert.equal(html.status, 200);
-  assert.equal(html.headers.get("X-Accel-Expires"), `@${deadline}`);
+  assert.equal(html.headers.get("Cache-Control"), "private, no-store");
+  assert.equal(html.headers.get("X-Accel-Expires"), "0");
   assert.match(await html.text(), /精选/);
   const plain = await fetch(`${origin}/about.data`);
   const signedIn = await fetch(`${origin}/about.data?_routes=root`, { headers: { cookie: "admin_session=private; aihot_vid=reader" } });
@@ -193,7 +225,7 @@ test("an elapsed release deadline cannot be extended by a fresh page/data respon
     for (const pathname of ["/", "/_.data?_routes=routes%2Fhome"]) {
       const res = await fetch(origin + pathname);
       assert.equal(res.status, 200);
-      assert.equal(res.headers.get("Cache-Control"), "no-cache");
+      assert.equal(res.headers.get("Cache-Control"), "private, no-store");
       assert.equal(res.headers.get("X-Accel-Expires"), "0");
       await res.text();
     }
@@ -205,9 +237,13 @@ test("an elapsed release deadline cannot be extended by a fresh page/data respon
   const headers = releaseBoundCache(new Date(now + 20_000).toISOString(), 30, now + 2_000, upstream);
   assert.equal(headers["Cache-Control"], "public, max-age=0, s-maxage=5");
   assert.equal(headers["X-Accel-Expires"], upstream.get("X-Accel-Expires"));
+  assert.deepEqual(releaseBoundCache(null, 30, now + 7_000, upstream), {
+    "Cache-Control": "no-cache", "X-Accel-Expires": "0",
+  });
+  assert.equal(releaseBoundCache(new Date(now + 3_000).toISOString(), 30, now, upstream)["X-Accel-Expires"], `@${now / 1000 + 3}`);
 });
 
-test("browser freshness shares the selected deadline, including slow sibling loaders", async () => {
+test("home does not cache pending releases, including when sibling loaders delay the response", async () => {
   const savedDeadline = deadline;
   const savedRefresh = refreshAt;
   try {
@@ -215,24 +251,19 @@ test("browser freshness shares the selected deadline, including slow sibling loa
     refreshAt = new Date((deadline + 5) * 1000).toISOString();
     for (const pathname of ["/", "/_.data?_routes=routes%2Fhome"]) {
       const res = await fetch(origin + pathname);
-      const cc = res.headers.get("Cache-Control")!;
-      const browser = Number(cc.match(/(?:^|,)\s*max-age=(\d+)/)![1]);
-      const shared = Number(cc.match(/(?:^|,)\s*s-maxage=(\d+)/)![1]);
-      assert.ok(browser > 0 && browser === shared);
-      assert.ok(Date.parse(res.headers.get("Date")!) / 1000 + browser <= deadline);
-      assert.equal(res.headers.get("X-Accel-Expires"), `@${deadline}`);
-      assert.match(cc, /must-revalidate/);
-      assert.doesNotMatch(cc, /stale/);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(res.headers.get("X-Accel-Expires"), "0");
       await res.text();
     }
-    // The selected loader initially grants a positive TTL, but root metadata finishes after it.
+    // Root metadata can finish after the API deadline. Neither response may be stored.
     deadline = Math.floor(Date.now() / 1000) + 2;
     refreshAt = new Date((deadline + 5) * 1000).toISOString();
     metaDelayMs = 2300;
     await Promise.all(["/", "/_.data?_routes=routes%2Fhome"].map(async (pathname) => {
       const res = await fetch(origin + pathname);
       assert.equal(res.status, 200);
-      assert.equal(res.headers.get("Cache-Control"), "no-cache");
+      assert.equal(res.headers.get("Cache-Control"), "private, no-store");
       assert.equal(res.headers.get("X-Accel-Expires"), "0");
       await res.text();
     }));
@@ -243,11 +274,36 @@ test("browser freshness shares the selected deadline, including slow sibling loa
   }
 });
 
-test("the edge may keep a page longer than browsers, which a withdrawal purge cannot reach", async () => {
-  const res = await fetch(`${origin}/items/long-lived.data`);
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get("Cache-Control"), "public, max-age=300, s-maxage=600, must-revalidate");
-  await res.text();
+test("library HTML and filtered navigation data must not reuse an old publication list", async () => {
+  for (const path of ["/all", "/all.data", "/all.data?focus=ai-pharma&_routes=root"]) {
+    const res = await fetch(origin + path, { redirect: "error" });
+    const body = await res.text();
+    assert.equal(res.status, 200, path);
+    assert.match(body, /资料库|routes\/all/);
+    assert.equal(res.headers.get("Cache-Control"), "private, no-store", path);
+    assert.equal(res.headers.get("X-Accel-Expires"), "0", path);
+  }
+});
+
+test("item and original routes recheck publication state after withdrawal and restoration", async () => {
+  try {
+    for (const hidden of [false, true, false]) {
+      withdrawn = hidden;
+      for (const suffix of ["", "/original"]) {
+        for (const mode of ["", ".data", ".data?_routes=root"]) {
+          const path = `/items/long-lived${suffix}${mode}`;
+          const res = await fetch(origin + path, { redirect: "error" });
+          const body = await res.text();
+          assert.equal(res.status, hidden ? 404 : 200, path);
+          assert.equal(body.includes("Publication fixture"), !hidden, path);
+          assert.equal(res.headers.get("Cache-Control"), "private, no-store", path);
+          assert.equal(res.headers.get("X-Accel-Expires"), "0", path);
+        }
+      }
+    }
+  } finally {
+    withdrawn = false;
+  }
 });
 
 test("browser caching preserves noindex and private sign-in responses", async () => {

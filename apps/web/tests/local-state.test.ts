@@ -169,3 +169,40 @@ test("imported clock declarations are downgraded while unknown and invalid preci
   for(const id of ["false-unknown","bad-clock","bad-day"]) assert.equal(saved.find(v=>v.id===id)!.publicationTime,undefined);
   assert.doesNotMatch(JSON.stringify(state.exportBundle()),/PRIVATE|privateEvidence/);
 });
+
+test("a remounted document restores saved themes without changing the initial theme or writing to storage", async () => {
+  const { state, values, writes } = await reader();
+  for (const [stored, expected] of [["dark", "dark"], ['"light"', "light"], ['"dark"', "dark"], ["light", "light"]] as const) {
+    values.set(state.KEYS.theme, stored);
+    const element = { dataset: {} as DOMStringMap };
+    state.restoreDocumentTheme(element);
+    assert.equal(element.dataset.theme, expected);
+  }
+  const active = { dataset: { theme: "dark" } };
+  state.restoreDocumentTheme(null);
+  state.restoreDocumentTheme(active);
+  assert.equal(active.dataset.theme, "dark");
+  assert.deepEqual(writes, []);
+});
+
+test("boot and error recovery agree on the system theme even when local storage is inaccessible", async () => {
+  const { state, values, writes } = await reader();
+  const { runInNewContext } = await import("node:vm");
+  values.set(state.KEYS.theme, "invalid");
+  for (const blocked of [false, true]) {
+    if (blocked) Object.defineProperty(window.localStorage, "getItem", { value() { throw new Error("unavailable"); } });
+    for (const dark of [true, false]) {
+      Object.assign(window, { matchMedia: () => ({ matches: dark }) });
+      let initial = "";
+      runInNewContext(state.THEME_BOOT_SCRIPT, { window, document: { documentElement: { setAttribute: (name: string, value: string) => {
+        assert.equal(name, "data-theme");
+        initial = value;
+      } } }, localStorage: window.localStorage });
+      const element = { dataset: {} as DOMStringMap };
+      state.restoreDocumentTheme(element);
+      assert.equal(initial, dark ? "dark" : "light");
+      assert.equal(element.dataset.theme, initial);
+    }
+  }
+  assert.deepEqual(writes, []);
+});
