@@ -152,6 +152,140 @@ test("direct bookmarks retain safe clock snapshots and export them without chang
   assert.deepEqual(bundle.starred[0]!.publicationTime,time);
 });
 
+test("legacy dates retain their uncertainty on export and sort below a known save time", async () => {
+  const legacy = { ...savedBookmark("old"), savedAt: "not-a-date" };
+  const { state, values, writes } = await reader([legacy]);
+  const first = state.exportBundle();
+  assert.equal(first.starred[0]?.savedAtUnknown, true);
+  assert.deepEqual(writes, []);
+  const fromFile = JSON.stringify(first);
+  const { state: restored } = await reader([savedBookmark("known")]);
+  const result = restored.importBundle(fromFile);
+  assert.equal(result.starredAdded, 1);
+  const saved = restored.exportBundle().starred;
+  assert.deepEqual(saved.map(item => item.id), ["known", "old"]);
+  assert.equal(saved[0]?.savedAtUnknown, undefined);
+  assert.equal(saved[1]?.savedAtUnknown, true);
+  assert.equal(saved[1]?.savedAt, first.starred[0]?.savedAt);
+  assert.deepEqual(JSON.parse(values.get(state.KEYS.starred)!), [legacy]);
+});
+
+test("missing or unreadable save dates never become confirmed times after re-import", async () => {
+  const { state } = await reader();
+  const items = [...invalidDates, undefined].map((savedAt,i) => ({ ...savedBookmark("bad-"+i), savedAt }));
+  const added = state.importBundle(JSON.stringify({version: 1, starred: [...items,savedBookmark("valid")]}));
+  assert.equal(added.starredAdded, items.length+1);
+  const saved = state.exportBundle().starred;
+  assert.deepEqual(saved.map(x=>x.id), ["valid", ...items.map(x=>x.id)]);
+  for (const item of saved.slice(1)) {
+    assert.equal(item.savedAtUnknown, true);
+    assert.ok(Number.isFinite(Date.parse(item.savedAt)));
+  }
+  const second = await reader();
+  second.state.importBundle(state.backupParts({ version: 1, theme: "auto", read: [], starred: saved }).parts[0]!);
+  assert.deepEqual(second.state.exportBundle().starred, saved);
+});
+
+test("a blank bookmark keeps its ID and receives only its missing title from a later backup", async () => {
+  const empty = { ...savedBookmark("untitled"), title: " \n ", summary: "Keep this" };
+  const good = savedBookmark("visible");
+  const {state,writes} = await reader([empty, good]);
+  const file=JSON.stringify({version:1, starred:[{ ...empty, title:"  ", summary: null },{ ...empty, title:"Recovered", summary:null, savedAt:"bad" },{...good, title:"Not mine"}]});
+  const first = await state.restoreReading(file);
+  assert.equal(first.starredAdded, 0);
+  assert.equal(first.titlesRestored, 1);
+  assert.deepEqual(state.getStarred(), [{...empty,title:"Recovered"}, good]);
+  assert.equal((await state.restoreReading(file)).titlesRestored, 0);
+  assert.deepEqual(writes, [state.KEYS.starred]);
+});
+
+test("same-file duplicate supplies a missing title without replacing metadata or consuming two slots", async () => {
+  const {state} = await reader(savedBookmarks(499));
+  const item = {...savedBookmark("last"), title:"\u200b\u200f"};
+  const file=JSON.stringify({version:1,starred:[item,{...item,title:"First valid",savedAt:"bad"},{...item,title:"Other"}]});
+  const result=state.importBundle(file);
+  assert.equal(result.starredAdded,1);
+  assert.equal(result.starredSkipped,0);
+  assert.deepEqual(state.getStarred().find(s=>s.id==="last"),{...item,title:"First valid"});
+  assert.equal(state.getStarred().length,500);
+});
+
+test("untitled records stay removable and get a label without changes to stored data", async () => {
+  const empty = {...savedBookmark("unlabelled"),title:" \u200b "};
+  const {state,writes} = await reader([empty]);
+  assert.match(state.bookmarkTitle(empty), /unlabelled/);
+  assert.equal(state.bookmarkTitle({...empty,title:"有效标题"}),"有效标题");
+  assert.deepEqual(state.exportBundle().starred,[empty]);
+  assert.deepEqual(writes,[]);
+  assert.equal(state.removeStar(empty.id),true);
+});
+
+
+test("repairing a full list never writes partial data or mutates an existing snapshot when storage refuses a write", async () => {
+  const stars = savedBookmarks(500);
+  stars[499]!.title = "  ";
+  const {state, values} = await reader(stars);
+  const snapshot = state.getStarred();
+  const original = values.get(state.KEYS.starred);
+  const storage = window.localStorage;
+  const save = storage.setItem;
+  storage.setItem = () => { throw new Error("full"); };
+  const file = JSON.stringify({version:1, starred:[savedBookmark("saved-499")], read:["read"], theme:"dark"});
+  try {
+    await assert.rejects(state.restoreReading(file), /没有导入任何内容/);
+    assert.strictEqual(state.getStarred(), snapshot);
+    assert.equal(snapshot[499]?.title, "  ");
+    assert.equal(values.get(state.KEYS.starred), original);
+    assert.equal(values.has(state.KEYS.read), false);
+    assert.equal(values.has(state.KEYS.theme), false);
+  } finally { storage.setItem = save; }
+  const result = await state.restoreReading(file);
+  assert.equal(result.starredAdded, 0);
+  assert.equal(result.titlesRestored, 1);
+  assert.equal(state.getStarred().length, 500);
+  assert.equal(state.getStarred()[499]?.title, "Saved saved-499");
+  assert.equal((await state.restoreReading(file)).titlesRestored, 0);
+});
+
+test("only explicit calendar instants are ranked when a publication date is tied", async () => {
+  const times = ["2026-01-09T12:00:00", "2026-02-30T09:00:00Z", "2026-01-08", "2026-01-08T09:00:00+08:00", "2026-01-08T01:30:00Z"];
+  const {state} = await reader(times.map((savedAt,i)=>({...savedBookmark(String(i)),savedAt,publishedDate:"2026-01-07"})));
+  const ordered = state.getStarred().slice().sort(state.compareSaved);
+  assert.deepEqual(ordered.map(s=>s.id), ["4","3","0","1","2"]);
+  assert.deepEqual(ordered.map(s=>!!s.savedAtUnknown),[false,false,true,true,true]);
+  assert.equal(ordered[1]?.savedAt,times[3]);
+  assert.equal(ordered[1]?.publishedDate,"2026-01-07");
+});
+
+test("unknown times survive an older v1 writer that retains only original fields", async () => {
+  const known = { ...savedBookmark("known"), savedAt: "2026-01-09T12:00:00+08:00" };
+  const marked = { ...savedBookmark("marked"), savedAtUnknown: true };
+  const { state } = await reader([{ ...savedBookmark("missing"), savedAt: null }, marked, known]);
+  const items = state.exportBundle().starred;
+  const previous = items.map(({ savedAtUnknown: ignored, ...row }) => row);
+  const newer = await reader(previous);
+  const restored = newer.state.exportBundle().starred;
+  assert.deepEqual(restored.map(s => !!s.savedAtUnknown), [true, true, false]);
+  assert.equal(restored[2]?.savedAt, known.savedAt);
+  assert.equal(Date.parse(restored[1]!.savedAt), Date.parse(marked.savedAt));
+  assert.equal(displayDate(restored[1]!.savedAt), displayDate(marked.savedAt));
+  assert.deepEqual(restored, items);
+  const next = await reader();
+  next.state.importBundle(JSON.stringify({ version: 1, starred: previous }));
+  assert.deepEqual(next.state.exportBundle().starred, [known, ...items.slice(0, 2)]);
+});
+
+test("removing and re-saving a bookmark records a known instant again", async () => {
+  const { state } = await reader([{ ...savedBookmark("same"), savedAt: "invalid" }]);
+  const old = state.getStarred()[0]!;
+  assert.equal(old.savedAtUnknown, true);
+  assert(state.removeStar("same"));
+  assert.equal(state.toggleStar(old, true), true);
+  const saved = state.getStarred()[0]!;
+  assert.equal(saved.savedAtUnknown, undefined);
+  assert.match(saved.savedAt, /^\d{4}-/);
+});
+
 test("imported clock declarations are downgraded while unknown and invalid precision never become source clocks", async () => {
   const {state}=await reader();
   const records=[

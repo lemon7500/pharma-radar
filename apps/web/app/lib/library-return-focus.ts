@@ -5,14 +5,74 @@ const titleLink = ".library-results .research-record h3 a";
 type Visit = Pick<ReturnType<typeof useLocation>, "key" | "pathname" | "search" | "hash">;
 type Opening = { list: Visit; item: string; detailKey?: string };
 
-// Only an ordinary keyboard activation that would navigate this tab can arm a return.
-export function openingFromList(event: MouseEvent<HTMLElement>, location: Visit): Opening | null {
-  if (location.pathname !== "/all" || location.hash || event.detail !== 0 || event.button !== 0 ||
+// Only same-tab title navigations qualify. Pointer visits never arm keyboard focus.
+function titleFromList(event: MouseEvent<HTMLElement>, location: Visit) {
+  if (location.pathname !== "/all" || location.hash || event.button !== 0 ||
     event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return null;
   const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>(titleLink) : null;
-  if (!link || link.ownerDocument.activeElement !== link || link.target || link.hasAttribute("download") ||
+  if (!link || link.target || link.hasAttribute("download") ||
     !/^\/items\/[a-zA-Z0-9_-]+$/.test(link.getAttribute("href") ?? "")) return null;
-  return { list: location, item: link.pathname };
+  return link;
+}
+
+type Anchor = { top: number; width: number; height: number; y: number };
+type ReturnVisit = Opening & { keyboard: boolean; anchor?: Anchor };
+
+// Keep a visual anchor only while fonts are settling. A stable page uses
+// the router's pixel restoration, including any scrolling before navigation.
+export function openingFromList(event: MouseEvent<HTMLElement>, location: Visit): ReturnVisit | null {
+  const link = titleFromList(event, location);
+  if (!link) return null;
+  const keyboard = event.detail === 0 && link.ownerDocument.activeElement === link;
+  const view = link.ownerDocument.defaultView;
+  const visit: ReturnVisit = { list: location, item: link.pathname, keyboard };
+  if (view && link.ownerDocument.fonts?.status === "loading") {
+    const { top, bottom } = link.getBoundingClientRect();
+    if (bottom > 0 && top < view.innerHeight) {
+      visit.anchor = { top, width: view.innerWidth, height: view.innerHeight, y: view.scrollY };
+    }
+  }
+  return keyboard || visit.anchor ? visit : null;
+}
+
+export function anchorCorrection(anchor: Anchor, current: Anchor, settling = false) {
+  if (anchor.width !== current.width || anchor.height !== current.height) return 0;
+  const shift = current.top - anchor.top;
+  const moved = current.y - anchor.y;
+  // A late font swap can move both the document and the native scroll anchor.
+  // Only finish a partial correction in the same direction, after excluding user input.
+  if (Math.abs(moved) > 1 && (!settling || moved * shift <= 0)) return 0;
+  return Math.abs(shift) > 2 && Math.abs(shift + moved) < anchor.height / 2 ? shift : 0;
+}
+
+function restoreAnchor(item: string, anchor: Anchor) {
+  const link = Array.from(document.querySelectorAll<HTMLAnchorElement>(titleLink)).find(a => a.pathname === item);
+  if (!link || Math.abs(anchor.y - scrollY) > 1) return;
+  let expected = anchor;
+  function correct(settling = false) {
+    if (!link?.isConnected || link.closest('[aria-busy="true"], [inert]')) return;
+    const shift = anchorCorrection(expected, {
+      top: link.getBoundingClientRect().top, width: innerWidth, height: innerHeight, y: scrollY,
+    }, settling);
+    if (shift) {
+      window.scrollBy({ top: shift, behavior: "instant" });
+      expected = { ...anchor, y: scrollY };
+    }
+  }
+
+  correct();
+  if (document.fonts?.status !== "loading") return;
+  const guard = new AbortController();
+  const stop = () => { guard.abort(); clearTimeout(timer); };
+  const timer = setTimeout(stop, 3000);
+  for (const name of ["wheel", "touchstart", "pointerdown", "keydown", "resize", "pagehide"]) {
+    window.addEventListener(name, stop, { capture: true, passive: true, signal: guard.signal });
+  }
+  void document.fonts.ready.then(() => {
+    if (!guard.signal.aborted) correct(true);
+    stop();
+  }, stop);
+  return stop;
 }
 
 export function followOpening(open: Opening, next: Visit, pop: boolean): "keep" | "restore" | "forget" {
@@ -93,14 +153,18 @@ export function useLibraryReturnFocus() {
   const location = useLocation();
   const action = useNavigationType();
   useLibraryLayout(location, action === "POP");
-  const pending = useRef<Opening | null>(null);
+  const pending = useRef<ReturnVisit | null>(null);
   useEffect(() => {
     const open = pending.current;
     if (!open) return;
     const step = followOpening(open, location, action === "POP");
     if (step === "keep") return;
     pending.current = null;
-    if (step === "restore") focusVisibleTitle(open.item, document);
+    if (step === "restore") {
+      const cancel = open.anchor && restoreAnchor(open.item, open.anchor);
+      if (open.keyboard) focusVisibleTitle(open.item, document);
+      return cancel;
+    }
   }, [location, action]);
 
   return (event: MouseEvent<HTMLElement>) => {
