@@ -1,11 +1,12 @@
 import { SITE } from "@aihot/industry/site";
-import { useState, type ReactNode } from "react";
+import { useCallback, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { CATEGORY_KEYS, CATEGORY_LABELS } from "@aihot/contracts/taxonomy";
 import { publicationLabel, type PublicationTime } from "@aihot/contracts/publication-time";
 import type { Route } from "./+types/content-item";
 import { adminGet } from "../../lib/admin.server";
 import { useAdminAction } from "../../features/admin/action";
+import { toast } from "../../features/admin/toast";
 import { bj, money } from "../../features/admin/format";
 import { KIND_LABEL, MODE_LABEL, VISIBILITY_LABEL } from "../../features/admin/labels";
 import { AdminPage, Badge, Button, Card, Empty, Field, Input, Json, KV, ReasonDialog, Select, Textarea } from "../../features/admin/ui";
@@ -49,24 +50,50 @@ function Step({ title, meta, children, tone = "accent", last }: { title: ReactNo
   );
 }
 
-type Dialog = null | "visibility" | "seo" | "override" | "analyze" | "extract" | "group" | "detach" | "merge";
+type Dialog = "visibility" | "seo" | "override" | "analyze" | "extract" | "group" | "detach" | "merge";
 
 export default function ContentItem({ loaderData }: Route.ComponentProps) {
-  const c = loaderData;
+  // Navigating between articles can reuse the same route instance.
+  return <ContentEditor key={loaderData.article.id} c={loaderData} />;
+}
+
+function ContentEditor({ c }: { c: Route.ComponentProps["loaderData"] }) {
   const a = c.article;
   const p = c.publication;
   const { run, pending } = useAdminAction();
-  const [dialog, setDialog] = useState<Dialog>(null);
-  const [visibility, setVisibility] = useState<string>(p?.visibility ?? "public");
+  const story = c.membership[0];
+  const [session, setSession] = useState<{
+    kind: Dialog;
+    override: typeof c.override;
+    storyId: unknown;
+    factId: unknown;
+    indexed: boolean;
+  } | null>(null);
+  const dialog = session?.kind;
+  const version = session?.override?.version ?? 0;
+  const original = session?.override?.fields;
+  const [visibility, setVisibility] = useState("public");
   const [fields, setFields] = useState({ title: "", summary: "", reason: "", category: "", tags: "", relevance: "", selected: "", silent: "" });
   const [mergeInto, setMergeInto] = useState("");
-  const version = c.override?.version ?? 0;
   const base = `/api/admin/content/${encodeURIComponent(a.id)}`;
-  const story = c.membership[0];
   const title = p?.title ?? a.title;
 
+  // Snapshot the target and version the editor saw. Revalidation must not retarget a draft.
+  const openDialog = (kind: Dialog) => {
+    setSession({ kind, override: c.override, storyId: story?.story_id, factId: story?.fact_id, indexed: !!p?.indexable });
+    if (kind === "visibility") setVisibility(p?.visibility ?? c.override?.visibility ?? "public");
+    if (kind === "merge") setMergeInto("");
+  };
+  // ReasonDialog initializes focus and reason on handler changes. A late success
+  // may only close the particular session that submitted it.
+  const closeDialog = useCallback(() => setSession(current => current === session ? null : current), [session]);
+  const targetChanged = () => {
+    toast("这条资料的状态已变化，请取消后重新核对。", "error");
+    return false;
+  };
+
   const openOverride = () => {
-    const f = (c.override?.fields ?? {}) as Record<string, unknown>;
+    const f = c.override?.fields ?? {};
     setFields({
       title: String(f.title ?? ""),
       summary: String(f.summary ?? ""),
@@ -77,7 +104,7 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
       selected: f.selected === undefined ? "" : String(f.selected),
       silent: f.silent === undefined ? "" : String(f.silent),
     });
-    setDialog("override");
+    openDialog("override");
   };
 
   return (
@@ -100,10 +127,10 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
       }
       actions={
         <>
-          <Button onClick={() => setDialog("visibility")}>公开范围</Button>
-          {p && <Button onClick={() => setDialog("seo")}>{p.indexable ? "取消收录" : "标记收录"}</Button>}
+          <Button onClick={() => openDialog("visibility")}>公开范围</Button>
+          {p && <Button onClick={() => openDialog("seo")}>{p.indexable ? "取消收录" : "标记收录"}</Button>}
           <Button onClick={openOverride}>人工修正</Button>
-          <Button onClick={() => setDialog("analyze")}>重新评估</Button>
+          <Button onClick={() => openDialog("analyze")}>重新评估</Button>
         </>
       }
     >
@@ -159,7 +186,7 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
                 <span className="text-ink-4">只有初始版本</span>
               )}
               <div className="mt-2 flex gap-2">
-                <Button size="sm" onClick={() => setDialog("extract")}>重新抽取正文</Button>
+                <Button size="sm" onClick={() => openDialog("extract")}>重新抽取正文</Button>
               </div>
             </Step>
             <Step title="模型判断" meta={`${c.analyses.length} 次`} tone={c.analyses.length ? "accent" : "muted"}>
@@ -261,9 +288,9 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
                 </ul>
               )}
               <div className="mt-2 flex flex-wrap gap-2">
-                <Button size="sm" onClick={() => setDialog("group")}>重新归组</Button>
-                {c.membership.length > 0 && <Button size="sm" onClick={() => setDialog("detach")}>移出事件</Button>}
-                {story?.story_id && <Button size="sm" onClick={() => setDialog("merge")}>把这个事件并入…</Button>}
+                <Button size="sm" onClick={() => openDialog("group")}>重新归组</Button>
+                {c.membership.length > 0 && <Button size="sm" onClick={() => openDialog("detach")}>移出事件</Button>}
+                {story?.story_id && <Button size="sm" onClick={() => openDialog("merge")}>把这个事件并入…</Button>}
               </div>
             </Step>
             <Step title="投递" last meta={`${c.deliveries.length} 条`} tone={c.deliveries.some((d) => d.status === "unknown") ? "bad" : c.deliveries.length ? "accent" : "muted"}>
@@ -322,8 +349,11 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
         }
         confirmLabel={p?.indexable ? "取消收录" : "标记收录"}
         busy={pending === "seo"}
-        onClose={() => setDialog(null)}
-        onSubmit={async (reason) => (await run("POST", `${base}/seo`, { indexed: !p?.indexable, reason }, { label: "seo", success: p?.indexable ? "已取消收录" : "已标记为可收录" })) !== null}
+        onClose={closeDialog}
+        onSubmit={async (reason) => {
+          if (!session || !p || session.indexed !== !!p.indexable) return targetChanged();
+          return (await run("POST", `${base}/seo`, { indexed: !session.indexed, reason }, { label: "seo", success: session.indexed ? "已取消收录" : "已标记为可收录" })) !== null;
+        }}
       />
 
       <ReasonDialog
@@ -333,7 +363,7 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
         danger={visibility === "withdrawn"}
         confirmLabel="应用"
         busy={pending === "visibility"}
-        onClose={() => setDialog(null)}
+        onClose={closeDialog}
         onSubmit={async (reason) => (await run("POST", `${base}/visibility`, { visibility, reason, version }, { label: "visibility", success: "公开范围已更新" })) !== null}
       >
         <div className="grid gap-2 sm:grid-cols-3">
@@ -354,26 +384,26 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
       <ReasonDialog
         open={dialog === "override"}
         title="人工修正"
-        description="人工值优先于模型输出，之后的重处理不会覆盖；留空表示不修正该字段（清除已有修正请选“清除”）。"
+        description="人工值优先于模型输出。清空文字或把选项改回默认值后保存，会撤销该字段的人工修正。下方的修改原因仅供后台审计。"
         confirmLabel="保存修正"
         busy={pending === "override"}
-        onClose={() => setDialog(null)}
+        onClose={closeDialog}
         onSubmit={async (reason) => {
           const next: Record<string, unknown> = {};
           const clear: string[] = [];
           for (const k of ["title", "summary", "reason"] as const) {
             if (fields[k].trim()) next[k] = fields[k].trim();
-            else if (c.override?.fields[k] !== undefined) clear.push(k);
+            else if (original?.[k] !== undefined) clear.push(k);
           }
           if (fields.category) next.category = fields.category;
-          else if (c.override?.fields.category !== undefined) clear.push("category");
+          else if (original?.category !== undefined) clear.push("category");
           if (fields.tags.trim()) next.tags = fields.tags.split(/[,，]/).map((t) => t.trim()).filter(Boolean);
-          else if (c.override?.fields.tags !== undefined) clear.push("tags");
+          else if (original?.tags !== undefined) clear.push("tags");
           if (fields.relevance === "pass" || fields.relevance === "block") next.relevance = fields.relevance;
-          else if (c.override?.fields.relevance !== undefined) clear.push("relevance");
+          else if (original?.relevance !== undefined) clear.push("relevance");
           for (const k of ["selected", "silent"] as const) {
             if (fields[k] === "true" || fields[k] === "false") next[k] = fields[k] === "true";
-            else if (c.override?.fields[k] !== undefined) clear.push(k);
+            else if (original?.[k] !== undefined) clear.push(k);
           }
           return (await run("POST", `${base}/override`, { fields: next, clear, reason, version }, { label: "override", success: "修正已保存并重新发布" })) !== null;
         }}
@@ -420,7 +450,7 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
         requireReason={false}
         confirmLabel="重新评估"
         busy={pending === "analyze"}
-        onClose={() => setDialog(null)}
+        onClose={closeDialog}
         onSubmit={async () => (await run("POST", `${base}/rerun`, { step: "analyze" }, { label: "analyze", success: "已加入评估队列" })) !== null}
       />
       <ReasonDialog
@@ -429,7 +459,7 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
         requireReason={false}
         confirmLabel="重新抽取"
         busy={pending === "extract"}
-        onClose={() => setDialog(null)}
+        onClose={closeDialog}
         onSubmit={async () => (await run("POST", `${base}/rerun`, { step: "extract" }, { label: "extract", success: "已加入抽取队列" })) !== null}
       />
       <ReasonDialog
@@ -439,7 +469,7 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
         requireReason={false}
         confirmLabel="重新归组"
         busy={pending === "group"}
-        onClose={() => setDialog(null)}
+        onClose={closeDialog}
         onSubmit={async () => (await run("POST", `${base}/rerun`, { step: "group" }, { label: "group", success: "已加入归组队列" })) !== null}
       />
       <ReasonDialog
@@ -449,8 +479,11 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
         danger
         confirmLabel="移出"
         busy={pending === "detach"}
-        onClose={() => setDialog(null)}
-        onSubmit={async (reason) => (await run("POST", `${base}/detach`, { reason }, { label: "detach", success: "已移出事件" })) !== null}
+        onClose={closeDialog}
+        onSubmit={async (reason) => {
+          if (!session || !story || session.factId !== story.fact_id || session.storyId !== story.story_id) return targetChanged();
+          return (await run("POST", `${base}/detach`, { reason }, { label: "detach", success: "已移出事件" })) !== null;
+        }}
       />
       <ReasonDialog
         open={dialog === "merge"}
@@ -459,10 +492,17 @@ export default function ContentItem({ loaderData }: Route.ComponentProps) {
         danger
         confirmLabel="合并"
         busy={pending === "merge"}
-        onClose={() => setDialog(null)}
+        onClose={closeDialog}
         onSubmit={async (reason) => {
-          if (!/^\d+$/.test(mergeInto.trim())) return false;
-          return (await run("POST", "/api/admin/stories/merge", { from: story!.story_id, into: Number(mergeInto), reason }, { label: "merge", success: "事件已合并" })) !== null;
+          if (!session || !story?.story_id || session.storyId !== story.story_id) return targetChanged();
+          const from = Number(session.storyId);
+          const into = Number(mergeInto.trim());
+          if (!Number.isSafeInteger(from) || from <= 0) return targetChanged();
+          if (!/^\d+$/.test(mergeInto.trim()) || !Number.isSafeInteger(into) || into <= 0 || from === into) {
+            toast("请输入另一个有效的目标事件编号。", "error");
+            return false;
+          }
+          return (await run("POST", "/api/admin/stories/merge", { from, into, reason }, { label: "merge", success: "事件已合并" })) !== null;
         }}
       >
         <Field label="并入的目标事件编号" hint="在目标事件任一内容的诊断页里可以看到 #编号">
