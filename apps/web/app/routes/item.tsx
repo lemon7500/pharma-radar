@@ -73,8 +73,9 @@ export function meta({ loaderData, error }: Route.MetaArgs) {
   });
 }
 
+// A cached response can outlive an editorial correction or withdrawal.
 export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=600, stale-while-revalidate=120" };
+  return { "Cache-Control": "private, no-store" };
 }
 
 /** A 2px accent line across the top that follows long bodies. */

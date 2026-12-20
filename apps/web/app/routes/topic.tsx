@@ -14,7 +14,7 @@ import { ResearchList } from "../features/research/ResearchRecord";
 import { usePublicationDays, PublicationNavigator, PublicationRange, ResearchTimeline } from "../features/research/ResearchTimeline";
 interface TopicPageData { topic:{slug:string;name:string;definition:string;total:number;indexable:boolean;related:Array<{slug:string;name:string}>}; items:FeedItemSummary[]; page:number;pageCount:number;filteredTotal:number;area:string|null; }
 export function headers({ errorHeaders }: Route.HeadersArgs) {
-  return { "Cache-Control": errorHeaders ? "no-store" : "public, max-age=0, s-maxage=60" };
+  return { "Cache-Control": errorHeaders ? "no-store" : "private, no-store" };
 }
 export async function loader({ params, request }: Route.LoaderArgs) {
   const page = params.page ? Number(params.page) : 1;

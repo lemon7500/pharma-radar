@@ -14,7 +14,7 @@ import { Wordmark } from "./components/Logo";
 import { MobileTabBar } from "./components/shell/MobileTabBar";
 import { BackToTop, NavigationProgress } from "./components/shell/Chrome";
 import { currentPageRetryHref, PageLoadError, restoreRetryAnchor, timelineRetryHash } from "./components/ui/PageLoadError";
-import { THEME_BOOT_SCRIPT } from "./lib/local-state";
+import { restoreDocumentTheme, THEME_BOOT_SCRIPT } from "./lib/local-state";
 import { apiGet } from "./lib/api.server";
 import { useHydratedFlag } from "./lib/hydration";
 import { TopicHandoff, useLibraryReturnFocus, useTopicHandoff } from "./lib/library-return-focus";
@@ -43,7 +43,7 @@ export const shouldRevalidate: ShouldRevalidateFunction = () => false;
 
 export function Layout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang={SITE.locale} suppressHydrationWarning>
+    <html ref={restoreDocumentTheme} lang={SITE.locale} suppressHydrationWarning>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />

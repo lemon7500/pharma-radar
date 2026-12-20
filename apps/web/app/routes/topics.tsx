@@ -5,7 +5,7 @@ import { RESEARCH_FOCI, RESEARCH_AREAS } from "@aihot/contracts/research";
 interface TopicSummary { slug:string; name:string; group:string; definition:string; total:number; recent:number; latestAt:string|null; }
 export async function loader({ request }: { request:Request }) { return apiGet<{topics:TopicSummary[]}>("/api/site/research/topics", { signal:request.signal }); }
 export function meta() { return pageMeta({ title:"专题", description:"持续追踪中药与天然产物、AI 药物研发及药学研究方向。", path:"/topics" }); }
-export function headers() { return { "Cache-Control":"public, max-age=0, s-maxage=60" }; }
+export function headers() { return { "Cache-Control":"private, no-store" }; }
 export default function TopicsPage() {
   const { topics } = useLoaderData<typeof loader>();
   const featured = RESEARCH_FOCI.map(f => ({ ...f, ...topics.find(t => t.slug === f.key) }));

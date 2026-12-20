@@ -793,3 +793,38 @@ test("feedback search submits the active status and query without paging or inte
     assert.doesNotMatch(plain, /name="status"|A\+B/);
   } finally { router.dispose(); }
 });
+
+for (const status of [503, 404]) {
+  test("library error " + status + " retains the page shell and restores the previous search", async () => {
+    const library = await import("../app/routes/all.tsx");
+    const first = "/all?q=study&focus=ai-pharma&evidence=computational";
+    const next = first + "&page=2";
+    const router = createMemoryRouter([{
+      id: "shell", Component: () => createElement("main", { id: "library-shell" }, createElement(Outlet)),
+      ErrorBoundary: () => createElement("p", null, "lost shell"),
+      children: [{ path: "/all", id: "library", Component: AllPage, ErrorBoundary: library.ErrorBoundary,
+        loader: ({ request }) => {
+          if (new URL(request.url).searchParams.has("page")) throw new Response("fixture", { status });
+          return { data: pool("study") };
+        } }],
+    }], { initialEntries: [first] });
+    try {
+      await idle(router);
+      await router.navigate(next + "#private");
+      await idle(router);
+      const html = render(router);
+      assert.ok(html.includes("library-shell"));
+      assert.ok(!html.includes("fixture") && !html.includes("上一次的结果"));
+      assert.equal(html.includes("重新加载此页"), status === 503);
+      assert.equal(html.includes("内容已不再公开"), status === 404);
+      if (status === 503) assert.ok(html.includes('href="' + next.replaceAll("&", "&amp;") + '"'));
+      const tags = library.meta({ error: router.state.errors?.library, loaderData: undefined } as Parameters<typeof library.meta>[0]);
+      assert.match(JSON.stringify(tags), status === 503 ? /暂时无法加载/ : /页面不存在/);
+      assert.match(JSON.stringify(tags), /noindex/);
+      await router.navigate(-1);
+      await idle(router);
+      assert.equal(router.state.location.pathname + router.state.location.search, first);
+      assert.ok(render(router).includes("library-page"));
+    } finally { router.dispose(); }
+  });
+}

@@ -344,8 +344,15 @@ export function resolvedTheme(pref: ThemePreference = getThemePreference()): "li
   }
 }
 
+// React may clear <html> attributes when replacing the root on a route error.
+// A client-mounted script won't run again. Restore before paint, leaving boot and active choices alone.
+export function restoreDocumentTheme(element: Pick<HTMLElement, "dataset"> | null) {
+  if (!element || element.dataset.theme === "light" || element.dataset.theme === "dark") return;
+  element.dataset.theme = resolvedTheme();
+}
+
 /** Inline script run before paint so the first frame already has the reader's theme. */
-export const THEME_BOOT_SCRIPT = `(function(){try{var t=localStorage.getItem('${KEYS.theme}');if(t==='"light"'||t==='"dark"')t=JSON.parse(t);if(t!=='light'&&t!=='dark'){t=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}document.documentElement.setAttribute('data-theme',t)}catch(e){document.documentElement.setAttribute('data-theme','light')}})();`;
+export const THEME_BOOT_SCRIPT = `(function(){var t;try{t=localStorage.getItem('${KEYS.theme}')}catch(e){}try{if(t==='"light"'||t==='"dark"')t=JSON.parse(t);if(t!=='light'&&t!=='dark'){t=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}document.documentElement.setAttribute('data-theme',t)}catch(e){document.documentElement.setAttribute('data-theme','light')}})();`;
 
 // --- changelog red dot ---
 export function getChangelogSeen(): string | null {

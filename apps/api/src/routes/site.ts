@@ -83,6 +83,11 @@ export async function parseFilters(q: Record<string, string>): Promise<FilterPar
   return { channel, category: category as CategoryKey | null, tag, topic, topicTags, ...parseResearchFilters(new URLSearchParams(q)) };
 }
 
+function itemNotFound(req: FastifyRequest, reply: FastifyReply) {
+  reply.header("X-Accel-Expires", "0");
+  return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found", cacheControl: "private, no-store" });
+}
+
 export function registerSite(app: FastifyInstance) {
   app.get("/api/site/research/overview", siteHandler(async (req, reply) => {
     const body = await researchOverview();
@@ -125,23 +130,23 @@ export function registerSite(app: FastifyInstance) {
     const data = await loadPool({ ...filters, q: search, tab, page, sort: q.sort === "oldest" ? "oldest" : "newest",
       timeBasis: "publication", from: q.from, to: q.to, selectedOnly: q.view === "selected" });
     const { generatedAt: _, ...content } = data;
-    return sendJsonWithEtag(req, reply, data, { etagPrefix: "pool", cacheControl: "public, max-age=60, s-maxage=60", etagOf: content });
+    return sendJsonWithEtag(req, reply, data, { etagPrefix: "pool", cacheControl: REPORT_CACHE_CONTROL, etagOf: content });
   }));
 
   app.get("/api/site/items/:id", siteHandler(async (req, reply) => {
     const id = (req.params as { id: string }).id;
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found" });
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return itemNotFound(req, reply);
     const result = await loadItemDetail(id);
-    if (result.kind === "not_found") return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found", cacheControl: "public, max-age=60" });
-    return sendJsonWithEtag(req, reply, siteItemDetail(result.detail), { etagPrefix: "item", cacheControl: "public, max-age=60, s-maxage=60" });
+    if (result.kind === "not_found") return itemNotFound(req, reply);
+    return sendJsonWithEtag(req, reply, siteItemDetail(result.detail), { etagPrefix: "item", cacheControl: REPORT_CACHE_CONTROL });
   }));
 
   app.get("/api/site/items/:id/original", siteHandler(async (req, reply) => {
     const id = (req.params as { id: string }).id;
-    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found" });
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return itemNotFound(req, reply);
     const result = await loadItemDetail(id);
-    if (result.kind === "not_found") return sendProblem(req, reply, { status: 404, code: "not_found", detail: "item not found", cacheControl: "public, max-age=60" });
-    return sendJsonWithEtag(req, reply, siteItemDetail(result.detail, true), { etagPrefix: "item-original", cacheControl: "public, max-age=60, s-maxage=60" });
+    if (result.kind === "not_found") return itemNotFound(req, reply);
+    return sendJsonWithEtag(req, reply, siteItemDetail(result.detail, true), { etagPrefix: "item-original", cacheControl: REPORT_CACHE_CONTROL });
   }));
 
   app.get("/api/site/stories/:publicId/followups", siteHandler(async (req, reply) => {
@@ -264,14 +269,14 @@ export function registerSite(app: FastifyInstance) {
 
   // Markdown export: attachment, 404 when there is nothing to export (same predicate as the button).
   app.get("/items/:id/markdown", siteHandler(async (req, reply) => {
+    reply.header("Cache-Control", "private, no-store").header("X-Accel-Expires", "0");
     const id = (req.params as { id: string }).id;
     if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return reply.code(404).type("text/plain; charset=utf-8").send("Not found");
     const md = await exportMarkdown(id);
-    if (!md) return reply.code(404).header("Cache-Control", "public, max-age=60").type("text/plain; charset=utf-8").send("Not found");
+    if (!md) return reply.code(404).type("text/plain; charset=utf-8").send("Not found");
     return reply
       .header("Content-Type", "text/markdown; charset=utf-8")
       .header("Content-Disposition", `attachment; filename="${md.filename}"`)
-      .header("Cache-Control", "public, max-age=300, s-maxage=300")
       .header("X-Robots-Tag", "noindex")
       .send(md.body);
   }));

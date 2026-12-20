@@ -1,11 +1,12 @@
-import { Link, useLoaderData, useLocation, useNavigationType, useSearchParams } from "react-router";
+import { isRouteErrorResponse, Link, useLoaderData, useRouteError, useLocation, useNavigationType, useSearchParams } from "react-router";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useEntrance } from "../lib/hydration";
 import type { Route } from "./+types/all";
 import type { PoolResponse } from "@aihot/contracts/site";
 import { libraryBusyHref, librarySearchFields, librarySearchHref, librarySearchScope, safeLibraryRetryHref } from "../lib/library-search";
 import { loadOr404, queryString } from "../lib/api.server";
-import { pageMeta, siteUrl } from "../lib/seo";
+import { pageMeta, siteUrl, titled } from "../lib/seo";
+import { currentPageRetryHref, PageLoadError } from "../components/ui/PageLoadError";
 import { CopyButton } from "../components/CodeBlock";
 import { SearchField, hrefWith, useReaderNavigation } from "../features/feed/Filters";
 import { Pagination } from "../features/feed/DayList";
@@ -17,8 +18,23 @@ export async function loader({ request }: Route.LoaderArgs) {
   const fields = librarySearchFields(sp);
   return { data: await loadOr404<PoolResponse>("/api/site/pool" + queryString(fields), { signal: request.signal, busyRedirect: libraryBusyHref(sp) }) };
 }
-export function meta({ loaderData }: Route.MetaArgs) { return pageMeta({ title: loaderData?.data.filters.q ? "检索：" + loaderData.data.filters.q : "资料库", description: "按研究环节、重点专题、内容形式和证据阶段检索药学资料。", path: "/all", noindex: !!loaderData?.data.filters.q }); }
-export function headers() { return { "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=30" }; }
+// Keep the document, its stylesheet and the reader's navigation mounted on a failed search.
+export function ErrorBoundary() {
+  const error = useRouteError();
+  const { pathname, search } = useLocation();
+  const status = isRouteErrorResponse(error) ? error.status : 500;
+  return <PageLoadError status={status} retryHref={currentPageRetryHref(pathname, search)} />;
+}
+
+export function meta({ loaderData, error }: Route.MetaArgs) {
+  if (!loaderData || error) {
+    const notFound = isRouteErrorResponse(error) && error.status === 404;
+    return [{ title: titled(notFound ? "页面不存在" : "暂时无法加载") }, { name: "robots", content: "noindex" }];
+  }
+  return pageMeta({ title: loaderData.data.filters.q ? "检索：" + loaderData.data.filters.q : "资料库", description: "按研究环节、重点专题、内容形式和证据阶段检索药学资料。", path: "/all", noindex: !!loaderData.data.filters.q });
+}
+// A cached response can outlive an editorial correction or withdrawal.
+export function headers() { return { "Cache-Control": "private, no-store" }; }
 // A busy redirect saves the scroll position again after the pending filters
 // have rendered. A shorter page (especially an empty result on mobile) can
 // clamp that offset. Reserve the last committed height only during the wait.

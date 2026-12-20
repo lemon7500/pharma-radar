@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
-import { setVisibility } from "@aihot/backend/admin/content";
+import { overrideFields, setVisibility } from "@aihot/backend/admin/content";
 import { updateSource } from "@aihot/backend/admin/sources";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
@@ -71,6 +71,94 @@ async function get(url: string, headers: Record<string, string> = {}) {
   const res = await app.inject({ method: "GET", url, headers });
   return { status: res.statusCode, body: res.body, etag: res.headers.etag as string | undefined };
 }
+
+test("site searches and item views revalidate edits, withdrawals and restorations", async () => {
+  const id = await article();
+  await publishArticle(id, released());
+  const item = `/api/site/items/${id}`;
+  const note = `/items/${id}/markdown`;
+  const title = `Correction${T}`;
+  const pool = `/api/site/pool?q=${encodeURIComponent(title)}`;
+  const date = "2020-11-24";
+  const dated = pool + `&from=${date}&to=${date}`;
+  const tags = new Map<string, string>();
+  for (const url of [pool, dated, item, item + "/original"]) {
+    const first = await get(url);
+    assert.equal(first.status, 200);
+    assert.ok(first.etag);
+    if (url === pool || url === dated) assert.equal(JSON.parse(first.body).total, 0);
+    tags.set(url, first.etag);
+    for (const method of ["GET", "HEAD"] as const) {
+      for (const conditional of [false, true]) {
+        const res: import("fastify").LightMyRequestResponse = await app.inject({ method, url, headers: conditional ? { "if-none-match": first.etag } : {} });
+        assert.equal(res.statusCode, conditional ? 304 : 200, url);
+        assert.equal(res.headers.etag, first.etag, url);
+        assert.equal(res.headers["cache-control"], "public, no-cache, must-revalidate", url);
+        assert.equal(res.headers["x-accel-expires"], "0", url);
+        if (conditional || method === "HEAD") assert.equal(res.body, "", url);
+      }
+    }
+  }
+
+  async function noStore(url: string, status: number) {
+    for (const method of ["GET", "HEAD"] as const) {
+      const res: import("fastify").LightMyRequestResponse = await app.inject({ method, url });
+      assert.equal(res.statusCode, status, url);
+      assert.equal(res.headers["cache-control"], "private, no-store", url);
+      assert.equal(res.headers["x-accel-expires"], "0", url);
+      if (method === "HEAD") assert.equal(res.body, "");
+      if (status === 200) {
+        assert.match(String(res.headers["content-disposition"]), /^attachment;/);
+        assert.equal(res.headers["x-robots-tag"], "noindex");
+      }
+    }
+  }
+  await noStore(note, 200);
+  const researchBibliography = { publishedDate: date, journal: null, doi: null, pmid: null,
+    authors: [], publicationTypes: [], isPreprint: false };
+  await overrideFields(id, { fields: { title, researchBibliography }, reason: "correction", version: 0 }, "test");
+  function checkResult(url: string, body: string) {
+    const data = JSON.parse(body);
+    const list = url === pool || url === dated;
+    if (list) assert.equal(data.total, 1, url);
+    const row = list ? data.items[0] : data;
+    assert.equal(row.id, id, url);
+    assert.equal(row.title, title, url);
+    assert.equal(row.publicationTime.date, date, url);
+  }
+  for (const [url, tag] of tags) {
+    const changed = await get(url, { "if-none-match": tag });
+    assert.equal(changed.status, 200, url);
+    assert.ok(changed.etag && changed.etag !== tag, url);
+    checkResult(url, changed.body);
+    tags.set(url, changed.etag);
+  }
+  assert.ok((await get(note)).body.includes(title));
+  await setVisibility(id, { visibility: "withdrawn", reason: "withdraw", version: 1 }, "test");
+  for (const url of [item, item + "/original", note]) {
+    await noStore(url, 404);
+    await noStore(url.replace(id, "bad!"), 404);
+    const hidden = await get(url, { "if-none-match": tags.get(url) ?? "*" });
+    assert.equal(hidden.status, 404, url);
+    assert.ok(!hidden.body.includes(title));
+  }
+  for (const url of [pool, dated]) {
+    const empty = await get(url, { "if-none-match": tags.get(url)! });
+    assert.equal(empty.status, 200);
+    assert.equal(JSON.parse(empty.body).total, 0);
+    assert.ok(empty.etag);
+    tags.set(url, empty.etag);
+  }
+  await setVisibility(id, { visibility: "public", reason: "restore", version: 2 }, "test");
+  for (const url of [pool, dated, item, item + "/original"]) {
+    const restored = await get(url, url === pool || url === dated ? { "if-none-match": tags.get(url)! } : {});
+    assert.equal(restored.status, 200, url);
+    checkResult(url, restored.body);
+  }
+  const restoredNote = await get(note);
+  assert.ok(restoredNote.body.includes(title) && restoredNote.body.includes(date));
+  await noStore(note, 200);
+});
 
 test("site reading sends one language while exports retain both, including after withdrawal", async () => {
   const id = await article();

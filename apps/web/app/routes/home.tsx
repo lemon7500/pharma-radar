@@ -1,8 +1,8 @@
-import { Link, useLoaderData, redirect, data as withHeaders } from "react-router";
+import { Link, useLoaderData, redirect } from "react-router";
 import type { Route } from "./+types/home";
 import type { HotStripEntry, PoolResponse } from "@aihot/contracts/site";
 import { SITE } from "@aihot/industry/site";
-import { loadOr404, releaseBoundCache } from "../lib/api.server";
+import { loadOr404 } from "../lib/api.server";
 import { organizationLd, pageMeta } from "../lib/seo";
 import { librarySearchScope } from "../lib/library-search";
 import { SearchField, hrefWith, useReaderNavigation } from "../features/feed/Filters";
@@ -13,15 +13,15 @@ export async function loader({ request }: Route.LoaderArgs) {
   const url = new URL(request.url);
   if (["q", "search", "category", "channel", "tag", "topic", "area", "evidence", "docType", "origin"].some(k => url.searchParams.has(k))) throw redirect("/all" + url.search);
   const poolParams = new URLSearchParams(url.searchParams); poolParams.delete("sort"); poolParams.delete("tab");
-  const upstream = new Headers();
   const [overview, pool] = await Promise.all([
-    loadOr404<Overview>("/api/site/research/overview", {signal:request.signal,responseHeaders:upstream}),
+    loadOr404<Overview>("/api/site/research/overview", {signal:request.signal}),
     loadOr404<PoolResponse>("/api/site/pool" + (poolParams.size ? "?"+poolParams : ""), {signal:request.signal}),
   ]);
-  return withHeaders({overview,pool},{headers:releaseBoundCache(overview.refreshAt,60,Date.now(),upstream)});
+  return { overview, pool };
 }
 export function meta() { return pageMeta({title:SITE.homeTitle,rawTitle:true,path:"/",jsonLd:organizationLd()}); }
-export function headers({loaderHeaders}:Route.HeadersArgs) { return loaderHeaders; }
+// An editorial change can precede the next scheduled release, even on an empty page.
+export function headers() { return { "Cache-Control": "private, no-store" }; }
 export default function Home() {
   const {overview,pool} = useLoaderData<typeof loader>();
   const days = usePublicationDays();
