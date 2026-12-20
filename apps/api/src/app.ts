@@ -43,7 +43,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     // The reverse proxy logs every request; the process only notes the slow and the failed.
     const ms = Math.round(reply.elapsedTime);
     if (reply.statusCode >= 500 || (ms >= 1000 && path !== "/api/mcp" && !path.startsWith("/api/img-proxy"))) {
-      req.log.warn({ method: req.method, path, status: reply.statusCode, ms }, "request");
+      req.log.warn({ requestId: req.id, method: req.method, route: req.routeOptions.url, status: reply.statusCode, ms }, "request");
     }
   });
 
@@ -99,8 +99,8 @@ export async function buildApp(): Promise<FastifyInstance> {
   });
 
   app.setErrorHandler((error, req, reply) => {
-    req.log.error({ err: error }, "unhandled");
-    const status = (error as { statusCode?: number }).statusCode ?? 500;
+    req.log.error({ requestId: req.id, route: req.routeOptions.url, method: req.method }, "unhandled");
+    const status = (error as { statusCode?: number } | null)?.statusCode ?? 500;
     if (status === 400 || status === 413 || status === 415) {
       return sendProblem(req, reply, { status: status === 400 ? 400 : status, code: "invalid_request", detail: "The request could not be processed." });
     }

@@ -37,17 +37,26 @@ export function useAdminAction() {
       method: "POST" | "PATCH" | "PUT" | "DELETE",
       path: string,
       body?: unknown,
-      opts: { success?: string; label?: string; revalidate?: boolean } = {},
+      opts: {
+        success?: string;
+        label?: string;
+        revalidate?: boolean;
+        signal?: AbortSignal;
+        accept?: (result: unknown) => boolean;
+        onFailure?: (requestId: unknown) => void;
+      } = {},
     ): Promise<T | null> => {
       const label = opts.label ?? `${method} ${path}`;
       // The same command retried after a failure keeps its key, so paid work is not repeated.
       const key = keys.current.get(label) ?? newKey();
       keys.current.set(label, key);
       setPending(label);
+      let requestId: unknown;
       try {
         const res = await fetch(path, {
           method,
           credentials: "same-origin",
+          ...(opts.signal && { signal: opts.signal, redirect: "error" as const }),
           headers: { "content-type": "application/json", "x-csrf-token": me.csrf, "idempotency-key": key },
           body: body === undefined ? undefined : JSON.stringify(body),
         });
@@ -57,7 +66,9 @@ export function useAdminAction() {
         }
         const text = await res.text();
         const json = text ? JSON.parse(text) : null;
+        requestId = json?.requestId;
         if (!res.ok) throw new AdminError(res.status, json?.detail ?? `请求失败（${res.status}）`);
+        if (opts.accept && !opts.accept(json)) throw new Error("Unexpected admin response");
         keys.current.delete(label);
         if (opts.success) toast(opts.success, "ok");
         if (opts.revalidate !== false) revalidator.revalidate();
@@ -65,7 +76,8 @@ export function useAdminAction() {
         return (json ?? {}) as T;
       } catch (error) {
         const message = error instanceof AdminError ? error.message : "网络错误，请稍后再试";
-        toast(error instanceof AdminError && error.status === 409 ? `${message}` : message, "error");
+        if (opts.onFailure) opts.onFailure(requestId);
+        else toast(error instanceof AdminError && error.status === 409 ? `${message}` : message, "error");
         return null;
       } finally {
         setPending(null);

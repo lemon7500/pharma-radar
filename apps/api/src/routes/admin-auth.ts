@@ -18,7 +18,7 @@ import {
   STATE_COOKIE,
   type AdminPrincipal,
 } from "@aihot/backend/admin/auth";
-import { sendProblem } from "../http/respond.ts";
+import { requestIdOf, sendProblem } from "../http/respond.ts";
 
 /** Cookies are Secure whenever the site is served over HTTPS. */
 const secure = () => config.siteUrl.startsWith("https://");
@@ -74,12 +74,17 @@ export function adminHandler(fn: AdminHandler) {
     try {
       return await fn(req, reply, admin);
     } catch (error) {
-      if ((error as { statusCode?: number }).statusCode === 400 || error instanceof SyntaxError || (error as Error).name === "ZodError") {
+      // Parser and schema exceptions may include excerpts of the submitted input.
+      if (error instanceof SyntaxError || (error as Error | null)?.name === "ZodError") {
+        return sendProblem(req, reply, { status: 400, code: "invalid_request", detail: "请求格式有误，请检查填写内容。" });
+      }
+      if ((error as { statusCode?: number } | null)?.statusCode === 400) {
         return sendProblem(req, reply, { status: 400, code: "invalid_request", detail: String((error as Error).message).slice(0, 300) });
       }
-      if ((error as { code?: string }).code === "conflict") return sendProblem(req, reply, { status: 409, code: "conflict", detail: (error as Error).message });
-      req.log.error({ err: error, path: req.url.split("?")[0] }, "admin api error");
-      return sendProblem(req, reply, { status: 500, code: "internal_error", detail: String((error as Error).message).slice(0, 300) });
+      if ((error as { code?: string } | null)?.code === "conflict") return sendProblem(req, reply, { status: 409, code: "conflict", detail: (error as Error).message });
+      const requestId = requestIdOf(req);
+      req.log.error({ requestId, route: req.routeOptions.url, method: req.method }, "admin api error");
+      return sendProblem(req, reply, { status: 500, code: "internal_error", detail: `操作结果未确认，请刷新核对后再决定是否重试。请求编号 ${requestId}` });
     }
   };
 }
@@ -110,7 +115,7 @@ export function registerAdminAuth(app: FastifyInstance) {
       reply.header("Set-Cookie", cookie(SESSION_COOKIE, token, SESSION_DAYS * 86400, secure()));
       return reply.redirect(target, 303);
     } catch (error) {
-      if (!(error instanceof LoginRejected)) req.log.error({ err: error }, "admin login failed");
+      if (!(error instanceof LoginRejected)) req.log.error({ requestId: requestIdOf(req), route: req.routeOptions.url, method: req.method }, "admin login failed");
       return reply.redirect(loginPage(returnTo, error instanceof LoginRejected && /ADMIN_PASSWORD/.test(error.message) ? "unset" : "wrong"), 303);
     }
   });
@@ -134,7 +139,7 @@ export function registerAdminAuth(app: FastifyInstance) {
       return reply.redirect(returnTo, 302);
     } catch (error) {
       const message = error instanceof LoginRejected ? error.message : "登录失败，请稍后再试";
-      if (!(error instanceof LoginRejected)) req.log.error({ err: error }, "admin login failed");
+      if (!(error instanceof LoginRejected)) req.log.error({ requestId: requestIdOf(req), route: req.routeOptions.url, method: req.method }, "admin login failed");
       return reply.code(403).type("text/html; charset=utf-8").send(`<!doctype html><meta charset="utf-8"><title>登录失败</title><p style="font:16px system-ui;padding:40px">${message}。<a href="/admin/login">重新登录</a></p>`);
     }
   });

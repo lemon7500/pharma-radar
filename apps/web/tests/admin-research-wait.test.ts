@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { backfillLabel, backfillSummary, waitSummary } from "../app/features/admin/research-wait.ts";
+import { backfillChanged, backfillFailure, backfillLabel, confirmsBackfill, backfillSummary, waitSummary } from "../app/features/admin/research-wait.ts";
 
 const breakdown = { both: 2, retryDue: 3, needsAnalysis: 1, current: 1, retryLater: 1, recentlyClaimed: 1, candidates: 3, routineCandidates: 5 };
 const input = { total: 12, waiting: 5, retrying: 4, breakdown };
@@ -60,5 +60,34 @@ test("missing, contradictory or invalid backfill history is not an empty window"
     {runs:1, worked:1}, {runs:1, deferred:1, processedItems:20}, {runs:1, worked:1, failedItems:21},
     {failedItems:NaN}, {runs:1, skipped:0.5, unverified:0.5}]) {
     assert.equal(backfillSummary({ ...zero, ...patch } as typeof zero), null);
+  }
+});
+
+test("backfill confirmations are bound to the original state, including the pause reason", () => {
+  const stopped = { paused: true, pauseReason: "Automatic" };
+  const active = { paused: false, pauseReason: "Resumed" };
+  assert.equal(backfillChanged(stopped, { ...stopped }), false);
+  assert.equal(backfillChanged(stopped, active), true);
+  assert.equal(backfillChanged(active, stopped), true);
+  assert.equal(backfillChanged(stopped, { ...stopped, pauseReason: "Manual" }), true);
+  assert.equal(backfillChanged(active, { ...active, pauseReason: null }), true);
+});
+
+test("backfill failures show only a valid correlation id, even with a legacy response", () => {
+  const id = "cc172739-0a76-4868-95db-612ed62851c5";
+  assert.ok(backfillFailure(id).endsWith(id));
+  for (const value of [undefined, "bad", id + " extra", id + "\n", 100, {}, ["a"]]) {
+    assert.equal(backfillFailure(value), backfillFailure(undefined));
+    assert.match(backfillFailure(value), /核对/);
+    assert.doesNotMatch(backfillFailure(value), /请求编号/);
+  }
+});
+
+test("a successful backfill response must explicitly confirm the requested state", () => {
+  for (const value of [true, false]) {
+    assert.ok(confirmsBackfill({ paused: value }, value));
+    for (const bad of [null, undefined, { paused: !value }, {}, value, { paused: String(value) }]) {
+      assert.equal(confirmsBackfill(bad, value), false);
+    }
   }
 });
