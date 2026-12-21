@@ -696,3 +696,335 @@ for (const attr of ['when n="7" hidden', 'when n="7" data-study-identifier', 'wh
     assert.notEqual(extracted.profile.claims.results, input.claims.results.text);
   });
 }
+
+const statCases = [
+  "0.01<P value in the first arm (n=7), with no significant effect in controls (P>0.05).",
+  "0.01<P in the first arm, with no significant effect in controls (P-value>0.05).",
+  "0.01<P in the first arm (n=7), with no significant effect in controls (adjusted p-value > .05).",
+  "0.01<P in the first arm (n=7), with no significant effect in controls (P value>0.05).",
+  "0.01<P-value in the first arm (n=7), with no significant effect in controls (P>0.05).",
+  "0.01<p-value in the first arm (n=7), with no significant effect in controls (corrected P-value > 0.05).",
+  "0.01<P in the first arm (n=7), with no significant effect in controls (P‑value>0.05).",
+];
+
+for (const expr of statCases) test("verbatim P-value qualifications survive extraction, editing and reuse / " + expr, () => {
+  const quote = "The comparison was " + expr + " Other endpoints were not assessed.";
+  const text = "研究报告 " + expr + " 其他终点未评估。";
+  const suffix = "Only the stated endpoint was measured.";
+  const encoded = quote.replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  for (const raw of [quote, quote.replace(">", "&gt;"), quote.replace(">", "&#62;"), encoded, encoded.replaceAll("&lt;", "&#60;").replaceAll("&gt;", "&#62;")]) {
+    const bodyText = '<p class="result">' + raw + "</p><p>" + suffix + "</p>";
+    const plain = quote + "\n\n" + suffix;
+    assert.equal(scientificText(bodyText), plain);
+    assert.equal(scientificText(plain), plain);
+    const material = { title: "Source record", bibliography, bodyText };
+    const input = { claims: { results: { quote: raw, text } } };
+    const edited = validateAdminResearch(input, material);
+    for (const result of [validateResearchExtraction(input, material), edited, validateStoredResearch(edited.profile, edited.support, material)]) {
+      assert.equal(result.support["claims.results"], quote);
+      assert.equal(result.profile.claims.results, text);
+      assert.equal(publicResearch(result.profile, baselineResearch(material)).claims.results, text);
+    }
+  }
+});
+
+for (const expr of statCases) test("a changed arm, negation or sample size must fail the evidence check / " + expr, () => {
+  const quote = "The comparison was " + expr + " Other endpoints were not assessed.";
+  const { material } = fixture(quote);
+  const text = "研究仅报告了该指标的组间比较。";
+  const profile = { ...baselineResearch(material), claims: { results: text } };
+  for (const changed of [quote.replace("first", "second"), quote.replace("no significant", "significant"), quote.replace("n=7", "n=8")]) {
+    if (changed === quote) continue;
+    const input = { claims: { results: { quote: changed, text } } };
+    for (const result of [validateResearchExtraction(input, material), validateStoredResearch(profile, { "claims.results": changed }, material)]) {
+      assert.equal(result.profile.claims.results, null);
+      assert.equal(result.support["claims.results"], undefined);
+      assert.equal(result.rejections["claims.results"], "quote-not-in-material");
+    }
+    assert.throws(() => validateAdminResearch(input, material), /来源依据不足，无法发布/);
+  }
+});
+
+for (const [html, expected] of [
+  ["0.01<p in controls (P-value>0.05). More.</p>", "0.01\n0.05). More."],
+  ["0.01<p-value hidden>0.05</p-value>", "0.010.05"],
+  ['0.01<p-value.note title="internal">visible</p-value.note>', "0.01visible"],
+  ['0.01<p-value:note data-n="7">visible</p-value:note>', "0.01visible"],
+  ["0.01<p-value in controls (P&gt;0.05 hidden", "0.01"],
+  ["0.01<P-value in controls (P&gt;0.05).", "0.01<P-value in controls (P>0.05)."],
+  ["0.01<p-value in n=7", "0.01"],
+  ["0.01<p-value in controls (P>0.05suffix", "0.010.05suffix"],
+  ["0.01<p-value hidden", "0.01"],
+  ["0.01<p value in controls (P>0.05). More.</p>", "0.01\n0.05). More."],
+  ["0.01<P value in both arms.", "0.01<P value in both arms."],
+  ["A<b in controls (P-value>0.05).", "A0.05)."],
+  ["A<p-value in controls (P>0.05).", "A0.05)."],
+  ["0.01<p-value in controls (P>x).", "0.01x)."],
+  ["0.01<p-value in controls (P>0.05). More.</p-value>", "0.010.05). More."],
+  ["0.01<p-value in controls with n=7", "0.01"],
+  ['0.01<p-value in controls title="other (P>0.05)">visible</p-value>', "0.01visible"],
+  ["0.01<p in controls data-n=7 (P-value>0.05)", "0.01\n0.05)"],
+  ["0.01<p in controls (other-value>0.05)", "0.01\n0.05)"],
+  ["0.01<p in controls (P-value>visible", "0.01\nvisible"],
+]) test("P-value protection does not turn genuine tags into evidence / " + html, () => {
+  assert.equal(scientificText(html), expected);
+  assert.equal(scientificText(expected), expected);
+});
+
+test("Europe PMC preserves comparison context before the claim is checked", async () => {
+  const { jsonListCandidates } = await import("@aihot/backend/sources/json-list");
+  const source = {
+    id: "pmc-test", name: "PMC", kind: "json_list", tier: "T1_5", participation_mode: "editorial",
+    first_party: false, interval_minutes: 180, enabled: true, cursor: null, fail_count: 0,
+    config: {
+      url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=drug",
+      itemsPath: "resultList.result", titlePaths: ["title"], urlTemplate: "https://europepmc.org/article/{source}/{id}",
+      summaryPaths: ["abstractText"], summaryIsBody: true, publishedAtPath: "firstPublicationDate",
+    },
+  } as const;
+  for (const expr of statCases) {
+    const quote = "The comparison was " + expr + " Only this endpoint was assessed.";
+    const suffix = "Other outcomes were not measured.";
+    const paper = { title: "Test record", source: "MED", id: "100", abstractText: "<p>" + quote + "</p><p>" + suffix + "</p>" };
+    const [row] = jsonListCandidates(source, { resultList: { result: [paper] } });
+    assert.equal(row!.bodyText, quote + "\n\n" + suffix);
+    assert.equal(row!.excerpt, quote + " " + suffix);
+    const input = { claims: { results: { quote: quote.replace("no significant", "significant"), text: "研究报告了组间比较。" } } };
+    assert.equal(validateResearchExtraction(input, row!).rejections["claims.results"], "quote-not-in-material");
+  }
+});
+
+for (const expr of [
+  "0.01<P‑value<0.05", "0.01<P‐value&#60;0.05", "0.01<P value<0.05",
+  "0.01<P-value in the first arm (n=7), with no significant effect in controls (P≥0.05).",
+  "0.01<P-value in the first arm (n=7), with no significant effect in controls (P>=0.05).",
+  "0.01<P-value in the first arm (n=7), with no significant effect in controls (P&gt;0.05). Another arm had P>0.10.",
+]) test("statistics: retain bounds and the rest of the result / " + expr, () => {
+  const expected = "The estimate was " + expr.replace("&#60;", "<").replace("&gt;", ">") + "\n\nNo follow-up.";
+  assert.equal(scientificText("<p>The estimate was " + expr + "</p><p>No follow-up.</p>"), expected);
+  assert.equal(scientificText(expected), expected);
+});
+
+for (const [source, changed, equivalent] of [
+  ["0.01<P-value<0.05", "0.01≤P-value<0.05", "0.01<P<0.05"],
+  ["0.01<P", "0.01>P", "0.01<P value"],
+  ["P-value>0.05", "P-value=0.05", "P 值>0.05"],
+  ["P value>0.05", "P值=0.05", "P-value>0.05"],
+  ["P≥0.05", "P‑value=0.05", "P value>=0.05"],
+] as const) test("statistics: require the recorded direction / " + source, () => {
+  const quote = "The comparison for this endpoint was " + source + ".";
+  const { material } = fixture(quote);
+  const claim = (value: string) => ({ claims: { results: { quote, text: "研究报告 " + value + "。" } } });
+  const bad = claim(changed);
+  assert.equal(validateResearchExtraction(bad, material).rejections["claims.results"], "comparison-not-in-quote");
+  assert.throws(() => validateAdminResearch(bad, material));
+  const stored = { ...baselineResearch(material), claims: { results: bad.claims.results.text } };
+  assert.equal(validateStoredResearch(stored, { "claims.results": quote }, material).profile.claims.results, null);
+  const good = claim(equivalent);
+  assert.equal(validateAdminResearch(good, material).profile.claims.results, good.claims.results.text);
+});
+
+
+for (const [html, expected] of [
+  ["0.01<p-value &#60;0.05 hidden>visible</p-value>", "0.01visible"],
+  ['0.01<p-value ≥0.05 title="internal">visible</p-value>', "0.01visible"],
+  ["0.01<P-value<=0.05 in the first arm.", "0.01<P-value<=0.05 in the first arm."],
+  ["0.01<P-value.", "0.01<P-value."],
+  ["0.01<P-value ≤0.05", "0.01<P-value ≤0.05"],
+  ['0.01<p value="7" hidden>visible</p>', "0.01\nvisible"],
+  ["0.01<p value=7 data-n=9>visible</p>", "0.01\nvisible"],
+  ["0.01<p value&#60;0.05 hidden>visible</p>", "0.01\nvisible"],
+  ['A<span &#60; title="internal">visible</span>', "Avisible"],
+  ["0.01<p-value in both arms (P&gt;=0.05 hidden>visible</p-value>", "0.01visible"],
+  ["0.01<p-value in both arms (P≥0.05 hidden>visible</p-value>", "0.01visible"],
+  ["0.01<P-value in both arms (P&gt;=0.05).", "0.01<P-value in both arms (P>=0.05)."],
+  ["0.01<P-value in both arms (P&#62;=0.05).", "0.01<P-value in both arms (P>=0.05)."],
+  ["0.01<P‑value&#x3c;0.05", "0.01<P‑value<0.05"],
+] as const) test("statistics: distinguish comparisons from HTML / " + html, () => {
+  assert.equal(scientificText(html), expected);
+  assert.equal(scientificText(expected), expected);
+});
+
+for (const [source, claim, accepted] of [
+  ["0.05>P-gp", "P<0.05", false],
+  ["P<0.01", "0.01<P-value", false], ["P>0.01", "0.01<P-value", true],
+  ["T>0.05", "P>0.05", false], ["0.05<T", "0.05<P", false],
+  ["0.01<P", "P>0.01", true], ["P<0.05", "0.05>P", true],
+  ["0.05≥P", "P≤0.05", true], ["P=0.05", "0.05=P", true],
+  ["0.01<P≤0.05", "0.05≥P>0.01", true],
+  ["0.01<P≤0.05", "0.05>P>0.01", false],
+  ["0.01<P<0.05 and 0.02<P<0.07", "0.07>P>0.01", false],
+] as const) test("statistics: bind comparisons to P / " + source + " vs " + claim, () => {
+  const quote = "The comparison for this endpoint was " + source + ".";
+  const { material } = fixture(quote);
+  const input = { claims: { results: { quote, text: "报告的比较为 " + claim + "。" } } };
+  const result = validateResearchExtraction(input, material);
+  if (accepted) assert.equal(result.profile.claims.results, input.claims.results.text);
+  else assert.equal(result.rejections["claims.results"], "comparison-not-in-quote");
+});
+
+
+for (const [input, expected] of [
+  ["0.01<P-value in controls (<i>P</i>>0.05).", "0.01<P-value in controls (P>0.05)."],
+  ["0.01<P-value in controls (<em>p</em>&gt;0.05).", "0.01<P-value in controls (p>0.05)."],
+  ["0.01<P-value ≤0.05 in arm A (n=7).", "0.01<P-value ≤0.05 in arm A (n=7)."],
+  ["0.01<P-value &lt;=0.05 in arm A (n=7).", "0.01<P-value <=0.05 in arm A (n=7)."],
+  ["0.01<p-value ≥0.05 n=7", "0.01"],
+] as const) test("statistics: keep formatted evidence apart from unfinished markup / " + input, () => {
+  assert.equal(scientificText(input), expected);
+  assert.equal(scientificText(expected), expected);
+});
+
+for (const [label, quote, source, accepted] of [
+  ["full Greek prefix", "The assay showed αP<0.05", "The assay showed αP<0.05.", false],
+  ["full Greek prefix and hyphen", "The assay showed β-P<0.05", "The assay showed β-P<0.05.", false],
+  ["full Greek suffix", "The assay showed 0.05>Pα", "The assay showed 0.05>Pα.", false],
+  ["protein suffix", "The comparison was 0.05>P", "The comparison was 0.05>P-gp in the sample.", false],
+  ["joined suffix", "The comparison was 0.05>P", "The comparison was 0.05>Protein content.", false],
+  ["prefix", "P<0.05 in the assay", "CRP<0.05 in the assay.", false],
+  ["full value name", "The comparison was 0.05>P-value", "The comparison was 0.05>P-value.", true],
+  ["real boundary", "P<0.05 in the assay", "Trial: P<0.05 in the assay.", true],
+  ["later complete hit", "The comparison was 0.05>P", "The comparison was 0.05>P-gp. The comparison was 0.05>P.", true],
+  ["separate occurrences", "P<0.05 or 0.05>P", "CRP<0.05 or 0.05>Protein. AP<0.05 or 0.05>P-gp.", false],
+  ["clipped interval", "The comparison was 0.05>P", "The comparison was 0.05>P2 in this analysis.", false],
+] as const) test("statistics: P requires its original token boundary / " + label, () => {
+  const { material } = fixture(source);
+  const text = "统计结果为 P<0.05。";
+  const result = validateResearchExtraction({ claims: { results: { text, quote } } }, material);
+  if (accepted) assert.equal(result.profile.claims.results, text);
+  else {
+    assert.equal(result.profile.claims.results, null);
+    assert.equal(result.rejections["claims.results"], "comparison-not-in-quote");
+    assert.equal(result.support["claims.results"], undefined);
+  }
+});
+
+test("statistics: both P bounds must belong to the same occurrence of the excerpt", () => {
+  const quote = "P<0.05 and 0.01<P";
+  const { material } = fixture("CRP<0.05 and 0.01<P. P<0.05 and 0.01>P-gp. P<0.05 and 0.01<P-gp.");
+  const text = "两次比较分别为 P<0.05 和 P>0.01。";
+  const result = validateResearchExtraction({ claims: { results: { text, quote } } }, material);
+  assert.equal(result.rejections["claims.results"], "comparison-not-in-quote");
+});
+
+// Synthetic values only. Exercise all three paths, including revalidation of old fields.
+for (const [label, source, text, accepted, excerpt] of [
+  ["invented band and lower bound", "Accuracy was 60 to 70 percent.", "准确率为60%以上至70%中段。", false],
+  ["invented lower bound", "Accuracy was 70 percent.", "准确率为70%以上。", false],
+  ["invented upper bound", "Accuracy was 70%.", "准确率不超过70%。", false],
+  ["drop minimum", "Accuracy was at least 70%.", "准确率为70%。", false],
+  ["drop maximum", "Accuracy was at most 70%.", "准确率为70%。", false],
+  ["strict to inclusive", "Accuracy was over 70%.", "准确率至少为70%。", false],
+  ["inclusive to strict", "Accuracy was no less than 70%.", "准确率超过70%。", false],
+  ["reverse strict", "Accuracy was less than 70%.", "准确率大于70%。", false],
+  ["exact from rounded", "Accuracy was approximately 70%.", "准确率为70%。", false],
+  ["drop near", "Accuracy was nearly 70%.", "准确率为70%。", false],
+  ["wrong bound on points", "The gain was more than 7 percentage points.", "提高了至多7个百分点。", false],
+  ["clipped prefix", "At least 70% of the entries matched.", "有70%的条目匹配。", false, "70% of the entries matched."],
+  ["clipped suffix", "样本中匹配的比例为70%以上。", "匹配的比例为70%。", false, "样本中匹配的比例为70%"],
+  ["clipped but guessed bound", "At least 70% of the entries matched.", "至少70%的条目匹配。", false, "70% of the entries matched."],
+  ["two clipped occurrences", "At least 60.0% and 70.0%. The rates were 60.0% and 70.0% or higher.", "两项分别为60.0%和70.0%。", false, "60.0% and 70.0%"],
+  ["two rates are not a range", "Accuracy was 60%, with coverage above 70%.", "准确率为60%至70%。", false],
+  ["do not fabricate band boundaries", "The accuracy was in the high-60s to mid-70s percent.", "准确率为60%以上至70%中段。", false],
+  ["do not invent exact endpoints", "The accuracy was in the high-60s to mid-70s percent.", "准确率为68%至75%。", false],
+  ["inclusive minimum", "Accuracy was at least 70%.", "准确率为70%以上。", true],
+  ["inclusive maximum", "Accuracy was no more than 70%.", "准确率不超过70%。", true],
+  ["strict lower", "Accuracy was greater than 70 percent.", "准确率高于70%。", true],
+  ["strict upper", "Accuracy was under 70%.", "准确率低于70%。", true],
+  ["rough estimate", "Accuracy was about 70%.", "准确率约为70%。", true],
+  ["approximate suffix", "Accuracy was around 70 percent.", "准确率为70%左右。", true],
+  ["percent prefix", "Accuracy was at least 70%.", "准确率至少百分之70。", true],
+  ["strict points", "The gain was more than 7 percentage points.", "增幅超过7个百分点。", true],
+  ["plain shared range", "Accuracy was 60 to 70 percent.", "准确率为60%至70%。", true],
+  ["plain explicit range", "Accuracy was 60% to 70%.", "准确率为60%～70%。", true],
+  ["unrelated adjective", "A high accuracy of 70% was recorded.", "以上结果显示，准确率为70%，以下为分组结果。", true],
+  ["unrelated date", "Mid-year accuracy was 70%.", "年中准确率为70%。", true],
+  ["confidence interval", "The 95% confidence interval was reported.", "报告了95%置信区间。", true],
+  ["qualitative wording", "The accuracy was in the high-60s to mid-70s percent.", "文中以概略区间描述准确率。", true],
+  ["reversed no greater", "Accuracy was no greater than 70%.", "准确率高于70%。", false],
+  ["preserve no greater", "Accuracy was no greater than 70%.", "准确率不大于70%。", true],
+  ["clip negation", "Accuracy was no greater than 70%.", "准确率超过70%。", false, "greater than 70%."],
+  ["no strict below", "Accuracy was not under 70%.", "准确率不低于70%。", true],
+  ["negative Chinese", "研究中观测的准确率未超过70%。", "准确率超过70%。", false],
+  ["negated Chinese", "研究中观测的准确率不小于70%。", "准确率至少70%。", true],
+  ["borrowed qualifier", "Accuracy was 60% to 70%. Coverage was about 60%.", "准确率约60%至70%。", false],
+  ["borrowed exact", "Accuracy was about 60% to 70%. Coverage was 60%.", "准确率为60%至70%。", false],
+  ["preserved approximate range", "Accuracy was about 60 to 70 percent.", "准确率约60%至70%。", true],
+  ["full width operator", "Accuracy was ＞７０％.", "准确率为70%。", false],
+  ["suffix plus", "The reported accuracy was 70%+.", "准确率为70%。", false],
+  ["explicit left endpoint", "Accuracy was 60% to 70%.", "准确率为60%。", false],
+  ["range end excerpt", "Accuracy varied between scores, from 60% to 70% on these entries.", "准确率为70%。", false, "70% on these entries."],
+  ["shared range end", "Accuracy was 60 to 70 percent.", "准确率为70%。", false],
+  ["cant erase strictness with approx", "Accuracy was over approximately 70%.", "准确率约70%。", false],
+  ["negated minimum", "Accuracy was not at least 70%.", "准确率至少70%。", false],
+  ["drop suffix word", "Accuracy reached 70% or more.", "准确率为70%。", false],
+  ["correct upper suffix", "Accuracy was 70% or less.", "准确率为70%以下。", true],
+  ["range separated", "Coverage ranged from 60% to 70%, and accuracy was 70%.", "准确率为70%。", true],
+  ["at least not at most", "At least 70% agreed.", "至多70%同意。", false],
+  ["preserve strict mathematical form", "Accuracy was >70%.", "准确率超过70%。", true],
+  ["one complete occurrence", "At least 60.0% and 70.0% responded. The measured rates were 60.0% and 70.0%.", "比例分别为60.0%和70.0%。", true,"60.0% and 70.0%"],
+  ["negative approximate", "Accuracy was under 70% in a subgroup.", "准确率不到70%。", true],
+  ["unchanged shared Chinese", "本次报告的准确率为百分之60至70。", "准确率为60%至70%。", true],
+  ["English negation not above", "Accuracy was not above 70%.", "准确率不超过70%。", true],
+  ["separate sentence", "The rate was roughly estimated. Accuracy was 70%.", "准确率为70%。", true],
+  ["cannot imply a bound from a band", "The estimate was in the high 60 percent band.", "估计结果在60%以上。", false],
+  ["same inclusive words", "Accuracy was no less than 70%.", "准确率不低于70%。", true],
+  ["keep bands qualitative", "The accuracy was in the high-60s to mid-70s percent.", "准确率为60%至70%。", false],
+  ["adjacent upper without punctuation", "The survey reported 70% accuracy.", "准确率70%或以下。", false],
+  ["range with two modifiers", "The range was about 60% to approximately 70%.", "范围约60%至约70%。", true],
+  ["drop second modifier", "The range was 60% to approximately 70%.", "范围60%至70%。", false],
+  ["exact estimate first", "Accuracy was 70%, above the earlier value.", "准确率为70%。", true],
+  ["no sign on repeated percentage", "Accuracy was below 70%. It exceeded the target.", "准确率为70%。", false],
+  ["comparative words elsewhere", "A high accuracy of 70% was observed.", "准确率为70%。", true],
+  ["empty space before suffix", "The survey reported 70% accuracy.", "准确率70% 以上。", false],
+  ["full-width hyphen point", "The reported range was 60%－70%.", "准确率为70%。", false],
+  ["full-width hyphen range", "The reported range was 60%－70%.", "准确率为60%至70%。", true],
+  ["minus point", "The reported range was 60%−70%.", "准确率为70%。", false],
+  ["minus range", "The reported range was 60%−70%.", "准确率为60%至70%。", true],
+  ["hyphen point", "The reported range was 60%‐70%.", "准确率为70%。", false],
+  ["hyphen range", "The reported range was 60%‐70%.", "准确率为60%至70%。", true],
+  ["nonbreaking point", "The reported range was 60%‑70%.", "准确率为70%。", false],
+  ["nonbreaking range", "The reported range was 60%‑70%.", "准确率为60%至70%。", true],
+] as const) test("percentage qualifiers / " + label, () => {
+  const { material } = fixture(source);
+  const quote = excerpt ?? source;
+  assert.ok(quote.trim().length >= 12 && source.includes(quote));
+  const input = { claims: { results: { text, quote } } };
+  const stored = { ...baselineResearch(material), claims: { results: text } };
+  for (const check of [
+    validateResearchExtraction(input, material),
+    validateStoredResearch(stored, { "claims.results": quote }, material),
+  ]) {
+    assert.equal(check.profile.claims.results, accepted ? text : null);
+    if (accepted) assert.ok(check.support["claims.results"]);
+    else {
+      assert.ok(["percentage-not-in-quote", "numbers-not-in-quote", "comparison-not-in-quote"].includes(check.rejections["claims.results"]!));
+      assert.equal(check.support["claims.results"], undefined);
+    }
+  }
+  if (accepted) assert.equal(validateAdminResearch(input, material).profile.claims.results, text);
+  else assert.throws(() => validateAdminResearch(input, material), { statusCode: 400 });
+});
+
+test("review: unsupported percentage endpoint blocks readiness but retains the object", () => {
+  const quote = "The review reports accuracy from the high-60s to the mid-70s percent.";
+  const material = { ...fixture(quote).material, bibliography: normalizeBibliography({ publicationTypes: ["Review"] }) };
+  const object = { text: "综述讨论准确率。", quote };
+  const input = (text: string) => ({ claims: { object, results: { text, quote } } });
+  const bad = input("综述给出的准确率从60%以上到70%中段。");
+  const good = input("综述以概略区间描述准确率。");
+  const checked = validateResearchExtraction(bad, material);
+  assert.equal(checked.profile.documentType, "review");
+  assert.equal(checked.profile.claims.object, object.text);
+  assert.equal(checked.profile.claims.results, null);
+  assert.equal(checked.profile.status, "pending");
+  assert.throws(() => validateAdminResearch(bad, material), { statusCode: 400 });
+  const edited = validateAdminResearch(good, material);
+  assert.equal(edited.profile.status, "ready");
+  const old = { ...edited.profile, claims: { ...edited.profile.claims, results: bad.claims.results.text } };
+  const reread = validateStoredResearch(old, edited.support, material);
+  assert.equal(reread.profile.status, "pending");
+  assert.equal(reread.profile.claims.results, null);
+  assert.equal(reread.support["claims.results"], undefined);
+  assert.equal(reread.profile.claims.object, object.text);
+});
