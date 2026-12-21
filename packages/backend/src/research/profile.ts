@@ -249,9 +249,14 @@ export type ResearchSupport = Record<string, string>;
 export type ResearchRejections = Record<string, string>;
 // Keep offsets stable while folding full-width digits and mathematical signs.
 // Avoid NFKC here: x² and x2, for example, are not the same observation.
-function numericForm(text: string): string {
-  return text.toLowerCase().replace(/[０-９．％＋－＜＞＝]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+// Quote offsets require a length-preserving transform.
+function numericSymbols(text: string): string {
+  return text.replace(/[０-９．％＋－＜＞＝]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
     .replace(/[−‐‑]/g, "-");
+}
+
+function numericForm(text: string): string {
+  return numericSymbols(text.toLowerCase());
 }
 
 const measureUnits = [
@@ -382,41 +387,84 @@ function quantities(text: string, from = 0, to = text.length): Set<string> {
   return values;
 }
 
-function supportedNumbers(text: string, quote: string, corpus: string): boolean {
-  const claimed = quantities(numericForm(text));
-  if (!claimed.size) return true;
-  const excerpt = normalized(quote);
-  // Match in a single occurrence: the same words may start inside a decimal
-  // in one sentence and at a real numeric boundary in another.
-  for (let at = corpus.indexOf(excerpt); at !== -1; at = corpus.indexOf(excerpt, at + 1)) {
-    const start = Math.max(0, at - 40), end = at + excerpt.length;
-    const cited = quantities(numericForm(corpus.slice(start, end + 40)), at - start, end - start);
-    if ([...claimed].every(n => cited.has(n))) return true;
-  }
-  return false;
-}
-
-function comparisons(text: string): string[] {
-  const canonical = numericForm(text).replace(/ｐ/g, "p").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/≤|<=/g,"≤").replace(/≥|>=/g,"≥");
+function comparisons(text: string, before = "", after = ""): string[] {
+  // Carry token boundaries across a quotation cut, never extra operators or
+  // values. In particular, the P of CRP or P-gp is not a probability.
+  const left = /[a-z0-9_α-ωａ-ｚ]-?$/.test(numericForm(before)) ? "x" : "";
+  const right = /^-?[a-z0-9_α-ωａ-ｚ]/.test(numericForm(after)) ? "x" : "";
+  const canonical = (left + numericForm(text) + right).replace(/ｐ/g, "p")
+    .replace(/(?<![a-z0-9_α-ωａ-ｚ]-?)p(?:[-\s]value(?![a-z0-9_α-ωａ-ｚ])|\s*值)/g, "p")
+    .replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/≤|<=/g,"≤").replace(/≥|>=/g,"≥");
+  const flip: Record<string, string> = { "<": ">", ">": "<", "≤": "≥", "≥": "≤", "=": "=" };
   const values = [...canonical.matchAll(/(≤|≥|<|>|(?<=p\s?)=)\s*([+–-]?\s*(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)/g)]
-    .map(m => m[1]! + decimal(m[2]!.replace(/\s/g, "").replace(/–/g, "-")));
-  // The ordinary comparison tokens above only see the right bound of
-  // "0.01 < P < 0.05". Keep both limits from the same interval together.
-  for (const m of canonical.matchAll(/(?<![a-z0-9_.])((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)\s*([≤≥<>])\s*p\s*([≤≥<>])\s*((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)/g)) {
-    values.push(decimal(m[1]!) + m[2]! + "p" + m[3]! + decimal(m[4]!));
+    .map(m => {
+      const isP = /(?<![a-z0-9_α-ωａ-ｚ]-?)p\s*$/.test(canonical.slice(Math.max(0, m.index - 4), m.index));
+      return (isP ? "p" : "") + m[1]! + decimal(m[2]!.replace(/\s/g, "").replace(/–/g, "-"));
+    });
+  // Equivalent directions use a single P-first representation. Keep a
+  // paired interval as well so bounds from two arms cannot be combined.
+  for (const m of canonical.matchAll(/(?<![a-z0-9_.])((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)\s*([≤≥<>=])\s*p(?!-?[a-z0-9_α-ωａ-ｚ])(?:\s*([≤≥<>=])\s*((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?))?/g)) {
+    const left = "p" + flip[m[2]!]! + decimal(m[1]!);
+    values.push(left);
+    if (m[3] && m[4]) values.push([left, "p" + m[3] + decimal(m[4])].sort().join("&"));
   }
   return values;
 }
+// Bind an adjacent qualifier to the same measured value. Check the context
+// before accepting a quote: it may start just after "at least" or stop
+// just before "以上". Do not infer numeric cutoffs for qualitative bands.
+const ratePrefixes: readonly [string, RegExp][] = [
+  ["min", /(?:\b(?:at least|(?:no|not) (?:less than|fewer than|under|below))|至少|(?:不|未)(?:少于|小于|低于)|大于或?等于|≥|>=)\s*(?:为\s*)?$/i],
+  ["max", /(?:\b(?:at most|(?:no|not) (?:more than|greater than|over|above)|up to)|至多|最多|(?:不|未)(?:超过|多于|高于|大于)|小于或?等于|≤|<=)\s*(?:为\s*)?$/i],
+  ["above", /(?:\b(?:more than|greater than|over|above|exceeding)|超过|多于|高于|大于|>)\s*(?:为\s*)?$/i],
+  ["below", /(?:\b(?:less than|under|below|fewer than)|低于|少于|小于|不足|不到|<)\s*(?:为\s*)?$/i],
+  ["approx", /(?:\b(?:about|approximately|approx\.?|around|roughly)|大约|约|≈|(?<![\d%]\s?)[~～])\s*(?:为\s*)?$/i],
+  ["almost", /(?:\b(?:nearly|almost)|将近|接近于?|近)\s*$/i],
+  ["high", /\bhigh[\s-]+$/i], ["mid", /\bmid[\s-]+$/i], ["low", /\blow[\s-]+$/i],
+];
+const rateSuffixes: readonly [string, RegExp][] = [
+  ["min", /^\s*(?:以上|及以上|或以上|or (?:more|higher|above|greater)\b)/i],
+  ["max", /^\s*(?:以下|及以下|或以下|or (?:less|lower|below|fewer)\b)/i],
+  ["plus", /^\s*\+(?![\d/])/],
+  ["approx", /^\s*(?:左右|上下)/],
+  ["high", /^\s*(?:区间)?的?高段/], ["mid", /^\s*(?:区间)?的?中段/], ["low", /^\s*(?:区间)?的?低段/],
+];
+
+function rateQualifier(text: string, patterns: readonly [string, RegExp][]) {
+  for (const [tag, pattern] of patterns) {
+    const match = pattern.exec(text);
+    if (match) return { tag, length: match[0].length };
+  }
+  return { tag: "", length: 0 };
+}
 // Match the value and its unit together. Preserve offsets so that a clipped
 // quote cannot turn the tail of a decimal into a rate, or points into a rate.
-function percentageValues(text: string, bounds?: { from: number; to: number }): Set<string> {
+function percentageValues(text: string, scopes: Set<string>, bounds?: { from: number; to: number }): Set<string> {
   const values = new Set<string>();
   const { from, to } = bounds ?? { from: 0, to: text.length };
-  const source = text.replace(/[０-９．％]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const source = numericSymbols(text);
+  // Keep clipped tokens for pairing only. An excerpt containing just one
+  // endpoint of an interval cannot support a standalone point estimate.
+  const spans: { start: number; end: number; key: string }[] = [];
+  function add(at: number, end: number, kind: string, first: string, last?: string) {
+    if (at >= from && end <= to) {
+      values.add(kind + first);
+      if (last) values.add(kind + last);
+    }
+    const before = source.slice(Math.max(0, at - 40), at);
+    const left = rateQualifier(before, ratePrefixes);
+    const right = rateQualifier(source.slice(end, end + 40), rateSuffixes);
+    const prior = before.slice(0, before.length - left.length);
+    // A second modifier can reverse the inequality. Reject ambiguous combinations.
+    const conflict = (left.tag && right.tag && !last) || /(?:\b(?:not|no|never)|未|不)\s*$/i.test(prior)
+      || (left.tag && rateQualifier(prior, ratePrefixes).tag);
+    const head = kind + first + ":" + left.tag;
+    const key = last ? head + ".." + kind + last + ":" + right.tag : head + right.tag;
+    spans.push({ start: at - left.length, end: end + right.length, key: conflict ? "" : key });
+  }
   const measured = /(?<![\d.])(?:(\d+(?:\.\d+)?|\.\d+)\s*(?:[-–—~～至到]|to\b)\s*)?(\d+(?:\.\d+)?|\.\d+)\s*((?:percentage|per\s*cent|%)[\s-]*points?\b|个?百分点|%|per\s*cent\b)/gi;
   for (const match of source.matchAll(measured)) {
     const [whole, start, end, unit] = match;
-    if (match.index < from || match.index + whole.length > to) continue;
     const before = source.slice(Math.max(0, match.index - 16), match.index);
     if (/\d(?:[,， ]|e[−+\-]?| *\/ *)$/i.test(before) && !/\d+\.\d+，$/.test(before)) {
       // Ambiguous numeric fragments cannot serve as evidence.
@@ -424,35 +472,63 @@ function percentageValues(text: string, bounds?: { from: number; to: number }): 
       continue;
     }
     const kind = /point|百分点/i.test(unit!) ? "points" : "rate";
-    if (start) values.add(kind + start);
-    values.add(kind + end);
+    add(match.index, match.index + whole.length, kind, start ?? end!, start ? end : undefined);
   }
   const prefixed = /百分之\s*(\d+(?:\.\d+)?|\.\d+)(?:\s*[-–—~～至到]\s*(\d+(?:\.\d+)?|\.\d+))?/g;
   for (const match of source.matchAll(prefixed)) {
-    if (match.index < from || match.index + match[0].length > to) continue;
     if (/^[,，]\d/.test(source.slice(match.index + match[0].length))) {
       if (!bounds) values.add("ambiguous");
       continue;
     }
-    values.add("rate" + match[1]);
-    if (match[2]) values.add("rate" + match[2]);
+    add(match.index, match.index + match[0].length, "rate", match[1]!, match[2]);
+  }
+  spans.sort((a, b) => a.start - b.start);
+  for (let i = 0; i < spans.length; i++) {
+    const a = spans[i]!, next = spans[i + 1];
+    const pair = next && /^(?:to|[-–—~～至到])$/i.test(source.slice(a.end, next.start).trim());
+    const b = pair ? spans[++i]! : a;
+    if (a.start < from || b.end > to || !a.key || !b.key) {
+      if (!bounds) values.add("ambiguous");
+      continue;
+    }
+    scopes.add(pair ? a.key + ".." + b.key : a.key);
   }
   return values;
 }
-function supportedPercentages(text: string, quote: string, corpus: string): boolean {
-  if (!/[%％]|per\s*cent|百分/i.test(text)) return true;
-  if (/百分之\s*[零〇一二三四五六七八九十百两]|[零〇一二三四五六七八九十百两]\s*[%％]/.test(text)) return false;
-  const claimed = percentageValues(text);
-  if (!claimed.size) return true;
-  if (claimed.has("ambiguous")) return false;
+// A single occurrence must support the quantities, units and comparisons
+// together. A different occurrence may be embedded in a longer token.
+function claimNumberIssue(text: string, quote: string, corpus: string): string | null {
+  if (/百分之\s*[零〇一二三四五六七八九十百两]|[零〇一二三四五六七八九十百两]\s*[%％]/.test(text)) return "percentage-not-in-quote";
+  const scopes = new Set<string>();
+  const rates = [...percentageValues(text, scopes)];
+  if (rates.includes("ambiguous")) return "percentage-not-in-quote";
+  const claimed = [...quantities(numericForm(text))];
+  const bounds = comparisons(text);
+  if (!rates.length && !claimed.length && !bounds.length) return null;
   const excerpt = normalized(quote);
+  let issue = "percentage-not-in-quote";
   for (let at = corpus.indexOf(excerpt); at !== -1; at = corpus.indexOf(excerpt, at + 1)) {
-    // Parse with surrounding context but only count units wholly inside this excerpt.
-    const start = Math.max(0, at - 32), end = at + excerpt.length;
-    const cited = percentageValues(corpus.slice(start, end + 32), { from: at - start, to: end - start });
-    if ([...claimed].every(value => cited.has(value))) return true;
+    const start = Math.max(0, at - 40), end = at + excerpt.length;
+    const context = corpus.slice(start, end + 40);
+    const from = at - start, to = end - start;
+    const citedScopes = new Set<string>();
+    if (rates.length) {
+      const reported = percentageValues(context, citedScopes, { from, to });
+      if (!rates.every(n => reported.has(n))) continue;
+    }
+    if (issue === "percentage-not-in-quote") issue = "numbers-not-in-quote";
+    const cited = quantities(numericForm(context), from, to);
+    if (!claimed.every(n => cited.has(n))) continue;
+    if (![...scopes].every(key => citedScopes.has(key))) {
+      issue = "percentage-not-in-quote";
+      continue;
+    }
+    if (!bounds.length) return null;
+    issue = "comparison-not-in-quote";
+    const supported = new Set(comparisons(excerpt, context.slice(0, from), context.slice(to)));
+    if (bounds.every(b => supported.has(b))) return null;
   }
-  return false;
+  return issue;
 }
 // Quotes and claims have already had one scientificText pass. Resolve at
 // most one extra layer of markup and require the stored form to be stable
@@ -586,13 +662,8 @@ export function validateResearchExtraction(value: unknown, material: ResearchMat
     const quote = stableClaimPart(support[key]!);
     if (!quote || !text) { delete support[key]; rejections[key] = "unstable-claim-markup"; continue; }
     support[key] = quote;
-    if (!supportedPercentages(text, quote, corpus)) {
-      delete support[`claims.${c.key}`];
-      rejections[`claims.${c.key}`] = "percentage-not-in-quote";
-      continue;
-    }
-    if (!supportedNumbers(text, quote, corpus)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "numbers-not-in-quote"; continue; }
-    if (comparisons(text).some(comparison => !comparisons(quote).includes(comparison))) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "comparison-not-in-quote"; continue; }
+    const numberIssue = claimNumberIssue(text, quote, corpus);
+    if (numberIssue) { delete support[key]; rejections[key] = numberIssue; continue; }
     const issue = narrowClaimIssue(text, quote, clinicalBody);
     if (issue) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = issue; continue; }
     if ((!profile.evidenceStages.includes("clinical") || profile.documentType === "review") && /临床疗效|临床有效|患者获益|已获批|治愈/.test(text)) { delete support[`claims.${c.key}`]; rejections[`claims.${c.key}`] = "unsupported-clinical-conclusion"; continue; }
