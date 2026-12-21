@@ -75,6 +75,8 @@ export interface ReceiptRequest {
   requestSummary?: Record<string, unknown>;
   /** Distinguishes an explicit re-run (e.g. admin "re-evaluate") from recovery of the same request. */
   attemptTag?: string;
+  /** Report a newly persisted unknown outcome separately. Does not affect billing or retry policy. */
+  reportCommittedUnknown?: boolean;
 }
 
 export interface ReceiptRef {
@@ -178,16 +180,20 @@ export async function paidRequest(req: ReceiptRequest, call: (context: ProviderC
     const status = error instanceof ProviderRejectedError ? "failed" : "unknown";
     // "unknown": the request may have reached the provider (timeout, reset): do not re-send automatically.
     const message = (error instanceof ProviderRejectedError ? error.message : String(error)).slice(0, 2000);
-    await sql.begin(async (tx) => {
+    const savedUnknown = await sql.begin(async (tx) => {
       // A late failure must not unlock a stale unknown or overwrite a newer attempt.
       const changed = await tx`UPDATE receipts SET status = ${status}, error = ${message}, updated_at = now()
         WHERE id = ${receiptId} AND status = 'pending'
           AND attempts = (SELECT attempt FROM receipt_attempts WHERE id = ${attemptId})`;
-      if (!changed.count) return;
+      if (changed.count !== 1) return false;
       // The receipt may still contain a preceding attempt's ID/response. Only this
-      // attempt receives the observed ID; the original exception and status stay unchanged.
-      await tx`UPDATE receipt_attempts SET status = ${status}, error = ${message}, request_id = ${observedRequestId}, latency_ms = ${Date.now() - started}, finished_at = now() WHERE id = ${attemptId}`;
+      // attempt receives the observed ID. Preserve the original error by default.
+      const recorded = await tx`UPDATE receipt_attempts SET status = ${status}, error = ${message}, request_id = ${observedRequestId}, latency_ms = ${Date.now() - started}, finished_at = now() WHERE id = ${attemptId}`;
+      return status === "unknown" && recorded.count === 1;
     });
+    if (savedUnknown && req.reportCommittedUnknown === true) {
+      throw new ReceiptUnknownError(receiptId, `Receipt ${receiptId} has an unknown outcome; retry blocked pending administrator billing review`);
+    }
     throw error;
   }
 

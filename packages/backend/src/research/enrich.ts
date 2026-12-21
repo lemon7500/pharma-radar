@@ -1,5 +1,5 @@
 import { load } from "cheerio";
-import { sql } from "../db.ts";
+import { sql, type Tx } from "../db.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
 import { collapseWhitespace } from "../lib/text.ts";
 import { normalizeDoi, normalizeBibliography, europePmcBibliography } from "./profile.ts";
@@ -111,25 +111,27 @@ export async function enrichResearchMaterial(articleId: string, options: { defer
 
 /** Preserve article ids as aliases; choose a stable, earliest public paper as the DOI representative. */
 export async function reconcileResearchDoi(articleId: string): Promise<string[]> {
-  return sql.begin(async tx => {
-    const [item] = await tx<{ doi: string | null }[]>`SELECT coalesce(o.fields->'researchBibliography',a.bibliography)->>'doi' AS doi
-      FROM articles a LEFT JOIN editorial_overrides o ON o.article_id=a.id WHERE a.id = ${articleId}`;
-    if (!item?.doi) return [];
-    await tx`SELECT pg_advisory_xact_lock(hashtext(${'research-doi:' + item.doi}))`;
-    const rows = await tx<{ id: string }[]>`SELECT a.id FROM articles a JOIN sources s ON s.id = a.source_id
-      LEFT JOIN editorial_overrides o ON o.article_id=a.id
-      WHERE coalesce(o.fields->'researchBibliography',a.bibliography)->>'doi' = ${item.doi} AND s.participation_mode = 'editorial'
-      AND coalesce(o.visibility, 'public') = 'public'
-      ORDER BY a.discovered_at, a.id FOR UPDATE OF a`;
-    if (!rows.length) return [];
-    const canonical = rows[0]!.id;
-    await tx`UPDATE articles SET canonical_article_id = NULL WHERE id = ${canonical}`;
-    for (const row of rows.slice(1)) {
-      await tx`UPDATE articles SET canonical_article_id = ${canonical} WHERE id = ${row.id}`;
-      await tx`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at, source_url)
-        SELECT ${canonical}, source_id, via, discovered_at, source_url FROM article_discoveries WHERE article_id = ${row.id}
-        ON CONFLICT (article_id, source_id, via) DO NOTHING`;
-    }
-    return rows.map(r => r.id);
-  });
+  return sql.begin(tx => reconcileResearchDoiTx(tx, articleId));
+}
+
+export async function reconcileResearchDoiTx(tx: Tx, articleId: string): Promise<string[]> {
+  const [item] = await tx<{ doi: string | null }[]>`SELECT coalesce(o.fields->'researchBibliography',a.bibliography)->>'doi' AS doi
+    FROM articles a LEFT JOIN editorial_overrides o ON o.article_id=a.id WHERE a.id = ${articleId}`;
+  if (!item?.doi) return [];
+  await tx`SELECT pg_advisory_xact_lock(hashtext(${'research-doi:' + item.doi}))`;
+  const rows = await tx<{ id: string }[]>`SELECT a.id FROM articles a JOIN sources s ON s.id = a.source_id
+    LEFT JOIN editorial_overrides o ON o.article_id=a.id
+    WHERE coalesce(o.fields->'researchBibliography',a.bibliography)->>'doi' = ${item.doi} AND s.participation_mode = 'editorial'
+    AND coalesce(o.visibility, 'public') = 'public'
+    ORDER BY a.discovered_at, a.id FOR UPDATE OF a`;
+  if (!rows.length) return [];
+  const canonical = rows[0]!.id;
+  await tx`UPDATE articles SET canonical_article_id = NULL WHERE id = ${canonical}`;
+  for (const row of rows.slice(1)) {
+    await tx`UPDATE articles SET canonical_article_id = ${canonical} WHERE id = ${row.id}`;
+    await tx`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at, source_url)
+      SELECT ${canonical}, source_id, via, discovered_at, source_url FROM article_discoveries WHERE article_id = ${row.id}
+      ON CONFLICT (article_id, source_id, via) DO NOTHING`;
+  }
+  return rows.map(r => r.id);
 }
