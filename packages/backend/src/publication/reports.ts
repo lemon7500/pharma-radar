@@ -17,6 +17,7 @@ interface ReportRow {
   content: Record<string, any>;
   generated_at: Date;
   revision: number;
+  origin: string;
 }
 
 interface Availability {
@@ -30,11 +31,15 @@ interface Availability {
   category: string | null;
 }
 
-async function availability(ids: string[]): Promise<Map<string, Availability>> {
+async function availability(r: ReportRow): Promise<Map<string, Availability>> {
   const out = new Map<string, Availability>();
+  const ids = issueIds(r.content);
   if (ids.length === 0) return out;
-  const rows = await sql<{ id: string; visibility: string; eligible: boolean; first_party: boolean; source_id: string; source_mode: string | null; icon_url: string | null; story_public_id: string | null; at: Date | null; research_area:string|null; category:string|null }[]>`
-    SELECT p.article_id AS id, p.visibility, p.eligible, p.first_party, p.source_id, s.participation_mode AS source_mode, s.icon_url, st.public_id::text AS story_public_id,
+  // Only generated reports copy the public title, summary and URL verbatim.
+  // Compare each reference independently, including mixed legacy sections.
+  // Editorial rewrites and imported history keep their own wording.
+  const rows = await sql<{ id: string; title: string; summary: string | null; url: string; visibility: string; eligible: boolean; first_party: boolean; source_id: string; source_mode: string | null; icon_url: string | null; story_public_id: string | null; at: Date | null; research_area:string|null; category:string|null }[]>`
+    SELECT p.article_id AS id, p.title, p.summary, p.url, p.visibility, p.eligible, p.first_party, p.source_id, s.participation_mode AS source_mode, s.icon_url, st.public_id::text AS story_public_id,
       coalesce(p.published_at, p.discovered_at) AS at, p.research->'areas'->>0 AS research_area, p.category
     FROM publications p LEFT JOIN sources s ON s.id = p.source_id LEFT JOIN stories st ON st.id = p.story_id
     WHERE p.article_id IN ${sql(ids)}`;
@@ -49,6 +54,20 @@ async function availability(ids: string[]): Promise<Map<string, Availability>> {
       researchArea:r.research_area,category:r.category,
     });
   }
+  if (r.origin === "model") {
+    const current = new Map(rows.map(row => [row.id, row]));
+    const check = (entry: Record<string, any>) => {
+      const a = out.get(entry.itemId), p = current.get(entry.itemId);
+      const original = entry.sourceUrl ?? entry.links?.original;
+      if (a && p && ((entry.title != null && entry.title !== p.title) ||
+        (entry.summary != null && entry.summary !== (p.summary ?? "")) ||
+        (original != null && original !== p.url))) a.available = false;
+    };
+    for (const [group, refs] of [["sections", "items"], ["themes", "storyRefs"]] as const) {
+      for (const section of reportEntries(r.content[group])) reportEntries(section[refs]).forEach(check);
+    }
+    reportEntries(r.content.flashes).forEach(check);
+  }
   return out;
 }
 
@@ -61,7 +80,7 @@ function publicIssue(content: Record<string, any>, restricted: boolean): Record<
 
 // PostgreSQL's lax JSON paths also accept a singleton object in place of
 // an array. Apply the same rule before checking and rendering old citations.
-function reportEntries(value: unknown): Record<string, any>[] {
+export function reportEntries(value: unknown): Record<string, any>[] {
   const entries = Array.isArray(value) ? value : [value];
   return entries.filter(entry => entry && typeof entry === "object" && !Array.isArray(entry));
 }
@@ -85,6 +104,65 @@ function issueIds(content: Record<string, any>): string[] {
   return [...ids];
 }
 
+/** The maintenance script must drop the synthesis before removing its last
+ * evidence of a restricted item. Keep this pure so tests need no deletion. */
+export function pruneReport(content: Record<string, any>, gone: Set<string>): Record<string, any> {
+  let touched = false;
+  const next = { ...content };
+  const pruneEntries = (entries: unknown[], idsOnly = false) => entries.filter(entry => {
+    const id = idsOnly ? entry : (entry as { itemId?: unknown } | null)?.itemId;
+    if (typeof id !== "string" || !gone.has(id)) return true;
+    touched = true;
+    return false;
+  });
+  // Only these arrays hold raw article IDs. Ordinary text or other identifiers
+  // can have exactly the same value and are not evidence of a citation.
+  for (const field of ["highlights", "storyOrder"]) {
+    if (Array.isArray(content[field])) next[field] = pruneEntries(content[field], true);
+  }
+  // Match the reader's singleton compatibility. Preserve the original shape
+  // for unaffected entries, including non-citation metadata.
+  const pruneRefs = (value: unknown) => {
+    if (Array.isArray(value)) {
+      const kept = pruneEntries(value);
+      return kept.length === value.length ? value : kept;
+    }
+    return pruneEntries([value]).length ? value : [];
+  };
+  if ("flashes" in content) next.flashes = pruneRefs(content.flashes);
+  for (const [group, entries] of [["sections", "items"], ["themes", "storyRefs"]] as const) {
+    let changed = false;
+    const pruneGroup = (section: Record<string, unknown>) => {
+      const refs = section?.[entries];
+      const kept = pruneRefs(refs);
+      if (kept === refs) return section;
+      changed = true;
+      return { ...section, [entries]: kept, summary: null };
+    };
+    const groups = content[group];
+    if (Array.isArray(groups)) next[group] = groups.map(pruneGroup);
+    else if (groups && typeof groups === "object") next[group] = pruneGroup(groups);
+    if (changed && next.metrics && typeof next.metrics === "object" && !Array.isArray(next.metrics)) {
+      // Counts for the full candidate pool or incomplete legacy metadata
+      // cannot be reconstructed from the remaining citations.
+      const metrics = { ...next.metrics };
+      const citations = reportEntries(next[group]).flatMap(g => reportEntries(g[entries]));
+      const count = new Set(citations.map(ref => ref.itemId || ref)).size;
+      if (group === "sections") {
+        if ("totalEvents" in metrics) metrics.totalEvents = count;
+        delete metrics.sourcesCount;
+        delete metrics.modelsReleased;
+        delete metrics.firstPartyEvents;
+      } else {
+        if ("totalStories" in metrics) metrics.totalStories = count;
+        delete metrics.selectedCount;
+      }
+      next.metrics = metrics;
+    }
+  }
+  return touched ? publicIssue(next, true) : content;
+}
+
 /** Only return each issue's display fields. A restricted flash can invalidate the
  * lead, but never counts as a section item or supplies the fallback headline.
  * An older imported reference with no publication can still supply its title. */
@@ -95,7 +173,7 @@ export async function reportIndexRows(kind: ReportKind, limit: number) {
     title: string | null; fallback_title: string | null;
   }[]>`
     WITH issues AS (
-      SELECT kind, key, generated_at, content FROM reports WHERE kind = ${kind} ORDER BY key DESC LIMIT ${limit}
+      SELECT kind, key, generated_at, content, origin FROM reports WHERE kind = ${kind} ORDER BY key DESC LIMIT ${limit}
     )
     SELECT key, generated_at, access.has_public_items, access.item_count, access.fallback_title,
       CASE WHEN NOT access.restricted THEN content->'lead' END AS lead,
@@ -107,28 +185,36 @@ export async function reportIndexRows(kind: ReportKind, limit: number) {
     ) AS items,
       jsonb_path_query_array(content, '$.flashes[*]') AS flashes,
       (CASE WHEN jsonb_typeof(content->'highlights') = 'array' THEN content->'highlights' ELSE '[]'::jsonb END ||
-       CASE WHEN jsonb_typeof(content->'storyOrder') = 'array' THEN content->'storyOrder' ELSE '[]'::jsonb END ||
+       CASE WHEN jsonb_typeof(content->'storyOrder') = 'array' THEN content->'storyOrder' ELSE '[]'::jsonb END) AS extra_ids,
        CASE
-         WHEN kind = 'daily' AND content ? 'themes' THEN jsonb_path_query_array(content, '$.themes[*].storyRefs[*].itemId')
-         WHEN kind <> 'daily' AND content ? 'sections' THEN jsonb_path_query_array(content, '$.sections[*].items[*].itemId')
+         WHEN kind = 'daily' AND content ? 'themes' THEN jsonb_path_query_array(content, '$.themes[*].storyRefs[*]')
+         WHEN kind <> 'daily' AND content ? 'sections' THEN jsonb_path_query_array(content, '$.sections[*].items[*]')
          ELSE '[]'::jsonb
-       END) AS extra_ids
+       END AS extra_refs
       -- Keep this lateral projection per issue. Inlining repeats the JSON path for each citation.
       OFFSET 0
     ) refs
     CROSS JOIN LATERAL (
       SELECT coalesce(bool_or(in_citation AND readable), false) AS has_public_items,
         coalesce(bool_or(known AND readable IS NOT TRUE), false) AS restricted,
-        count(*) FILTER (WHERE in_section)::int AS item_count,
+        -- Public index counts section slots. The detail and its metrics count unique stories.
+        count(*)
+          FILTER (WHERE in_section AND jsonb_typeof(item) = 'object')::int AS item_count,
         (array_agg(item->'title' ORDER BY ord) FILTER (WHERE in_section AND (NOT known OR readable)))[1] AS fallback_title
       FROM (
         SELECT ref.item, ord, ord <= jsonb_array_length(refs.items) AS in_section,
           ord <= jsonb_array_length(refs.items) + jsonb_array_length(refs.flashes) AS in_citation,
           p.article_id IS NOT NULL AS known,
-          p.visibility = 'public' AND p.eligible AND s.participation_mode = 'editorial' AS readable
-        FROM jsonb_array_elements(refs.items || refs.flashes || refs.extra_ids) WITH ORDINALITY AS ref(item, ord)
+          bool_and((p.visibility = 'public' AND p.eligible AND s.participation_mode = 'editorial'
+            AND (issues.origin <> 'model' OR (
+              (ref.item->>'title' IS NULL OR ref.item->>'title' = p.title)
+              AND (ref.item->>'summary' IS NULL OR ref.item->>'summary' = coalesce(p.summary, ''))
+              AND (coalesce(ref.item->>'sourceUrl', ref.item#>>'{links,original}') IS NULL
+                OR coalesce(ref.item->>'sourceUrl', ref.item#>>'{links,original}') = p.url)
+            ))) IS TRUE) OVER (PARTITION BY p.article_id) AS readable
+        FROM jsonb_array_elements(refs.items || refs.flashes || refs.extra_refs || refs.extra_ids) WITH ORDINALITY AS ref(item, ord)
         LEFT JOIN publications p ON p.article_id = CASE
-          WHEN ord <= jsonb_array_length(refs.items) + jsonb_array_length(refs.flashes) THEN ref.item->>'itemId'
+          WHEN ord <= jsonb_array_length(refs.items) + jsonb_array_length(refs.flashes) + jsonb_array_length(refs.extra_refs) THEN ref.item->>'itemId'
           WHEN jsonb_typeof(ref.item) = 'string' THEN nullif(ref.item #>> '{}', '')
         END
         LEFT JOIN sources s ON s.id = p.source_id
@@ -239,10 +325,10 @@ async function neighbors(kind: ReportKind, key: string): Promise<{ prev: string 
 }
 
 export async function loadReport(kind: ReportKind, key: string): Promise<ReportDetail | null> {
-  const [r] = await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = ${kind} AND key = ${key}`;
+  const [r] = await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision, origin FROM reports WHERE kind = ${kind} AND key = ${key}`;
   if (!r) return null;
   const stored = r.content;
-  const avail = await availability(issueIds(stored));
+  const avail = await availability(r);
   const c = publicIssue(stored, [...avail.values()].some(a => !a.available));
   const cite = (raw: Record<string, any>) => citationFrom(raw, avail);
 
@@ -335,13 +421,13 @@ export async function v1Dailies(limit: number) {
 
 export async function v1Daily(date: string | "latest") {
   const [r] = date === "latest"
-    ? await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = 'daily' ORDER BY key DESC LIMIT 1`
-    : await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision FROM reports WHERE kind = 'daily' AND key = ${date}`;
+    ? await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision, origin FROM reports WHERE kind = 'daily' ORDER BY key DESC LIMIT 1`
+    : await sql<ReportRow[]>`SELECT kind, key, window_start, window_end, content, generated_at, revision, origin FROM reports WHERE kind = 'daily' AND key = ${date}`;
   if (!r) return null;
-  const avail = await availability(issueIds(r.content));
+  const avail = await availability(r);
   const c = publicIssue(r.content, [...avail.values()].some(a => !a.available));
   const ok = (i: any) => !i.itemId || (avail.get(i.itemId)?.available ?? true);
-  const links = (i: any) => ({ aihot: i.itemId ? itemUrl(i.itemId) : null, original: String(i.sourceUrl ?? "") });
+  const links = (i: any) => ({ aihot: i.itemId ? itemUrl(i.itemId) : null, original: String(i.sourceUrl ?? i.links?.original ?? "") });
   const url = dailyUrl(r.key);
   return {
     schemaVersion: 1 as const,

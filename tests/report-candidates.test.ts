@@ -178,3 +178,36 @@ test("daily composition waits for a pre-cutoff release to commit instead of losi
     await Promise.allSettled([publication, report]);
   }
 });
+
+test("daily: legacy single citations suppress repeats without blocking the next issue", async () => {
+  const id = await selected("legacy", "2021-04-02T09:00:00Z", "2021-04-02T09:01:00Z");
+  const hits = provider.hits();
+  try {
+    for (const sections of [{ items: { itemId: id } }, [null, { items: { itemId: id } }], [{ items: [null, { itemId: id }] }]]) {
+      await sql`INSERT INTO reports (kind, key, window_start, window_end, content, generated_at, origin)
+                VALUES ('daily', '2021-04-02', now() - interval '1 day', now(), ${sql.json({ sections } as never)}, now(), 'manual')
+                ON CONFLICT (kind, key) DO UPDATE SET content = EXCLUDED.content`;
+      assert.equal((await composeDaily("2021-04-03")).entries, 0);
+    }
+    assert.equal(provider.hits(), hits);
+  } finally {
+    await sql`DELETE FROM reports WHERE kind = 'daily' AND key IN ('2021-04-02', '2021-04-03')`;
+  }
+});
+
+test("daily: isolated sources are excluded before generating a lead even with a stale projection", async () => {
+  const id = await selected("scope", "2021-06-01T09:00:00Z", "2021-06-01T09:01:00Z");
+  const hits = provider.hits();
+  const list = () => candidates(new Date("2021-06-01T00:00:00Z"), new Date("2021-06-02T00:00:00Z"));
+  assert.ok((await list()).some(c => c.itemId === id));
+  try {
+    await sql`UPDATE sources SET participation_mode = 'isolated' WHERE id = ${SOURCE}`;
+    assert.ok(!(await list()).some(c => c.itemId === id));
+    assert.equal((await composeDaily("2021-06-02")).entries, 0);
+    assert.equal(provider.hits(), hits);
+  } finally {
+    await sql`UPDATE sources SET participation_mode = 'editorial' WHERE id = ${SOURCE}`;
+    await sql`DELETE FROM reports WHERE kind = 'daily' AND key = '2021-06-02'`;
+  }
+  assert.ok((await list()).some(c => c.itemId === id));
+});

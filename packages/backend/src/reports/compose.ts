@@ -8,6 +8,7 @@ import { promptText, promptVersion } from "../editorial/prompts.ts";
 import { modelFor } from "../editorial/models.ts";
 import { addDays, beijingDate, beijingMidnight, isoWeekLabel, isoWeekRange } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
+import { reportEntries } from "../publication/reports.ts";
 import { chatJson } from "../providers/llm.ts";
 import { completeReceipt, type ReceiptRef } from "../providers/receipts.ts";
 import { shutdownSignal } from "../jobs/queue.ts";
@@ -63,7 +64,7 @@ export async function candidates(start: Date, end: Date): Promise<Candidate[]> {
       FROM publications p JOIN sources s ON s.id = p.source_id
       LEFT JOIN facts f ON f.id = p.fact_id LEFT JOIN stories st ON st.id = f.story_id
       -- Attribute each item by the later of arrival and release; either range can use its index.
-      WHERE p.visibility = 'public' AND p.selected AND NOT p.backfill
+      WHERE p.visibility = 'public' AND p.eligible AND p.selected AND NOT p.backfill AND s.participation_mode = 'editorial'
         AND (
           (p.visible_after <= p.timeline_at AND p.timeline_at >= ${start} AND p.timeline_at < ${end})
           OR (p.visible_after > p.timeline_at AND p.visible_after >= ${start} AND p.visible_after < ${end})
@@ -90,7 +91,7 @@ async function recentlyCovered(kind: "daily", before: string, days = 7): Promise
     SELECT content FROM reports WHERE kind = ${kind} AND key < ${before} AND key >= ${addDays(before, -days)}`;
   const out = new Set<string>();
   for (const r of rows) {
-    for (const s of r.content.sections ?? []) for (const it of s.items ?? []) {
+    for (const s of reportEntries(r.content?.sections)) for (const it of reportEntries(s.items)) {
       if (it.itemId) out.add(`a:${it.itemId}`);
       if (it.factId) out.add(it.factId);
       if (it.clusterId) out.add(`c:${it.clusterId}`);
