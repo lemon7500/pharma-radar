@@ -11,7 +11,7 @@ import { fetchRss } from "./rss.ts";
 import { allowed, fetchDetail, fetchWebList, type DetailNeed } from "./web-list.ts";
 import { unsupportedConfig } from "./config-keys.ts";
 import { fetchJsonList, isEuropePmcSource } from "./json-list.ts";
-import { fetchEuropePmc } from "./europe-pmc.ts";
+import { canKeepLatestAfter, fetchEuropePmc, type SavedEmpty } from "./europe-pmc.ts";
 import { outsidePharmacy } from "../research/profile.ts";
 import { fetchXSearch, planXShards, readXSearch, shardHandle, shardQuery, SHARDABLE_SQL, tweetToCandidate, type XBacklog, type XRead } from "./x.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
@@ -39,6 +39,15 @@ function pmcFailure(error: unknown, phase: PmcPhase, ordinal: number, retry: boo
       case "Europe PMC missing result list": return where + "响应缺少结果列表";
       case "no items mapped (check title/url paths)":
       case "Europe PMC unmapped records; cursor retained": return where + "文献字段映射失败";
+      case "Europe PMC response cursor mismatch": return where + "返回页与请求不符";
+      case "Europe PMC empty after total decrease": return where + "空页命中数下降，保留原进度";
+      case "Europe PMC inconsistent replay": return where + "复取空页与上次不一致";
+      case "Europe PMC invalid replay cursor": return where + "复取续页标记异常";
+      case "Europe PMC invalid replay records": return where + "复取记录与窗口不符";
+      case "Europe PMC padded window token": return where + "续页标记前后有空白，保留原进度";
+      case "Europe PMC inconsistent window count": return where + "窗口计数不一致，保留原进度";
+      case "Europe PMC invalid end token": return where + "窗口末页标记异常，保留原进度";
+      case "Europe PMC duplicate window record": return where + "同一窗口重复记录，保留原进度";
       case "Europe PMC invalid hit count": return where + "命中数异常";
       case "Europe PMC missing continuation cursor": return where + "缺少续页标记";
       case "Europe PMC empty page before total": return where + "未读完却返回空页";
@@ -128,6 +137,7 @@ const needsTitle = (title: string) => title.length > 100 || /^(read more|learn m
 interface PmcProgress {
   config: SourceRow["config"];
   enabled: boolean;
+  partial: boolean;
   runId: number;
   cursor: SourceRow["cursor"];
   conflicts: number;
@@ -151,7 +161,8 @@ async function store(sourceId: string, candidates: Candidate[], backfill: string
   const totals = pmc ?? { created: 0, revised: 0 };
   const seen = new Set<string>();
   for (const c of candidates) {
-    const material = { ...c, sourceId, via: "fetch" as const, backfill };
+    const material = { ...c, sourceId, via: "fetch" as const,
+      backfill: backfill ?? (pmc && !c.publishedAt ? c.backfill : null) };
     // A listing that names one article twice (a featured card and its list entry, a feed repeating an
     // item) stores its first entry only; the later ones would otherwise revise it on every fetch.
     const key = identityKeyFor(material);
@@ -161,13 +172,13 @@ async function store(sourceId: string, candidates: Candidate[], backfill: string
     // failed projection must not turn the next cursor replay into a no-op.
     const res = pmc ? await sql.begin(async tx => {
       await checkProgress(tx, sourceId, pmc);
-      const result = await upsertMaterial(material, tx);
+      const result = await upsertMaterial(material, tx, { europePmc: pmc.partial ? "partial" : "complete" });
       if (result.created || result.revised || result.bibliographyChanged) {
         await publishArticleTx(tx, result.articleId);
       }
       return result;
     }) : await upsertMaterial(material);
-    if (pmc && res.bibliographyConflict) pmc.conflicts++;
+    if (pmc && (res.bibliographyConflict || c.backfill === "pmc-day-conflict")) pmc.conflicts++;
     if (res.created) totals.created++;
     if (res.revised) totals.revised++;
     // Extraction first when the source wants full text and none came with the listing, else analysis.
@@ -197,6 +208,8 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
   let found = 0;
   let pmc = false;
   let progress: PmcProgress | undefined;
+  let interrupted: Error | undefined;
+  let savedEmpty: SavedEmpty | undefined;
   let phase: PmcPhase = "配置检查";
   let ordinal = 0, latestRetry = false;
   try {
@@ -219,20 +232,40 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     else if (source.kind === "web_list") candidates = await fetchWebList(source);
     else if (pmc) {
       phase = "准备检索";
-      const result = await fetchEuropePmc(source, {
-        read: opts.europePmcRead,
-        // Release the lock before going back to the network. Every write rechecks ownership.
-        beforeLatestRetry: async () => {
-          phase = "重试前核对";
-          await sql.begin(async tx => checkProgress(tx, sourceId, {
-            runId: run!.id, cursor: source.cursor, config: source.config, enabled: source.enabled,
-          }));
-          phase = "准备检索";
-        },
-        onRequest: (n, retry) => { ordinal = n; latestRetry = retry; },
-      });
+      let recovered: Candidate[] = [];
+      try {
+        const result = await fetchEuropePmc(source, {
+          read: opts.europePmcRead,
+          // Release the lock before going back to the network. Every write rechecks ownership.
+          beforeLatestRetry: async () => {
+            phase = "重试前核对";
+            await sql.begin(async tx => checkProgress(tx, sourceId, {
+              runId: run!.id, cursor: source.cursor, config: source.config, enabled: source.enabled,
+            }));
+            phase = "准备检索";
+          },
+          onSavedEmpty: diagnostic => { savedEmpty = diagnostic; },
+          onRequest: (n, retry) => { ordinal = n; latestRetry = retry; },
+          onLatestPageIssue: n => { ordinal = n; latestRetry = n === 2; },
+          readOwners: async urls => {
+            phase = "整理候选资料";
+            return sql<{ sameSource: boolean; url: string; doi: string | null; pmid: string | null }[]>`
+              SELECT a.source_id = ${sourceId} AS "sameSource", a.url,
+                coalesce(a.bibliography->>'doi', o.fields->'researchBibliography'->>'doi') AS doi,
+                coalesce(a.bibliography->>'pmid', o.fields->'researchBibliography'->>'pmid') AS pmid
+              FROM articles a LEFT JOIN editorial_overrides o ON o.article_id = a.id
+              WHERE a.url IN ${sql(urls)}`;
+          },
+          onContinuationInterruption: rows => { recovered = rows; },
+        });
+        candidates = result.candidates; nextCursor.europePmc = result.cursor; detail = savedEmpty ? { ...result.detail, savedEmpty } : result.detail;
+      } catch (error) {
+        if (!recovered.length || firstImport || source.config.detail || source.config.itemUrlPrefixRewrite
+          || !canKeepLatestAfter(error)) throw error;
+        candidates = recovered;
+        interrupted = error;
+      }
       phase = "整理候选资料";
-      candidates = result.candidates; nextCursor.europePmc = result.cursor; detail = result.detail;
     }
     else if (source.kind === "json_list") candidates = await fetchJsonList(source);
     else {
@@ -244,7 +277,8 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
       else delete nextCursor.xBacklog;
       detail = { pages: x.pages, truncated: x.truncated, backlog: x.backlog.length, backlogPages: x.backlogPages, dropped: x.dropped };
     }
-    found = candidates.length;
+    const pageConflicts = pmc && typeof detail?.bibliographyConflicts === "number" ? detail.bibliographyConflicts : 0;
+    found = candidates.length + pageConflicts;
     candidates = candidates.filter((c) => allowed(c.url, source)).map((c) => rewriteUrl(c, source)).filter((c) => !noiseFiltered(c, source));
     if (isEuropePmcSource(source)) {
       const before = candidates.length;
@@ -307,8 +341,16 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
     }
 
     phase = "入库与排队";
-    if (pmc) progress = { runId: run!.id, cursor: source.cursor, config: source.config, enabled: source.enabled, conflicts: 0, created: 0, revised: 0 };
+    if (pmc) progress = {
+      runId: run!.id, cursor: source.cursor, config: source.config, enabled: source.enabled,
+      conflicts: pageConflicts, created: 0, revised: 0, partial: !!interrupted,
+    };
     ({ created, revised } = await store(sourceId, candidates, firstImport ? "first-import" : null, progress));
+    // Only a complete scan may move the fixed cursor or reset the backoff.
+    if (interrupted) {
+      phase = "准备检索";
+      throw interrupted;
+    }
     if (progress?.conflicts) detail = { ...detail, bibliographyConflicts: progress.conflicts };
     phase = "保存采集进度";
 
@@ -345,8 +387,13 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
         AND ${pmc ? sql`kind = 'json_list' AND enabled = ${source.enabled} AND config = ${sql.json(source.config as never)}` : sql`true`}
         AND (NOT ${pmc} OR NOT EXISTS (SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId} AND id > ${run!.id}))`;
     const conflictCount = progress?.conflicts;
+    const failedDetail = {
+      ...(savedEmpty ? { savedEmpty } : {}),
+      ...(conflictCount ? { bibliographyConflicts: conflictCount } : {}),
+      ...(interrupted ? { partialLatest: true } : {}),
+    };
     await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created},
-      detail = coalesce(${conflictCount ? sql.json({ bibliographyConflicts: conflictCount }) : null}::jsonb, detail),
+      detail = coalesce(${conflictCount || interrupted || savedEmpty ? sql.json(failedDetail) : null}::jsonb, detail),
       error = ${message} WHERE id = ${run!.id} AND status <> 'ok'`;
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
