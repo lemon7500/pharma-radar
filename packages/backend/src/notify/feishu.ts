@@ -3,6 +3,7 @@
 // Alerts and feedback never go to content groups, and content never goes to internal chats.
 // Everything outward is off unless explicitly enabled (development and parallel runs stay silent).
 import { beijingDate, beijingTime } from "@aihot/contracts/time";
+import { allowsFeedbackForwarding } from "@aihot/contracts/feedback";
 import { config, credential } from "../config.ts";
 import { sql } from "../db.ts";
 import { durableStorageConfigured, readFeedbackScreenshot } from "../operations/durable-files.ts";
@@ -11,6 +12,7 @@ import { cleanupFeedbackScreenshot } from "../operations/feedback-abuse.ts";
 const API = "https://open.feishu.cn/open-apis";
 
 export const feishuInternalEnabled = () => process.env.FEISHU_INTERNAL_ENABLED === "true";
+export const feedbackForwardingEnabled = () => allowsFeedbackForwarding() && feishuInternalEnabled();
 
 let tokenCache: { token: string; expires: number } | null = null;
 
@@ -198,7 +200,7 @@ async function screenshotFor(fb: FeedbackScreenshot): Promise<{ imageKey: string
  * the reason in forward_error, and the forwarding sweep (operations/feedback.ts) tries it again.
  */
 export async function forwardFeedbackToFeishu(id: number): Promise<"sent" | "disabled"> {
-  if (!feishuInternalEnabled()) return "disabled";
+  if (!feedbackForwardingEnabled()) return "disabled";
   const chat = credential("integrations", "FEISHU_INTERNAL_CHAT_ID");
   if (!chat) return "disabled";
   const [fb] = await sql<{ id: number; content: string; email: string | null; note: string | null; page_url: string | null; screenshot_key: string | null; screenshot_cleanup_key: string | null; screenshot_remote: boolean | null; created_at: Date }[]>`

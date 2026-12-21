@@ -1033,3 +1033,45 @@ test("a late conflict or retry cannot weaken an unfinished foreground check", as
     assert.equal(feedbackReadPolicy(mode, true).keepOnFailure, false);
   }
 });
+
+test("a late erase reply preserves a new post-erasure note and unrelated drafts", async () => {
+  const { afterFeedbackErase } = await import("../app/routes/admin/feedback.tsx");
+  const old = { original: "", value: "旧备注", erased: false };
+  const before = new Map([[31, old], [32, old]]);
+  const cleared = afterFeedbackErase(before, 31);
+  assert.deepEqual([...cleared.keys()], [32]);
+  assert.equal(before.size, 2);
+  assert.equal(afterFeedbackErase(cleared, 31), cleared);
+  const edited = new Map(cleared).set(31, { original: "", value: "新备注", erased: true });
+  assert.equal(afterFeedbackErase(edited, 31), edited);
+  assert.equal(edited.get(31)?.value, "新备注");
+});
+
+test("private feedback distinguishes attached, uploaded, sent, unavailable and erased images", async () => {
+  const { SITE } = await import("@aihot/industry/site");
+  const prefix = SITE.mcpPrefix;
+  const time = "2026-12-17T10:00:00Z";
+  const rows = ["local", "feishu", "feishu", "gone", "local", "feishu"].map((screenshot, i) => ({
+    id: i + 31, status: "new", screenshot, content: i === 4 ? "隐藏内容" : "示例", note: null, erased: i === 4,
+    created_at: time, updated_at: time, forward_error: "hidden-failure", forwarded_at: i === 2 ? time : i === 5 ? "invalid" : null,
+  }));
+  function Page() {
+    return createElement(FeedbackAdmin, { loaderData: useLoaderData() } as Parameters<typeof FeedbackAdmin>[0]);
+  }
+  const router = createMemoryRouter([{ path: "/admin/feedback", Component: Page,
+    loader: () => ({ rows, page: 1, counts: { new: rows.length }, bans: [] }) }], { initialEntries: ["/admin/feedback"] });
+  try {
+    Object.assign(SITE, { mcpPrefix: "pharma_radar" });
+    await idle(router);
+    const html = render(router);
+    assert.ok(html.includes("新反馈仅在本站后台处理"));
+    assert.ok(html.includes("/api/admin/feedback/31/screenshot"));
+    assert.equal(html.split("尚未确认消息送达").length - 1, 2);
+    assert.equal(html.split("截图已随反馈转到内部飞书群").length - 1, 1);
+    assert.ok(html.includes("这张历史截图目前无法在后台查看"));
+    assert.doesNotMatch(html, /未转发|hidden-failure|隐藏内容|35\/screenshot|未能转到飞书，已删除/);
+  } finally {
+    Object.assign(SITE, { mcpPrefix: prefix });
+    router.dispose();
+  }
+});
