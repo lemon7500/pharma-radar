@@ -1,3 +1,4 @@
+import { visibleStoryTitle } from "./story-scope.ts";
 // Item detail and Markdown export, both behind the same visibility and licence rules.
 import type { ItemDetail, SiteItemDetail, OutlineEntry, StoryRef } from "@aihot/contracts/site";
 import TurndownService from "turndown";
@@ -102,7 +103,7 @@ export async function loadItemDetail(id: string, now = new Date()): Promise<Deta
   }
 
   const related = await sql<StoryRef[]>`
-    SELECT DISTINCT st.public_id::text AS "publicId", st.title
+    SELECT DISTINCT st.public_id::text AS "publicId", ${visibleStoryTitle} AS title
     FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id
     WHERE fa.article_id = ${id} AND fa.role <> 'mention' AND st.merged_into IS NULL
     LIMIT 6`;

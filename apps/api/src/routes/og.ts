@@ -46,8 +46,8 @@ async function send(req: FastifyRequest, reply: FastifyReply, card: OgCard, maxA
   return reply.type("image/png").send((await renderOg(card)).png);
 }
 
-function notFound(reply: FastifyReply) {
-  return reply.code(404).header("Cache-Control", "public, max-age=300").type("text/plain; charset=utf-8").send("Not found");
+function notFound(reply: FastifyReply, cacheControl = "public, max-age=300") {
+  return reply.code(404).header("Cache-Control", cacheControl).type("text/plain; charset=utf-8").send("Not found");
 }
 
 const REPORT_NAMES: Record<ReportKind, string> = { daily: withSubject("日报"), weekly: withSubject("周报"), monthly: withSubject("月报") };
@@ -122,17 +122,17 @@ export function registerOg(app: FastifyInstance) {
 
   app.get("/og/stories/:file", async (req, reply) => {
     const file = (req.params as { file: string }).file;
-    if (!file.endsWith(".png")) return notFound(reply);
+    if (!file.endsWith(".png")) return notFound(reply, "private, no-store");
     const found = await resolveStory(file.slice(0, -4));
-    if (found.kind !== "found") return notFound(reply);
+    if (found.kind !== "found") return notFound(reply, "private, no-store");
     const s = await loadStoryDetail(found.storyId);
-    if (!s) return notFound(reply);
+    if (!s) return notFound(reply, "private, no-store");
     return send(req, reply, {
       kicker: s.whyHot.rank ? `热点第 ${s.whyHot.rank} · 事件` : "事件",
       title: s.title,
       subtitle: s.latest ?? s.digest,
       meta: `${s.sourceCount} 个来源 · ${s.reportCount} 篇报道`,
       accent: s.whyHot.rank ? "hot" : "teal",
-    }, 3600);
+    }, 0, "public, no-cache, must-revalidate");
   });
 }

@@ -17,8 +17,8 @@ export const REPORT_CACHE_CONTROL = "public, no-cache, must-revalidate";
 export const V1_CACHE_CONTROL = {
   items: "public, max-age=60, s-maxage=60, stale-while-revalidate=300",
   codexResets: "public, max-age=60, s-maxage=60, stale-while-revalidate=60",
-  hotTopics: "public, max-age=60, s-maxage=60, stale-while-revalidate=60",
-  storyByPublicId: "public, max-age=60, s-maxage=60, stale-while-revalidate=60",
+  hotTopics: "public, no-cache, must-revalidate",
+  storyByPublicId: "public, no-cache, must-revalidate",
   dailies: REPORT_CACHE_CONTROL,
   latestDaily: REPORT_CACHE_CONTROL,
   dailyByDate: REPORT_CACHE_CONTROL,

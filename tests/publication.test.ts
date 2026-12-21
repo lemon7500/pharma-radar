@@ -3,6 +3,7 @@
 // pages follow the site's rule, an early release keeps the selected ledger in order, a withdrawal
 // waiting behind an unreleased item leaves new snapshots at once, and snapshots answer conditional requests.
 import { MCP_TOOL_NAMES as MCP_NAMES } from "@aihot/contracts/mcp";
+import { sourcePublicationTime } from "@aihot/backend/editorial/publication-time";
 import { config } from "@aihot/backend/config";
 import { CATEGORY_LABELS } from "@aihot/contracts/taxonomy";
 import { BASIS_LABELS, DOCUMENT_TYPES, type ResearchProfile } from "@aihot/contracts/research";
@@ -20,6 +21,7 @@ import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle, republishSource } from "@aihot/backend/publication/publish";
 import { loadReport, pruneReport, reportIndexRows, reportNavigation, v1Daily } from "@aihot/backend/publication/reports";
+import { groupArticle } from "@aihot/backend/events/group";
 import { computeHotRanking } from "@aihot/backend/events/hot";
 import { latestHotRanking } from "@aihot/backend/events/hot-read";
 import { effectiveWatermark } from "@aihot/backend/publication/v1";
@@ -46,10 +48,11 @@ after(async () => {
 
 let n = 0;
 /** A selected article with full text and a summary. */
-async function article(sourceId = SOURCE): Promise<string> {
+async function article(sourceId = SOURCE, exactTime?: Date): Promise<string> {
   n += 1;
   const { articleId } = await upsertMaterial({
-    sourceId, url: `https://example.com/${T}-${n}`, title: `Test ${n}`, bodyText: BODY, bodyHtml: `<p>${BODY}</p>`, bodyStatus: "ok", via: "fetch", publishedAt: new Date(),
+    sourceId, url: `https://example.com/${T}-${n}`, title: `Test ${n}`, bodyText: BODY, bodyHtml: `<p>${BODY}</p>`, bodyStatus: "ok", via: "fetch", publishedAt: exactTime ?? new Date(),
+    ...(exactTime ? { raw: { publicationTime: sourcePublicationTime(exactTime.toISOString(), exactTime) } } : {}),
   });
   await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, reason_zh, score, selected)
             VALUES (${articleId}, 1, 'rule', 'pass', 'ai-pharma', ${`标题${n}-${T}`}, ${`SUMMARY-${n}-${T}`}, '理由', 90, true)`;
@@ -71,6 +74,62 @@ async function get(url: string, headers: Record<string, string> = {}) {
   const res = await app.inject({ method: "GET", url, headers });
   return { status: res.statusCode, body: res.body, etag: res.headers.etag as string | undefined };
 }
+
+async function callPublicationTool(name: string, args: Record<string, unknown>) {
+  const response = await app.inject({
+    method: "POST", url: "/api/mcp",
+    headers: { host: "localhost", "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-03-26" },
+    payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+  });
+  assert.equal(response.statusCode, 200);
+  const data = response.body.split(/\r?\n/).find(line => line.startsWith("data:"));
+  const { result } = JSON.parse(data ? data.slice(5) : response.body);
+  assert.ok(result && !result.isError && result.structuredContent && result.content?.[0]?.text);
+  return [JSON.stringify(result.structuredContent), String(result.content[0].text)];
+}
+
+test("MCP latest and search reflect withdrawals and restorations on the next call", async () => {
+  const control = await article();
+  const id = await article();
+  for (const item of [control, id]) await publishArticle(item, released());
+  const check = async (visible: boolean) => {
+    const latest = await callPublicationTool(MCP_NAMES.latest, { mode: "all", window: "7d", limit: 30 });
+    const search = await callPublicationTool(MCP_NAMES.search, { q: T, window: "7d", limit: 30 });
+    for (const answer of [...latest, ...search]) {
+      assert.ok(answer.includes(control));
+      assert.equal(answer.includes(id), visible);
+    }
+  };
+  await check(true);
+  await setVisibility(id, { visibility: "withdrawn", reason: "withdraw", version: 0 }, "test");
+  await check(false);
+  await setVisibility(id, { visibility: "public", reason: "restore", version: 1 }, "test");
+  await check(true);
+});
+
+test("timeline and overview revalidate an event reference even when there is no hot strip", async () => {
+  // The overview lists only six latest items. An unproved timestamp ties every
+  // selection on that day and a random article id can push this one off-page.
+  const id = await article(SOURCE, new Date());
+  const key = await storyFor(id);
+  await publishArticle(id, released());
+  const [ranking] = await sql<{ id: number }[]>`INSERT INTO hot_rankings (computed_at,rule_version,entries,published)
+    VALUES (clock_timestamp(),'no-strip-test','[]'::jsonb,true) RETURNING id`;
+  try {
+    for (const url of ["/api/site/timeline", "/api/site/research/overview"]) {
+      const res = await app.inject({ method: "GET", url });
+      assert.equal(res.statusCode, 200);
+      const body = res.json();
+      assert.equal(body.hot, null, url);
+      const items: { id: string; story?: { publicId: string } | null }[] = body.cards
+        ? body.cards.map((card: { item: unknown }) => card.item) : body.latest;
+      assert.ok(items.some(item => item.id === id && item.story?.publicId === key), url);
+      assert.match(String(res.headers["cache-control"]), /no-cache/, url);
+    }
+  } finally {
+    await sql`DELETE FROM hot_rankings WHERE id=${ranking!.id}`;
+  }
+});
 
 test("site searches and item views revalidate edits, withdrawals and restorations", async () => {
   const id = await article();
@@ -345,6 +404,14 @@ test("a withdrawn item leaves every report exit", async () => {
             VALUES ('daily', ${REPORT_KEY}, now() - interval '1 day', now(), ${sql.json(content as never)}, now(), 'manual')
             ON CONFLICT (kind, key) DO UPDATE SET content = EXCLUDED.content`;
   assert.ok((await get(`/api/v1/dailies/${REPORT_KEY}`)).body.includes(`QUOTED-${T}`), "the report quotes the item before");
+  const checkDaily = async (visible: boolean) => {
+    for (const answer of await callPublicationTool(MCP_NAMES.daily, { date: REPORT_KEY })) {
+      assert.ok(answer.includes(REPORT_KEY));
+      assert.equal(answer.includes("QUOTED-" + T), visible);
+      assert.equal(answer.includes("SUMMARY-REPRINT-" + T), visible);
+    }
+  };
+  await checkDaily(true);
   const og = await app.inject({ method: "GET", url: `/og/reports/daily/${REPORT_KEY}.png` });
   assert.equal(og.statusCode, 200);
   assert.equal(og.headers["cache-control"], "public, no-cache, must-revalidate");
@@ -368,6 +435,7 @@ test("a withdrawn item leaves every report exit", async () => {
 
   await setVisibility(id, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
   assert.deepEqual(await monthIssue(), { key: REPORT_KEY, title: null, count: 1 });
+  await checkDaily(false);
   const redacted = await conditionalImage(originalTag);
   assert.equal(redacted.statusCode, 200);
   assert.notEqual(redacted.headers.etag, originalTag);
@@ -387,6 +455,7 @@ test("a withdrawn item leaves every report exit", async () => {
     assert.ok(!res.body.includes(`LEAD-${T}`), `${url} headlines the withdrawn title`);
   }
   await setVisibility(id, { visibility: "public", reason: "test restore", version: 1 }, "test");
+  await checkDaily(true);
   const restoredImage = await conditionalImage(String(redacted.headers.etag));
   assert.equal(restoredImage.statusCode, 200);
   assert.equal(restoredImage.headers.etag, originalTag);
@@ -413,6 +482,132 @@ test("a withdrawal takes down only the stories citing it, including secondary me
   assert.equal((await get(`/api/site/stories/${unrelated}`)).status, 200);
 });
 
+test("mixed stories keep the public report but suppress text derived from a withdrawn input", async () => {
+  for (const role of ["mention", "report", "history"] as const) {
+    const live = await article(), gone = await article(), key = await storyFor(live);
+    const mark = "REMOVED-" + role + T;
+    const [story] = await sql<{ id: number }[]>`
+      UPDATE stories SET title=${mark}, summary=${mark}, latest=${mark}, digest=${mark},
+        digest_updated_at=now(), version=3 WHERE public_id=${key} RETURNING id`;
+    const sid = story!.id;
+    await sql`UPDATE facts SET title=${mark} WHERE story_id=${sid}`;
+    if (role === "history") {
+      await sql`INSERT INTO story_digests(story_id,version,digest,latest,article_ids) VALUES
+        (${sid},2,${mark},${mark},ARRAY[${gone},${live}]::text[]),
+        (${sid},3,${mark},${mark},ARRAY[${live}]::text[])`;
+    } else {
+      if (role === "report") {
+        await sql`INSERT INTO facts (public_id, story_id, title)
+          VALUES (${"extra-" + key}, ${sid}, ${mark})`;
+      }
+      await sql`INSERT INTO fact_articles (fact_id, article_id, role)
+        SELECT id, ${gone}, ${role} FROM facts WHERE story_id=${sid} ORDER BY id DESC LIMIT 1`;
+    }
+    await publishArticle(live, released());
+    await publishArticle(gone, released());
+    const endpoints = ["/api/site/stories/" + key, "/api/v1/stories/" + key];
+    const tags = new Map<string, string>();
+    const check = async (visible: boolean) => {
+      for (const path of [...endpoints, "/og/stories/" + key + ".png"]) {
+        const tag = tags.get(path);
+        const res = await app.inject({ method: "GET", url: path, headers: tag ? { "if-none-match": tag } : {} });
+        assert.equal(res.statusCode, 200);
+        assert.ok(res.headers.etag);
+        tags.set(path, String(res.headers.etag));
+        if (!path.endsWith(".png")) {
+          assert.ok(res.body.includes(live));
+          assert.equal(res.body.includes(mark), visible);
+        }
+        if (!visible) assert.match(String(res.headers["cache-control"]), /no-cache/);
+      }
+      for (const answer of await callPublicationTool(MCP_NAMES.story, { public_id: key })) {
+        assert.ok(answer.includes(live));
+        assert.equal(answer.includes(mark), visible);
+      }
+    };
+    await check(true);
+    await setVisibility(gone, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+    await check(false);
+    await setVisibility(gone, { visibility: "public", reason: "test", version: 1 }, "test");
+    await check(true);
+  }
+});
+
+test("a revoked digest input stays masked after republication, without blocking signal-only mentions", async () => {
+  const src = SOURCE + "-history";
+  const signal = SOURCE + "-signal-only";
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, site_fulltext, syndicate_fulltext, next_fetch_at) VALUES
+    (${src}, 'History', 'rss', 'T1', 'editorial', true, false, '2100-01-01'),
+    (${signal}, 'Signal', 'rss', 'T1', 'hot_signal', false, false, '2100-01-01')`;
+  const live = await article(), other = await article(src), mention = await article(signal);
+  const key = await storyFor(live);
+  const mark = "HISTORY-" + T;
+  const [s] = await sql<{ id: number }[]>`UPDATE stories SET digest=${mark}, version=2 WHERE public_id=${key} RETURNING id`;
+  await sql`INSERT INTO fact_articles(fact_id,article_id,role)
+    SELECT id,${mention},'mention' FROM facts WHERE story_id=${s!.id}`;
+  await sql`INSERT INTO story_digests(story_id,version,digest,latest,article_ids)
+    VALUES(${s!.id},2,${mark},${mark},ARRAY[${live},${other}]::text[])`;
+  for (const id of [live, other, mention]) await publishArticle(id, released());
+  const check = async (visible: boolean) => {
+    const res = await get("/api/site/stories/" + key);
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes(live));
+    assert.equal(res.body.includes(mark), visible);
+  };
+  await check(true);
+  await sql`UPDATE analyses SET title_zh='Signal update' WHERE article_id=${mention}`;
+  await publishArticle(mention, released());
+  await check(true);
+  await sql`UPDATE sources SET participation_mode='hot_signal' WHERE id=${src}`;
+  await check(false);
+  await republishSource(src);
+  await check(false);
+  // Older imported records may have no first release or selection timestamp.
+  await sql`UPDATE publications SET first_public_at=NULL, selected_ready_at=NULL WHERE article_id=${other}`;
+  await check(false);
+  await sql`UPDATE publications SET selected_ready_at=visible_after WHERE article_id=${other}`;
+  await sql`UPDATE sources SET participation_mode='editorial' WHERE id=${src}`;
+  await republishSource(src);
+  await check(true);
+});
+
+test("a repeated old citation still restricts a current signal-only mention", async () => {
+  const src = SOURCE + "-past-citation";
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, site_fulltext, syndicate_fulltext, next_fetch_at)
+    VALUES (${src}, 'Signal', 'rss', 'T1', 'hot_signal', false, false, '2100-01-01')`;
+  const live = await article(), mention = await article(src);
+  const key = await storyFor(live);
+  const mark = "REPEATED-" + T;
+  const [s] = await sql<{ id: number }[]>`UPDATE stories SET digest=${mark}, version=9 WHERE public_id=${key} RETURNING id`;
+  await sql`INSERT INTO fact_articles(fact_id,article_id,role)
+    SELECT id,${mention},'mention' FROM facts WHERE story_id=${s!.id}`;
+  // Keep this fixture outside the selected release gate when the source is restored.
+  await sql`UPDATE analyses SET selected=false WHERE article_id=${mention}`;
+  for (const id of [live, mention]) await publishArticle(id, released());
+  await sql`UPDATE publications SET first_public_at=NULL, selected_ready_at=NULL WHERE article_id=${mention}`;
+  const check = async (visible: boolean) => {
+    const res = await get("/api/site/stories/" + key);
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes(live));
+    assert.equal(res.body.includes(mark), visible);
+  };
+  await sql`INSERT INTO story_digests(story_id,version,digest,latest,article_ids)
+    SELECT ${s!.id},v,${mark},${mark},ARRAY[${live}]::text[] FROM (VALUES (2), (9)) AS versions(v)`;
+  await check(true);
+  // Only intermediate versions cite the restricted article. Version numbers may have gaps.
+  await sql`INSERT INTO story_digests(story_id,version,digest,latest,article_ids)
+    VALUES (${s!.id},3,${mark},${mark},ARRAY[${live},${mention}]::text[])`;
+  await check(false);
+  await sql`INSERT INTO story_digests(story_id,version,digest,latest,article_ids)
+    VALUES (${s!.id},7,${mark},${mark},ARRAY[${live},${mention}]::text[])`;
+  await check(false);
+  await sql`UPDATE sources SET participation_mode='editorial' WHERE id=${src}`;
+  await republishSource(src);
+  const [gate] = await sql`SELECT count(*)::int AS waiting FROM selected_ledger WHERE article_id=${mention} AND visible_at > now()`;
+  assert.equal(gate!.waiting, 0);
+  await check(true);
+});
+
 test("a withdrawn item leaves the hot board and the hot APIs at once, not at the next ranking", async () => {
   const [story] = await sql<{ id: number }[]>`
     INSERT INTO stories (public_id, title, first_report_at, latest_at) VALUES (${randomUUID()}, ${`HOT-${T}`}, now() - interval '2 hours', now()) RETURNING id`;
@@ -427,9 +622,16 @@ test("a withdrawn item leaves the hot board and the hot APIs at once, not at the
   const rep = (await latestHotRanking())!.entries.find((e) => e.storyId === story!.id)?.representativeItemId;
   assert.ok(rep, "the story is on the board with a representative item");
   const exits = ["/api/v1/hot-topics", "/api/site/hot"];
+  const checkHot = async (visible: boolean) => {
+    for (const answer of await callPublicationTool(MCP_NAMES.hot, {})) {
+      assert.equal(answer.includes(rep!), visible);
+    }
+  };
+  await checkHot(true);
   for (const url of exits) assert.ok((await get(url)).body.includes(rep!), `${url} shows the item before`);
 
   await setVisibility(rep!, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  await checkHot(false);
   for (const url of exits) assert.ok(!(await get(url)).body.includes(rep!), `${url} still shows the withdrawn item`);
 });
 
@@ -1326,4 +1528,101 @@ test("sync: re-entry behind a gate never reinstates old text", async () => {
   } finally {
     await sql`UPDATE selected_ledger SET visible_at = now() WHERE article_id = ${gate} AND visible_at > now()`;
   }
+});
+
+test("a corrected and re-opened citation does not restore an obsolete digest", async () => {
+  const live = await article(), changed = await article(), key = await storyFor(live);
+  const mark = "Old citation " + T;
+  await sql`UPDATE analyses SET title_zh=${mark} WHERE article_id=${changed}`;
+  await publishArticle(live, released());
+  await publishArticle(changed, released());
+  const [story] = await sql<{ id: number }[]>`UPDATE stories SET title=${mark},summary=${mark},digest=${mark},
+    latest=${mark},digest_updated_at=now(),version=3 WHERE public_id=${key} RETURNING id`;
+  await sql`INSERT INTO story_digests(story_id,version,digest,latest,article_ids) VALUES
+    (${story!.id},2,${mark},${mark},ARRAY[${live},${changed}]::text[]),
+    (${story!.id},3,${mark},${mark},ARRAY[${live}]::text[])`;
+  const check = async (expected: boolean) => {
+    const seen = [];
+    for (const path of ["/api/site/stories/", "/api/v1/stories/"]) {
+      const r = await get(path + key);
+      assert.equal(r.status, 200);
+      assert.ok(r.body.includes(live));
+      seen.push(r.body.includes(mark));
+    }
+    for (const answer of await callPublicationTool(MCP_NAMES.story, { public_id: key })) seen.push(answer.includes(mark));
+    assert.deepEqual(seen, seen.map(() => expected));
+  };
+  await check(true);
+  await setVisibility(changed, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+  await check(false);
+  await sql`UPDATE analyses SET title_zh='Corrected study' WHERE article_id=${changed}`;
+  await setVisibility(changed, { visibility: "public", reason: "test", version: 1 }, "test");
+  const [paper] = await sql`SELECT title FROM publications WHERE article_id=${changed}`;
+  assert.equal(paper!.title, "Corrected study");
+  await check(false);
+});
+
+test("a change follows a moved fact and its original story, without tainting a new story", async () => {
+  const changed = await article(), first = await storyFor(changed), left = await article(), other = await article();
+  const second = await storyFor(other);
+  await publishArticle(changed, released());
+  await publishArticle(other, released());
+  const [fact] = await sql`SELECT fact_id FROM fact_articles WHERE article_id=${changed}`;
+  const [origin] = await sql`SELECT id FROM stories WHERE public_id=${first}`;
+  const [destination] = await sql`SELECT id FROM stories WHERE public_id=${second}`;
+  const old = "Old text " + T;
+  await sql`UPDATE stories SET digest=${old} WHERE id IN (${origin!.id},${destination!.id})`;
+  const read = (key: string) => get("/api/site/stories/" + key);
+  assert.ok((await read(first)).body.includes(old));
+  await sql`UPDATE analyses SET summary_zh='Corrected account' WHERE article_id=${changed}`;
+  await publishArticle(changed, released());
+  assert.ok(!(await read(first)).body.includes(old));
+  assert.ok((await read(second)).body.includes(old));
+  await sql`UPDATE facts SET story_id=${destination!.id} WHERE id=${fact!.fact_id}`;
+  await sql`INSERT INTO facts(public_id,story_id,title) VALUES (${randomUUID()},${origin!.id},'New fact')`;
+  await sql`INSERT INTO fact_articles(fact_id,article_id,role)
+    SELECT id,${left},'report' FROM facts WHERE story_id=${origin!.id}`;
+  await publishArticle(left, released());
+  for (const key of [first, second]) {
+    const r = await read(key);
+    assert.equal(r.status, 200);
+    assert.ok(!r.body.includes(old));
+  }
+  const clean = await storyFor(await article());
+  const [fresh] = await sql`UPDATE stories SET digest='New version' WHERE public_id=${clean} RETURNING id`;
+  await sql`INSERT INTO story_digests(story_id,version,digest,article_ids)
+    VALUES (${fresh!.id},2,'New version',ARRAY[${changed}]::text[])`;
+  const [member] = await sql`SELECT fa.article_id FROM fact_articles fa JOIN facts f ON f.id=fa.fact_id WHERE f.story_id=${fresh!.id}`;
+  await publishArticle(member!.article_id, released());
+  assert.ok((await read(clean)).body.includes("New version"));
+});
+
+test("a corrected heading wins over a stale model frame during grouping", async () => {
+  const changed = await article();
+  await sql`UPDATE analyses SET title_zh='冷杉果穗针叶', summary_zh='雨林海拔垂直分布', output='{"fact":{"title":"Old heading"}}' WHERE article_id=${changed}`;
+  await publishArticle(changed, released());
+  const title = "Updated heading " + T;
+  await overrideFields(changed, { fields: { title }, reason: "correction", version: 0 }, "test");
+  const result = await groupArticle(changed);
+  assert.equal(result.verdict, "new-story");
+  const [row] = await sql`SELECT f.title, s.title AS story FROM facts f JOIN stories s ON s.id=f.story_id WHERE f.id=${result.factId!}`;
+  assert.equal(row!.title, title);
+  assert.equal(row!.story, title);
+});
+
+test("first analysis after intake preserves the original fact and its date", async () => {
+  const { articleId: id } = await upsertMaterial({
+    sourceId: SOURCE, url: "https://example.com/frame-" + T, title: "珊瑚繁殖", bodyText: BODY,
+    bodyStatus: "ok", via: "fetch", publishedAt: new Date(),
+  });
+  await publishArticle(id, released());
+  const fact = { title: "潮汐漂移", subject: "海岛", action: "扩张", object: "鱼群", occurredAt: "2026-01-20" };
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, relevance, category, title_zh, summary_zh, score, selected, output)
+    VALUES (${id},1,'rule','pass','ai-pharma','洋流周期性','群落生态多样性',75,false,${sql.json({ fact })})`;
+  await publishArticle(id, released());
+  const result = await groupArticle(id);
+  assert.equal(result.verdict, "new-story");
+  const [row] = await sql`SELECT title,subject,action,object,occurred_at FROM facts WHERE id=${result.factId!}`;
+  assert.ok(row!.occurred_at);
+  assert.deepEqual([row!.title,row!.subject,row!.action,row!.object], [fact.title,fact.subject,fact.action,fact.object]);
 });

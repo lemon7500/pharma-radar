@@ -66,6 +66,7 @@ interface OverrideRow {
 }
 
 interface PublicationRow {
+  analysis_id: number | null;
   index_only: boolean;
   first_public_at: Date | null;
   first_public_tracking: boolean;
@@ -290,6 +291,28 @@ export async function publishArticleTx(tx: Tx, articleId: string, options: Publi
         story_id: previous.story_id, fact_id: previous.fact_id, indexable: previous.indexable, research: previous.research, index_only: previous.index_only,
       });
   const revision = previous ? previous.revision + (changed ? 1 : 0) : 1;
+
+  // An unchanged visibility restore may resume an existing digest. A content
+  // correction must not restore cached text. Keep no article text in this audit.
+  if (previous && (previous.eligible || previous.first_public_at || previous.selected_ready_at
+    || previous.analysis_id != null) && (previous.title !== next.title || previous.summary !== next.summary)) {
+    const wasPublic = previous.eligible || !!previous.first_public_at || !!previous.selected_ready_at;
+    const sameAnalysis = analysis && previous.analysis_id === analysis.id ? analysis.id : null;
+    await tx`
+      WITH linked AS (
+        SELECT fact.id, fact.story_id FROM fact_articles member
+        JOIN facts fact ON fact.id = member.fact_id WHERE member.article_id = ${articleId}
+          AND (${wasPublic} OR member.role IN ('primary', 'report'))
+      ), affected AS (
+        SELECT 'publication-text:' || ${articleId}::text AS subject
+        UNION SELECT 'publication-frame:' || ${articleId}::text || ':' || ${sameAnalysis}::bigint
+          WHERE ${sameAnalysis}::bigint IS NOT NULL
+        UNION SELECT 'story-text:' || story_id FROM linked WHERE story_id IS NOT NULL
+        UNION SELECT 'fact-text:' || id FROM linked
+      )
+      INSERT INTO audit_log (actor, action, subject, created_at)
+      SELECT 'system', 'publication.text-changed', subject, clock_timestamp() FROM affected`;
+  }
 
   // Never manufacture a first-public time for legacy already-public rows.
   const tracking = previous?.first_public_tracking ?? true;
