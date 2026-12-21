@@ -24,6 +24,26 @@ export function normalizeBibliography(value: unknown): Bibliography {
     publicationTypes: strings(v.publicationTypes, 10), isPreprint: typeof v.isPreprint === "boolean" ? v.isPreprint : null,
   };
 }
+/** MED can repeat a normalized print date as firstPublicationDate. When
+ * the issue itself only supplies a month, that repetition is not independent
+ * evidence for day one. Do not substitute indexing or deposit timestamps. */
+export function hasOnlyPmcIssueMonth(item: unknown): boolean {
+  const v = record(item), j = record(v.journalInfo);
+  if (v.source !== "MED") return false;
+  if (typeof v.firstPublicationDate !== "string" || typeof j.printPublicationDate !== "string" ||
+      typeof j.dateOfPublication !== "string") return false;
+  const first = v.firstPublicationDate.trim();
+  const match = /^(\d{4})-(0[1-9]|1[0-2])-01$/.exec(first);
+  if (!match || first !== j.printPublicationDate.trim()) return false;
+  // Only independent support for this exact calendar day resolves an issue placeholder.
+  if (typeof v.electronicPublicationDate === "string" && first === v.electronicPublicationDate.trim()) return false;
+  const [, year, month] = match;
+  const label = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ")[Number(month) - 1];
+  return j.dateOfPublication.trim().toLowerCase() === year + " " + label
+    && (j.yearOfPublication == null || j.yearOfPublication === year || j.yearOfPublication === Number(year))
+    && (j.monthOfPublication == null || j.monthOfPublication === Number(month)
+      || j.monthOfPublication === month || j.monthOfPublication === String(Number(month)));
+}
 /** The source's own bibliographic record only; never read identifiers from references. */
 export function europePmcBibliography(item: unknown): Bibliography {
   const v = record(item);
@@ -36,7 +56,7 @@ export function europePmcBibliography(item: unknown): Bibliography {
       return firstName && lastName ? firstName + " " + lastName : string(author.collectiveName, 200) || string(author.fullName, 200);
     }) : string(v.authorString)?.split(/,\s*/) ?? [],
     journal: record(record(v.journalInfo).journal).title,
-    publishedDate: v.firstPublicationDate,
+    publishedDate: hasOnlyPmcIssueMonth(v) ? null : v.firstPublicationDate,
     publicationTypes: types,
     isPreprint: /PPR/.test(String(v.source)) || types.some(t => /preprint/i.test(t)),
   });

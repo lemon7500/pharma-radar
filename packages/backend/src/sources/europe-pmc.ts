@@ -1,10 +1,17 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
 import { initialHeaderTimeout } from "../lib/http-fetch.ts";
 import { fetchJsonData, jsonListCandidates } from "./json-list.ts";
 import { materialBasis } from "../research/profile.ts";
 
-interface Window { from: string; to: string; query: string; cursor: string; read: number; hitCount: number; recentCursorHashes?: string[]; }
+interface Window {
+  from: string; to: string; query: string; cursor: string; read: number; hitCount: number;
+  recentCursorHashes?: string[];
+  // Only positions observed by a supporting reader. A v1 rollback can leave gaps.
+  recentRecordHashes?: string[];
+}
+const recordLimit = 45; // Three pages. Never infer coverage of the full result set.
 const cursorHash = (cursor: string) => createHash("sha256").update(cursor).digest("hex");
 export interface EuropePmcCursor { version: 1; queryKey: string; windows: Window[]; queuedThrough: string; }
 const day = (time: number) => new Date(time).toISOString().slice(0, 10);
@@ -16,13 +23,16 @@ export function europePmcQuery(url: string, from: string, to: string): string {
   return `${query.replace(/\s*sort_date:[yn]\b/gi, "").replace(/FIRST_PDATE:\[[^\]]+\]/gi, `FIRST_PDATE:[${from} TO ${to}]`)} sort_date:y`;
 }
 
+function validHashes(values: unknown, limit: number): boolean {
+  return Array.isArray(values) && values.length <= limit && new Set(values).size === values.length
+    && Array.from(values).every(h => typeof h === "string" && /^[a-f0-9]{64}$/.test(h));
+}
+
 // Older v1 windows may have no history. If present it contains only digests
 // of the previous positions in this window, never its current position.
 function validPosition(w: Window): boolean {
-  const { recentCursorHashes: history = [] } = w;
-  if (!Array.isArray(history) || history.length > 8
-    || !history.every(h => typeof h === "string" && /^[a-f0-9]{64}$/.test(h))
-    || new Set(history).size !== history.length) return false;
+  const { recentCursorHashes: history = [], recentRecordHashes: records = [] } = w;
+  if (!validHashes(history, 8) || !validHashes(records, Math.min(recordLimit, w.read))) return false;
   if (w.cursor === "*") return w.read === 0 && w.hitCount === 0 && history.length === 0;
   return w.read > 0 && w.hitCount > 0 && !history.includes(cursorHash(w.cursor));
 }
@@ -64,10 +74,119 @@ function pageUrl(source: SourceRow, query: string, cursor: string): string {
   return url.toString();
 }
 
+interface StoredRecord { sameSource: boolean; url: string; doi: string | null; pmid: string | null; }
+type ReadOwners = (urls: string[]) => Promise<StoredRecord[]>;
+
+/** A MED entry and its PMC mirror can share a DOI. The write path correctly
+ * ignores another URL, so dropping the owner's row here would lose updates.
+ * Select an intact owner row only for an unambiguous pair. Never copy fields
+ * across URLs or change first-import policy. The locked write rechecks identity. */
+async function preferStoredRecords(
+  unique: Map<string, Candidate>, byUrl: Map<string, Candidate[]>, owners: Map<string, Set<string>>,
+  readOwners: ReadOwners,
+) {
+  const pairs = new Map<string, Candidate[]>();
+  for (const [doi, urls] of owners) {
+    if (urls.size !== 2) continue;
+    const rows = [...urls].flatMap(url => byUrl.get(url)!);
+    const first = rows[0]!;
+    const pmid = first.bibliography?.pmid;
+    if (!pmid || !/^[1-9]\d{0,11}$/.test(pmid) || !urls.has("https://europepmc.org/article/MED/" + pmid)
+      || ![...urls].some(url => /^https:\/\/europepmc\.org\/article\/PMC\/PMC[1-9]\d*$/.test(url))) continue;
+    if (!first.title || rows.some(r => r.title !== first.title || r.bibliography?.doi !== doi
+      || r.bibliography.pmid !== pmid)) continue;
+    pairs.set(doi, rows);
+  }
+  if (!pairs.size) return;
+  const stored = await readOwners([...pairs.keys()].flatMap(doi => [...owners.get(doi)!]));
+  for (const [doi, rows] of pairs) {
+    const matches = stored.filter(r => owners.get(doi)!.has(r.url));
+    // Another source may already own the second URL under a different DOI.
+    // Leave the normal conflict checks in control of any ambiguous pair.
+    if (matches.length !== 1 || !matches[0]!.sameSource) continue;
+    const match = matches[0]!;
+    if (match.doi !== doi || match.pmid !== rows[0]!.bibliography!.pmid) continue;
+    const own = rows.filter(r => r.url === match.url);
+    // Publication types may differ on the mirror. Only use the owner's own
+    // record, and keep any preprint warning from repeats of that exact URL.
+    const record = own.find(r => materialBasis(r) === "abstract") ?? own[0]!;
+    unique.set(doi, own.some(r => r.bibliography?.isPreprint)
+      ? { ...record, bibliography: { ...record.bibliography!, isPreprint: true } } : record);
+  }
+}
+
+// Inspect all rows before DOI de-duplication. A sparse repeat may connect two
+// contradictory records. Quarantine only that connected group, in either order.
+// Each scan is bounded to three pages of fifteen records.
+const medNumber = (url: string) => /^https:\/\/europepmc\.org\/article\/MED\/([1-9]\d{0,11})$/.exec(url)?.[1];
+
+function partitionIdentities(rows: Candidate[], invalid: Set<Candidate>) {
+  const byKey = new Map<string, Candidate[]>();
+  const keys = (row: Candidate) => {
+    const b = row.bibliography;
+    const ids = ["url:" + row.url];
+    if (b?.doi) ids.push("doi:" + b.doi);
+    const link = medNumber(row.url);
+    if (link) ids.push("pmid:" + link);
+    if (b?.pmid && b.pmid !== link) ids.push("pmid:" + b.pmid);
+    return ids;
+  };
+  for (const row of rows) {
+    for (const key of keys(row)) {
+      const group = byKey.get(key) ?? [];
+      group.push(row);
+      byKey.set(key, group);
+    }
+  }
+  const seen = new Set<Candidate>(), rejected = new Set<Candidate>();
+  for (const row of rows) {
+    if (seen.has(row)) continue;
+    const group = new Set([row]);
+    const dois = new Set<string>(), pmids = new Set<string>();
+    let inconsistent = false;
+    for (const member of group) {
+      seen.add(member);
+      const b = member.bibliography;
+      if (invalid.has(member)) inconsistent = true;
+      if (b?.doi) dois.add(b.doi);
+      const link = medNumber(member.url);
+      if (link) pmids.add(link);
+      if (b?.pmid) pmids.add(b.pmid);
+      for (const key of keys(member)) {
+        for (const other of byKey.get(key) ?? []) group.add(other);
+        byKey.delete(key);
+      }
+    }
+    if (inconsistent || dois.size > 1 || pmids.size > 1) {
+      for (const member of group) rejected.add(member);
+    }
+  }
+  return {
+    accepted: rows.filter(row => !rejected.has(row)),
+    conflicts: new Set([...rejected].map(row => row.bibliography?.doi ?? row.url)).size,
+  };
+}
+
 /** The newest page and a fixed window can overlap. Fill gaps only within
  * one unambiguous Europe PMC record. Check the entire group before filling
  * anything: a sparse row must not bridge two conflicting identifiers. */
-function consolidatePages(candidates: Candidate[]): Candidate[] {
+// A literal print day can resolve an overlap within this response. It
+// cannot promote a previously held paper into the electronic priority path.
+function explicitPrintDay(row: Candidate, info: unknown): boolean {
+  const date = row.bibliography?.publishedDate;
+  if (!date || !date.endsWith("-01") || !info || typeof info !== "object") return false;
+  const j = info as Record<string, unknown>;
+  const [year, month] = date.split("-");
+  const label = "jan feb mar apr may jun jul aug sep oct nov dec".split(" ")[Number(month) - 1];
+  const printed = typeof j.dateOfPublication === "string" ? j.dateOfPublication.trim().toLowerCase() : "";
+  return !!label && j.printPublicationDate === date
+    && (printed === year + " " + label + " 1" || printed === year + " " + label + " 01")
+    && (j.yearOfPublication == null || j.yearOfPublication === year || j.yearOfPublication === Number(year))
+    && (j.monthOfPublication == null || j.monthOfPublication === Number(month)
+      || j.monthOfPublication === month || j.monthOfPublication === String(Number(month)));
+}
+
+async function consolidatePages(candidates: Candidate[], printed: Set<Candidate>, readOwners?: ReadOwners): Promise<Candidate[]> {
   const byUrl = new Map<string, Candidate[]>();
   const owners = new Map<string, Set<string>>();
   for (const row of candidates) {
@@ -86,22 +205,47 @@ function consolidatePages(candidates: Candidate[]): Candidate[] {
     if (rows.length < 2) continue;
     const record = /^https:\/\/europepmc\.org\/article\/(?:MED\/([1-9]\d{0,11})|PMC\/PMC[1-9]\d*|PPR\/PPR[1-9]\d*)$/.exec(url);
     if (!record) continue;
-    const first = rows[0];
-    if (!first.title || rows.some(r => r.title !== first.title || !r.bibliography)) continue;
+    if (rows.some(r => !r.bibliography)) continue;
     const bibs = rows.map(r => r.bibliography!);
     if (record[1] && bibs.some(b => b.pmid !== record[1])) continue;
     const doi = bibs.find(b => b.doi)?.doi ?? null;
     const pmid = bibs.find(b => b.pmid)?.pmid ?? null;
-    if (doi && owners.get(doi)!.size > 1) continue;
     if (bibs.some(b => (b.doi && b.doi !== doi) || (b.pmid && b.pmid !== pmid))) continue;
+    // Each row belongs to this fetch. Clear disputed MED dates before selecting
+    // an owner, even if different titles or a mirror prevent merging fields.
+    if (record[1] && new Set(bibs.map(b => b.publishedDate).filter(Boolean)).size > 1) {
+      for (const r of rows) {
+        delete r.confirmedPmcDay;
+        r.publishedAt = null;
+        r.bibliography = { ...r.bibliography!, publishedDate: null };
+        r.raw = { ...r.raw as object, publicationTime: null, pmcDayConflict: true };
+        r.backfill = "pmc-day-conflict";
+      }
+    } else if (record[1] && rows.some(r => r.backfill === "pmc-issue-month")) {
+      // A duplicate without the journal label cannot corroborate day 01.
+      // Keep an independently confirmed electronic day, in either page order.
+      for (const r of rows) {
+        if (r.confirmedPmcDay || printed.has(r) || (r.bibliography!.publishedDate && !r.bibliography!.publishedDate.endsWith("-01"))) continue;
+        r.publishedAt = null;
+        r.bibliography = { ...r.bibliography!, publishedDate: null };
+        r.raw = { ...r.raw as object, publicationTime: null, pmcIssueMonth: true };
+        r.backfill = "pmc-issue-month";
+      }
+    }
+    const first = rows[0];
+    if (!first.title || rows.some(r => r.title !== first.title)) continue;
+    if (doi && owners.get(doi)!.size > 1) continue;
     // Never splice two abstracts or combine a date with another row's precision.
-    // For competing nonempty values prefer the newest page, read first.
-    const dated = rows.find(r => r.publishedAt) ?? rows.find(r => r.bibliography!.publishedDate) ?? first;
+    const dated = rows.find(r => r.confirmedPmcDay && r.publishedAt)
+      ?? rows.find(r => r.publishedAt) ?? rows.find(r => r.bibliography!.publishedDate)
+      ?? rows.find(r => r.backfill === "pmc-issue-month") ?? first;
     const material = rows.find(r => materialBasis(r) === "abstract")
       ?? rows.find(r => r.bodyText?.trim() || r.excerpt?.trim()) ?? first;
     const authored = rows.find(r => r.bibliography!.authors.length) ?? first;
+    const { backfill: _firstBackfill, confirmedPmcDay: _firstConfirmation, ...base } = first;
     resolved.set(url, {
-      ...first,
+      ...base, ...(dated.backfill ? { backfill: dated.backfill } : {}),
+      ...(dated.confirmedPmcDay ? { confirmedPmcDay: true } : {}),
       publishedAt: dated.publishedAt, raw: dated.raw,
       bodyText: material.bodyText, bodyStatus: material.bodyStatus, excerpt: material.excerpt,
       author: authored.author,
@@ -119,7 +263,86 @@ function consolidatePages(candidates: Candidate[]): Candidate[] {
     const record = resolved.get(row.url) ?? row;
     unique.set(record.bibliography?.doi ?? record.url, record);
   }
+  if (readOwners) await preferStoredRecords(unique, byUrl, owners, readOwners);
   return [...unique.values()];
+}
+
+// Keep the newest page's own dated MED abstract, never a merged row. A
+// different date query may confirm it once, without changing any field.
+function standaloneLatest(rows: Candidate[], count: number, now: number, overlap?: { from: string; to: string }): Candidate[] {
+  return rows.slice(0, count).filter((row, i) => {
+    const b = row.bibliography;
+    if (!b?.doi || !b.pmid || !/^[1-9]\d{0,11}$/.test(b.pmid) || b.isPreprint
+      || row.url !== "https://europepmc.org/article/MED/" + b.pmid
+      || !row.title.trim() || !row.publishedAt || !b.publishedDate
+      || !(row.publishedAt.getTime() <= now) || row.publishedAt.toISOString().slice(0, 10) !== b.publishedDate
+      || !row.bodyText || materialBasis(row) !== "abstract") return false;
+    const matches = rows.filter((other, j) => j !== i && (other.url === row.url
+      || other.bibliography?.doi === b.doi || other.bibliography?.pmid === b.pmid));
+    if (!matches.length) return true;
+    return !!overlap && matches.length === 1 && rows.indexOf(matches[0]) >= count
+      && overlap.from <= b.publishedDate && b.publishedDate <= overlap.to
+      && isDeepStrictEqual(row, matches[0]);
+  });
+}
+
+// Keep only bounded diagnostics. Never persist the request, an identifier or the response.
+export type SavedEmpty = {
+  total: "decreased" | "unchanged" | "increased";
+  echo: "matched" | "incomplete";
+  token: "absent" | "present";
+  eligibleLatest: number | null;
+  replay: "none" | "requested" | "empty-again" | "rows";
+};
+
+function inspectPage(data: Record<string, any>, query: string, cursor: string) {
+  if (!Array.isArray(data?.resultList?.result)) throw new FetchError("Europe PMC missing result list");
+  // If Europe PMC echoes the requested position or search, both must match.
+  // All first pages share the same cursor across different date windows.
+  const echo = data.request;
+  if (echo != null && ((Object.hasOwn(echo, "cursorMark") && echo.cursorMark !== cursor)
+    || (Object.hasOwn(echo, "queryString") && echo.queryString !== query))) {
+    throw new FetchError("Europe PMC response cursor mismatch");
+  }
+  const rawHits = data.hitCount;
+  const hitCount = typeof rawHits === "string" && /^\d+$/.test(rawHits) ? Number(rawHits) : rawHits;
+  const count = data.resultList.result.length;
+  if (!Number.isSafeInteger(hitCount) || hitCount < count || count > 15) throw new FetchError("Europe PMC invalid hit count");
+  const token = data.nextCursorMark;
+  const next = typeof token === "string" && token.trim() && token !== cursor && token !== "*" ? token : null;
+  const exact = echo?.cursorMark === cursor && echo?.queryString === query
+    && echo?.pageSize === 15 && echo?.resultType === "core";
+  return { count, hitCount, token, next, exact };
+}
+
+// The same saved position must still cover the original window. A response
+// to this extra read cannot silently shrink, expand or close a pending scan.
+function validateRecoveredPage(data: Record<string, any>, page: ReturnType<typeof inspectPage>, prior: Window) {
+  const end = prior.read + page.count;
+  if (page.hitCount !== prior.hitCount || end > prior.hitCount) throw new FetchError("Europe PMC invalid hit count");
+  if (end < prior.hitCount ? !page.next || page.next.trim() !== page.next : page.token != null) throw new FetchError("Europe PMC invalid replay cursor");
+  const ids = new Set<string>();
+  for (const row of data.resultList.result) {
+    if (!validDay(row?.firstPublicationDate) || row.firstPublicationDate < prior.from || row.firstPublicationDate > prior.to
+      || typeof row.source !== "string" || !/^[A-Z]+$/.test(row.source)
+      || typeof row.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(row.id)
+      || (row.source === "MED" && (!/^[1-9]\d{0,11}$/.test(row.id) || (row.pmid != null && row.pmid !== row.id)))) {
+      throw new FetchError("Europe PMC invalid replay records");
+    }
+    ids.add(row.source + "/" + row.id);
+  }
+  if (ids.size !== page.count) throw new FetchError("Europe PMC invalid replay records");
+}
+
+// Only a validated saved-window interruption can produce this failure.
+class EmptySavedContinuation extends FetchError {}
+
+// A saved-window outage may outlast a paper's stay on the newest page.
+// The response status must come from the HTTP adapter, never from error text.
+export function canKeepLatestAfter(error: unknown): error is Error {
+  if (error instanceof EmptySavedContinuation) return true;
+  if (error instanceof FetchError) return error.status === 503;
+  return error instanceof Error && error.name === "TimeoutError";
 }
 
 /** Three requests at most: newest page first, then saved fixed-date windows. The caller
@@ -128,9 +351,15 @@ function consolidatePages(candidates: Candidate[]): Candidate[] {
  */
 export async function fetchEuropePmc(source: SourceRow, options: {
   now?: number; read?: (url: string) => Promise<Record<string, any>>;
+  /** Validate ownership before either a header retry or a saved-position recheck. */
   beforeLatestRetry?: () => Promise<void>;
+  onSavedEmpty?: (detail: SavedEmpty) => void;
   /** One-based request ordinal for this run, never the cursor or the URL. */
   onRequest?: (ordinal: number, latestRetry: boolean) => void;
+  onLatestPageIssue?: (ordinal: number) => void;
+  readOwners?: ReadOwners;
+  /** Strictly additive recovery. No cursor or raw response crosses this boundary. */
+  onContinuationInterruption?: (rows: Candidate[]) => void;
 } = {}): Promise<{ candidates: Candidate[]; cursor: EuropePmcCursor; detail: Record<string, unknown> }> {
   const now = options.now ?? Date.now(), today = day(now), from = day(now - 7 * 86_400_000);
   const queryKey = europePmcQuery(String(source.config.url), "DATE_FROM", "DATE_TO");
@@ -176,21 +405,136 @@ export async function fetchEuropePmc(source: SourceRow, options: {
       return read(url);
     }
   };
-  let pages = 0, seen = 0;
+  let pages = 0, seen = 0, latestCount = 0;
+  const confirmedLatest = new Set<Candidate>();
+  const printed = new Set<Candidate>();
+  const invalidIdentifiers = new Set<Candidate>();
+  let latestHasUnread = false, latestEcho = false;
+  let secondWindow: Window | undefined;
   const candidates: Candidate[] = [];
   const fetchPage = async (query: string, cursor: string, alreadyRead = 0) => {
     const url = pageUrl(source, query, cursor);
-    const data = await readPage(url); pages++;
-    if (!Array.isArray(data?.resultList?.result)) throw new FetchError("Europe PMC missing result list");
+    let data: Awaited<ReturnType<typeof read>>;
+    try {
+      data = await readPage(url);
+    } catch (error) {
+      // A completed scan leaves no pending window. Its next scan can still
+      // fail after the first page. Only trust a real continuation of that
+      // same latest query, without a gap in the saved coverage.
+      const active = state.windows[0];
+      const freshContinuation = latestHasUnread && resume && !saved.windows.length && saved.queuedThrough >= from
+        && saved.queuedThrough <= today && query === latestQuery && cursor !== "*"
+        && active && alreadyRead > 0 && alreadyRead < active.hitCount;
+      if (latestCount && resume && (saved.windows.length || freshContinuation) && canKeepLatestAfter(error)) {
+        // Only a third request continuing the same, still-unread second
+        // window can corroborate the first page. Repeats within one query,
+        // an exhausted window or an unrelated next request remain ambiguous.
+        const overlap = pages === 2 && active && active === secondWindow && query !== latestQuery
+          && cursor !== "*" && alreadyRead > 0 && alreadyRead < active.hitCount
+          ? { from: active.from > from ? active.from : from, to: active.to < today ? active.to : today }
+          : undefined;
+        const safe = new Set(partitionIdentities(candidates, invalidIdentifiers).accepted);
+        options.onContinuationInterruption?.(standaloneLatest(candidates, latestCount, now, overlap).filter(row => safe.has(row)));
+      }
+      throw error;
+    }
+    pages++;
+    if (pages === 2) secondWindow = state.windows[0];
+    let page = inspectPage(data, query, cursor);
+    if (pages === 1) latestEcho = page.exact && (page.token == null || (!!page.next && page.next.trim() === page.next));
+    const prior: Window | undefined = resume ? saved.windows[0] : undefined;
+    let recoveredPage = false;
+    const canonical = canReplayLatest(source);
+    // An empty reply reporting fewer records cannot establish coverage of
+    // an outstanding position, even if the new total is at or below "read".
+    const active = state.windows[0];
+    if (canonical && pages > 1 && !page.count && active && active.read < active.hitCount
+      && cursor !== "*" && page.hitCount < active.hitCount) {
+      options.onSavedEmpty?.({ total: "decreased", echo: latestEcho && page.exact ? "matched" : "incomplete",
+        token: page.token == null ? "absent" : "present", eligibleLatest: null, replay: "none" });
+      throw new FetchError("Europe PMC empty after total decrease");
+    }
+    if (pages === 2 && prior && cursor !== "*" && query !== latestQuery
+      && query === prior.query && cursor === prior.cursor && alreadyRead === prior.read
+      && alreadyRead > 0 && alreadyRead < prior.hitCount && !page.count && alreadyRead < page.hitCount) {
+      const accepted = new Set(partitionIdentities(candidates, invalidIdentifiers).accepted);
+      const rows = standaloneLatest(candidates, latestCount, now).filter(row => {
+        const date = row.bibliography?.publishedDate;
+        return accepted.has(row) && confirmedLatest.has(row) && date && date >= from && date <= today && date > saved.queuedThrough;
+      });
+      const diagnostic: SavedEmpty = {
+        total: page.hitCount === prior.hitCount ? "unchanged" : page.hitCount > prior.hitCount ? "increased" : "decreased",
+        echo: latestEcho && page.exact ? "matched" : "incomplete", token: page.token == null ? "absent" : "present",
+        eligibleLatest: rows.length, replay: "none",
+      };
+      if (canonical) options.onSavedEmpty?.(diagnostic);
+      let independent = page.token == null && page.hitCount === prior.hitCount && (!canonical || diagnostic.echo === "matched");
+      if (requests === 2 && canonical && source.cursor?.initializedAt && !source.config.detail && !source.config.itemUrlPrefixRewrite
+        && source.config.itemsPath === "resultList.result" && source.config.publishedAtPath === "firstPublicationDate"
+        && source.config.urlTemplate === "https://europepmc.org/article/{source}/{id}"
+        && diagnostic.echo === "matched" && page.token == null && page.hitCount >= prior.hitCount) {
+        // Recheck ownership without holding a DB lock across the third request.
+        // Do not enter the ordinary outage path if this confirmation fails.
+        await options.beforeLatestRetry?.();
+        options.onSavedEmpty?.({ ...diagnostic, replay: "requested" });
+        const firstTotal = page.hitCount;
+        data = await readPage(url);
+        page = inspectPage(data, query, cursor);
+        if (!page.exact) throw new FetchError("Europe PMC response cursor mismatch");
+        if (page.count) {
+          validateRecoveredPage(data, page, prior);
+          // The persisted count alone cannot reconcile conflicting replies at one cursor.
+          if (page.hitCount !== firstTotal) throw new FetchError("Europe PMC inconsistent window count");
+          recoveredPage = true;
+          options.onSavedEmpty?.({ ...diagnostic, replay: "rows" });
+        } else {
+          if (page.hitCount !== firstTotal || page.token != null) throw new FetchError("Europe PMC inconsistent replay");
+          options.onSavedEmpty?.({ ...diagnostic, replay: "empty-again" });
+          independent = true;
+        }
+      }
+      if (!page.count && independent && rows.length) {
+        options.onContinuationInterruption?.(rows);
+        throw new EmptySavedContinuation("Europe PMC empty page before total");
+      }
+    }
+    const { count, hitCount, next, token } = page;
     const mapped = jsonListCandidates(source, data);
     if (mapped.length !== data.resultList.result.length) throw new FetchError("Europe PMC unmapped records; cursor retained");
+    // Legacy listings may have a fixed MED template and omit both source
+    // and PMID. Keep the index, but never invent an identifier for it.
+    mapped.forEach((row, i) => {
+      const med = medNumber(row.url);
+      const item = data.resultList.result[i];
+      if (item?.source === "MED" && source.config.publishedAtPath === "firstPublicationDate"
+        && item.firstPublicationDate === row.bibliography?.publishedDate
+        && explicitPrintDay(row, item.journalInfo)) printed.add(row);
+      if (med && (item?.source != null || item?.pmid != null)
+        && (med !== row.bibliography?.pmid || (item?.source === "MED" && String(item.id) !== med))) {
+        invalidIdentifiers.add(row);
+      }
+    });
+    // Keep the raw date check tied to the same row. No response body or token
+    // needs to be carried across requests.
+    const config = source.config;
+    if (pages === 1 && config.itemsPath === "resultList.result" && config.publishedAtPath === "firstPublicationDate"
+      && isDeepStrictEqual(config.titlePaths, ["title"]) && isDeepStrictEqual(config.summaryPaths, ["abstractText"])) {
+      mapped.forEach((row, i) => {
+        const item = data.resultList.result[i];
+        if (item?.source === "MED" && typeof item.id === "string" && item.id === row.bibliography?.pmid
+          && typeof item.title === "string" && typeof item.abstractText === "string"
+          && item.firstPublicationDate === item.electronicPublicationDate
+          && item.firstPublicationDate === row.bibliography?.publishedDate) confirmedLatest.add(row);
+      });
+    }
+    if (recoveredPage && (mapped.some((row, i) => {
+      const item = data.resultList.result[i];
+      return row.url !== "https://europepmc.org/article/" + item.source + "/" + item.id
+        || (item.source === "MED" && row.bibliography?.pmid !== item.id);
+    }) || partitionIdentities([...candidates, ...mapped], invalidIdentifiers).conflicts)) {
+      throw new FetchError("Europe PMC invalid replay records");
+    }
     candidates.push(...mapped); seen += data.resultList.result.length;
-    const rawHits = data.hitCount;
-    const hitCount = typeof rawHits === "string" && /^\d+$/.test(rawHits) ? Number(rawHits) : rawHits;
-    const count = data.resultList.result.length;
-    if (!Number.isSafeInteger(hitCount) || hitCount < count || count > 15) throw new FetchError("Europe PMC invalid hit count");
-    const token = data.nextCursorMark;
-    const next = typeof token === "string" && token.trim() && token !== cursor && token !== "*" ? token : null;
     // Count rows in this fixed window only. A short page need not be the last one.
     if (alreadyRead + count < hitCount && (!next || !count)) {
       // An empty page cannot advance even with a fresh token. Only report a
@@ -202,22 +546,56 @@ export async function fetchEuropePmc(source: SourceRow, options: {
       if (token === "*") throw new FetchError("Europe PMC restart cursor");
       throw new FetchError("Europe PMC unchanged cursor");
     }
-    return { next, hitCount, count };
+    const scoped = canonical && source.config.itemsPath === "resultList.result"
+      && source.config.urlTemplate === "https://europepmc.org/article/{source}/{id}";
+    // Use the exact mapped URL, so a numeric ID and its text form agree.
+    // An exhausted search may echo its position, including a trailing empty page.
+    const samePosition = token === cursor && (cursor !== "*" || !count);
+    const ids = scoped
+      ? mapped.map(row => createHash("sha256").update("epmc-record\0").update(row.url).digest("hex"))
+      : undefined;
+    return { next, hitCount, count, ids, badEnd: token != null && !next && !samePosition };
   };
+  const byWindow = new Map<Window, Set<string>>();
   const advance = (window: Window, result: Awaited<ReturnType<typeof fetchPage>>) => {
+    // An independent latest page is not part of a saved scan. Only count
+    // identities when consuming a page into this exact window, including
+    // a latest page reused as its start. Adjacent date windows may overlap.
+    if (result.ids) {
+      const end = window.read + result.count;
+      if (!Number.isSafeInteger(end) || end > result.hitCount
+        || (window.read < window.hitCount && result.hitCount < window.hitCount)) {
+        throw new FetchError("Europe PMC inconsistent window count");
+      }
+      if (result.next && result.next.trim() !== result.next) throw new FetchError("Europe PMC padded window token");
+      if (end === result.hitCount && result.badEnd) throw new FetchError("Europe PMC invalid end token");
+      // Keep all saved identities in memory until this round finishes. Evict
+      // only from the checkpoint, so a later page cannot replay the oldest.
+      const seen = byWindow.get(window) ?? new Set(window.recentRecordHashes);
+      for (const id of result.ids) {
+        if (seen.has(id)) throw new FetchError("Europe PMC duplicate window record");
+        seen.add(id);
+      }
+      byWindow.set(window, seen);
+      if (result.next) window.recentRecordHashes = [...seen].slice(-recordLimit);
+    }
     window.read += result.count; window.hitCount = result.hitCount;
     if (!result.count || !result.next) state.windows.shift();
     else {
       // Detect cycles across runs without copying old raw tokens or mixing date windows.
-      const recent = Array.isArray(window.recentCursorHashes) ? window.recentCursorHashes.slice(-7) : [];
+      const history = window.recentCursorHashes ?? [];
+      if (history.includes(cursorHash(result.next))) throw new FetchError("Europe PMC missing continuation cursor: cycle");
+      const recent = history.slice(-7);
       if (window.cursor !== "*") recent.push(cursorHash(window.cursor));
-      if (recent.includes(cursorHash(result.next))) throw new FetchError("Europe PMC missing continuation cursor: cycle");
       window.recentCursorHashes = recent;
       window.cursor = result.next;
     }
   };
   const latestQuery = europePmcQuery(String(source.config.url), from, today);
   const latest = await fetchPage(latestQuery, "*");
+  const latestOrdinal = requests;
+  latestCount = latest.count;
+  latestHasUnread = latest.count < latest.hitCount && !!latest.next;
   // Reuse this page when it is exactly the start of the pending window.
   // A gap can end on request three. Reusing the page once costs no extra request.
   let canReuseLatest = true;
@@ -225,15 +603,25 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     const window = state.windows[0]!;
     if (canReuseLatest && window.query === latestQuery && window.cursor === "*") {
       canReuseLatest = false;
-      advance(window, latest);
+      // The page can be consumed after a gap, long after its request.
+      // Attribute validation failures to the original request without
+      // counting a new request or blocking an unfinished gap in advance.
+      try {
+        advance(window, latest);
+      } catch (error) {
+        if (error instanceof FetchError && requests !== latestOrdinal) options.onLatestPageIssue?.(latestOrdinal);
+        throw error;
+      }
     } else {
       if (requests >= 3) break;
       advance(window, await fetchPage(window.query, window.cursor, window.read));
     }
   }
-  const unique = consolidatePages(candidates);
+  const { accepted, conflicts } = partitionIdentities(candidates, invalidIdentifiers);
+  const unique = await consolidatePages(accepted, printed, options.readOwners);
   return { candidates: unique, cursor: state, detail: {
-    provider: "europe-pmc", pages, ...(requests !== pages ? { requests } : {}), pageSize: 15, read: seen, duplicates: candidates.length - unique.length,
+    provider: "europe-pmc", pages, ...(requests !== pages ? { requests } : {}), pageSize: 15, read: seen, duplicates: candidates.length - unique.length - conflicts,
+    ...(conflicts ? { bibliographyConflicts: conflicts } : {}),
     latestHitCount: latest.hitCount, truncated: state.windows.length > 0,
     pendingWindows: state.windows.map(w => ({ from: w.from, to: w.to, read: w.read, hitCount: w.hitCount })),
   } };

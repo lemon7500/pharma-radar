@@ -3,7 +3,7 @@ import { credential } from "../config.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
 import { collapseWhitespace, stripTags } from "../lib/text.ts";
 import { FetchError, type Candidate, type SourceRow } from "./types.ts";
-import { europePmcBibliography } from "../research/profile.ts";
+import { europePmcBibliography, hasOnlyPmcIssueMonth } from "../research/profile.ts";
 import { scientificText } from "../research/material.ts";
 import { parseSourcePublishedAt, sourcePublicationTime } from "../editorial/publication-time.ts";
 
@@ -164,14 +164,22 @@ export function jsonListCandidates(source: SourceRow, data: unknown): Candidate[
     if (!title || !url) continue;
     const externalId = c.externalIdPath ? getPath(item, c.externalIdPath) : null;
     const summary = firstString(item, c.summaryPaths);
-    const raw = item && typeof item === "object" ? { ...(item as Record<string, unknown>) } : { value: item };
+    const raw: Record<string, unknown> = item && typeof item === "object" ? { ...(item as Record<string, unknown>) } : { value: item };
     for (const k of c.rawDropKeys ?? []) delete (raw as Record<string, unknown>)[k];
     const summaryIsBody = c.summaryIsBody === true && !!summary;
     const isEuropePmc = isEuropePmcSource(source);
     const clean = isEuropePmc ? scientificText : stripTags;
-    const publishedValue = getPath(item, c.publishedAtPath);
+    const issueMonth = isEuropePmc && c.publishedAtPath === "firstPublicationDate" && hasOnlyPmcIssueMonth(item);
+    const publishedValue = issueMonth ? null : getPath(item, c.publishedAtPath);
     const publishedAt = toDate(publishedValue, c.publishedAtUnit);
     out.push({
+      // Keep the paper searchable without treating an uncertain old issue as breaking news.
+      ...(issueMonth ? { backfill: "pmc-issue-month" } : {}),
+      ...(isEuropePmc && c.publishedAtPath === "firstPublicationDate" && raw.source === "MED"
+        && typeof publishedValue === "string" && typeof raw.electronicPublicationDate === "string"
+        && /^\d{4}-\d{2}-\d{2}$/.test(publishedValue.trim())
+        && publishedValue.trim() === raw.electronicPublicationDate.trim() && publishedAt
+        ? { confirmedPmcDay: true } : {}),
       url,
       title: collapseWhitespace(scientificText(title)),
       author: firstString(item, c.authorPaths),
@@ -180,7 +188,8 @@ export function jsonListCandidates(source: SourceRow, data: unknown): Candidate[
       bodyText: summaryIsBody ? clean(summary!) : null,
       bodyStatus: summaryIsBody ? "ok" : "pending",
       ...(isEuropePmc ? { bibliography: europePmcBibliography(item) } : {}),
-      raw: { externalId: externalId ?? null, publicationTime: sourcePublicationTime(publishedValue, publishedAt, c.publishedAtUnit) },
+      raw: { externalId: externalId ?? null, ...(issueMonth ? { pmcIssueMonth: true } : {}),
+        publicationTime: sourcePublicationTime(publishedValue, publishedAt, c.publishedAtUnit) },
     });
   }
   if (items.length > 0 && out.length === 0 && !c.requireBoolean && !c.minNumeric) throw new FetchError("no items mapped (check title/url paths)");

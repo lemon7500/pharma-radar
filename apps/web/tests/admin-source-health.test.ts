@@ -30,7 +30,10 @@ test("paused, never-run and invalid clocks cannot imply successful or pending co
 
 test("keeps only known request positions, codes and diagnoses", () => {
   for (const detail of [
-    fixed + "HTTP 503", fixed + "缺少续页标记", "第 1 次请求（最新页）· 读取响应超时",
+    fixed + "续页标记前后有空白，保留原进度", fixed + "窗口计数不一致，保留原进度", fixed + "窗口末页标记异常，保留原进度", fixed + "同一窗口重复记录，保留原进度",
+    fixed + "空页命中数下降，保留原进度", "第 3 次请求（固定窗口）· 复取空页与上次不一致",
+    "第 3 次请求（固定窗口）· 复取续页标记异常", "第 3 次请求（固定窗口）· 复取记录与窗口不符",
+    fixed + "HTTP 503", fixed + "缺少续页标记", fixed + "返回页与请求不符", "第 1 次请求（最新页）· 读取响应超时",
     "第 3 次请求（固定窗口）· 续页标记回到已读位置", "预算等待", "入库与排队失败",
     "已保存的检索进度异常，保留原进度",
   ]) assert.equal(sourceIssue(prefix + detail), detail);
@@ -40,9 +43,11 @@ test("keeps only known request positions, codes and diagnoses", () => {
 
 test("rejects arbitrary details, fake request labels and extended messages before rendering", () => {
   for (const raw of [
+    prefix + fixed + "续页标记前后有空白，保留原进度 private", prefix + fixed + "窗口计数不一致，保留原进度 private", prefix + fixed + "窗口末页标记异常，保留原进度 private", prefix + fixed + "同一窗口重复记录，保留原进度 private",
     "https://invalid.example/private", prefix + fixed + "HTTP 503 extra", prefix + fixed + "HTTP 503\n",
     prefix + fixed + "HTTP 600", prefix + fixed + "请求超时\nprivate", prefix + "预算等待 extra",
     prefix + "第 2 次请求（最新页）· HTTP 503", prefix + "第 4 次请求（固定窗口）· HTTP 503",
+    prefix + fixed + "复取记录与窗口不符 private", prefix + fixed + "空页命中数下降，保留原进度\n",
     "Request timed out at private", "请求取消 <example>",
   ]) assert.equal(sourceIssue(raw), "其他采集异常（原文已隐藏）");
 });

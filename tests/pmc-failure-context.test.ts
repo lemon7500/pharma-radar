@@ -25,6 +25,9 @@ const page = (n: number) => ({
   hitCount: 32, nextCursorMark: fixture + n, resultList: { result: [{ id: String(n), title: "Drug study" }] },
 });
 const cases = [
+  [1, "返回页与请求不符", () => ({ ...page(1), request: { cursorMark: fixture } })],
+  [2, "返回页与请求不符", () => ({ hitCount: 0, resultList: { result: [] }, request: { cursorMark: "*" } })],
+  [3, "返回页与请求不符", () => ({ ...page(3), request: { cursorMark: fixture + 1 } })],
   [1, "命中数异常", () => ({ hitCount: null, resultList: { result: [] } })],
   [1, "命中数异常", () => ({ hitCount: 1.5, resultList: { result: [] } })],
   [1, "未读完却返回空页", () => ({ hitCount: 4, resultList: { result: [] } })],
@@ -301,6 +304,64 @@ test("bounded first-page recovery uses the original PMC request allowance", asyn
     } });
     assert.deepEqual([calls, result.detail.requests, result.detail.pages, result.cursor.windows.length], [2, 2, 1, 0]);
   });
+});
+
+test("Europe PMC keeps a saved cursor when a different page claims to finish the window", async t => {
+  const id = "safe-pmc-" + tag(), cursor = { ...initial, europePmc: pending() };
+  await sql`INSERT INTO sources(id,name,kind,tier,participation_mode,config,cursor,interval_minutes,last_ok_at)
+    VALUES(${id},${id},'json_list','T1_5','editorial',${sql.json(dated)},${sql.json(cursor as never)},180,'2024-03-07T00:00:00Z')`;
+  t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${id}`; });
+  const trial = async (wrong: boolean) => {
+    const marks: string[] = [];
+    const result = await collectSource(id, { europePmcRead: async url => {
+      const mark = new URL(url).searchParams.get("cursorMark")!;
+      marks.push(mark);
+      if (marks.length === 2) {
+        assert.equal(mark, fixture);
+        // A changed total is legitimate. An explicit echo of the first page is not.
+        return { ...emptyPage(), hitCount: 15, request: { cursorMark: wrong ? "*" : mark } };
+      }
+      return { ...emptyPage(), request: { cursorMark: mark } };
+    } });
+    assert.equal(marks[0], "*");
+    assert.equal(marks[1], fixture);
+    assert.ok(marks.length <= 3);
+    return result;
+  };
+  const failed = await trial(true);
+  assert.equal(failed.status, "failed");
+  const expected = "Europe PMC · 第 2 次请求（固定窗口）· 返回页与请求不符";
+  assert.equal(failed.error, expected);
+  const [row] = await sql`SELECT s.cursor, s.last_ok_at = '2024-03-07T00:00:00Z' AS retained,
+      s.next_fetch_at - s.last_fetch_at = interval '360 minutes' AS backoff, s.fail_count, s.last_error,
+      r.status, r.error, r.found_count, r.new_count
+    FROM sources s JOIN fetch_runs r ON s.id=r.source_id WHERE s.id=${id}`;
+  assert.deepEqual({ ...row }, { cursor, retained: true, backoff: true, fail_count: 1, last_error: expected,
+    status: "failed", error: expected, found_count: 0, new_count: 0 });
+  assert.equal((await trial(false)).status, "ok");
+  const [ok] = await sql`SELECT cursor, fail_count, health, last_error FROM sources WHERE id=${id}`;
+  assert.deepEqual(ok!.cursor.europePmc.windows, []);
+  assert.deepEqual([ok!.fail_count, ok!.health, ok!.last_error], [0, "ok", null]);
+});
+
+test("Europe PMC compares opaque echoed positions exactly and supports responses without an echo", async () => {
+  const source = afterPause(to), mark = "p+/=AB%2B";
+  for (const request of [undefined, {}, { cursorMark: mark }, { cursorMark: mark + " " },
+    { cursorMark: null }, { cursorMark: [mark] }, { cursorMark: "p /=AB+" }]) {
+    const before = structuredClone(source.cursor);
+    let reads = 0;
+    const read = fetchEuropePmc(source, { now: Date.parse(to), read: async url => {
+      const token = new URL(url).searchParams.get("cursorMark");
+      if (++reads === 1) return { ...page(1), hitCount: 2, nextCursorMark: mark, request: { cursorMark: "*" } };
+      assert.equal(token, mark);
+      return { ...page(2), hitCount: 2, nextCursorMark: undefined, request };
+    } });
+    if (!request || !Object.hasOwn(request, "cursorMark") || request.cursorMark === mark) {
+      assert.deepEqual((await read).cursor.windows, []);
+    } else await assert.rejects(read, { message: "Europe PMC response cursor mismatch" });
+    assert.equal(reads, 2);
+    assert.deepEqual(source.cursor, before);
+  }
 });
 
 test("a completed Europe PMC window still covers a publication gap after a long pause", async () => {
