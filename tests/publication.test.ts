@@ -19,7 +19,7 @@ import { updateSource } from "@aihot/backend/admin/sources";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle, republishSource } from "@aihot/backend/publication/publish";
-import { loadReport, reportIndexRows, reportNavigation, v1Daily } from "@aihot/backend/publication/reports";
+import { loadReport, pruneReport, reportIndexRows, reportNavigation, v1Daily } from "@aihot/backend/publication/reports";
 import { computeHotRanking } from "@aihot/backend/events/hot";
 import { latestHotRanking } from "@aihot/backend/events/hot-read";
 import { effectiveWatermark } from "@aihot/backend/publication/v1";
@@ -207,6 +207,120 @@ test("revoking a source's licence takes its articles off every exit", async () =
   assert.ok(!(await get("/api/v1/items?mode=selected")).body.includes(id), "v1 drops the item");
 
   await sql`UPDATE sources SET participation_mode = 'editorial', site_fulltext = true, syndicate_fulltext = true WHERE id = ${SOURCE}`;
+});
+
+test("maintenance drops summaries together with their citations and never alters an unrelated issue", () => {
+  const drop = { itemId: "remove", title: "sensitive" }, keep = { itemId: "stay", title: "safe" };
+  const summary = { title: "sensitive", lead: { title: "sensitive", leadParagraph: "sensitive" }, headline: "sensitive", overview: "sensitive" };
+  const gone = new Set(["remove"]);
+  for (const body of [{ sections: [{ items: [keep, drop] }] }, { flashes: [drop, keep] }, { themes: [{ storyRefs: [keep, drop] }] }]) {
+    const issue = { ...summary, ...body, highlights: ["remove", "stay"], storyOrder: ["stay", "remove"] };
+    const next = pruneReport(issue, gone);
+    assert.doesNotMatch(JSON.stringify(next), /remove|sensitive/);
+    assert.match(JSON.stringify(next), /safe/);
+    assert.deepEqual(next.highlights, ["stay"]);
+    assert.deepEqual(next.storyOrder, ["stay"]);
+    assert.equal(pruneReport(next, gone), next);
+    assert.equal(pruneReport(issue, new Set(["other"])), issue);
+    assert.equal(issue.lead.title, "sensitive");
+  }
+});
+
+test("source pruning honors reference positions without matching text or identifiers", () => {
+  const gone = new Set(["same"]);
+  const safe = { itemId: "other", title: "same", sourceId: "same", extra: ["same"] };
+  const group = { label: "same", items: [safe], summary: "same" };
+  const issue = { title: "same", notes: ["same"], sections: [group], generator: { model: "same" } };
+  assert.equal(pruneReport(issue, gone), issue);
+  const next = pruneReport({ ...issue, themes: [{ heading: "same", summary: "private", storyRefs: [safe, { itemId: "same" }] }] }, gone);
+  assert.deepEqual(next.sections, [group]);
+  assert.deepEqual(next.themes, [{ heading: "same", summary: null, storyRefs: [safe] }]);
+  assert.deepEqual(next.notes, issue.notes);
+  assert.deepEqual(next.generator, issue.generator);
+  assert.equal(next.title, null);
+  assert.equal(pruneReport({ ...issue, highlights: ["same"] }, gone).title, null);
+  assert.equal(pruneReport({ ...issue, storyOrder: ["same"] }, gone).title, null);
+});
+
+test("maintenance clears a synthesis even when the only withdrawn citation is a legacy singleton", () => {
+  const gone = new Set(["withdrawn"]);
+  const drop = { itemId: "withdrawn", title: "removed title" };
+  const keep = { itemId: "visible", title: "public title" };
+  const synthesis = { title: "old title", headline: "old headline", lead: { leadParagraph: "old lead" }, overview: "old overview" };
+  const cleared = { title: null, headline: null, lead: null, overview: null };
+  const entries = (value: unknown) => Array.isArray(value) ? value : value == null ? [] : [value];
+  for (const [groups, refs] of [["sections", "items"], ["themes", "storyRefs"]] as const) {
+    for (const singleGroup of [true, false]) {
+      for (const singleRef of [true, false]) {
+        const group = { heading: "stable", summary: "old summary", [refs]: singleRef ? drop : [drop] };
+        const issue = { ...synthesis, [groups]: singleGroup ? group : [group], flashes: [keep] };
+        const before = structuredClone(issue);
+        const next = pruneReport(issue, gone);
+        const remaining = entries(next[groups]);
+        assert.equal(remaining.length, 1);
+        assert.deepEqual({ ...remaining[0], [refs]: entries(remaining[0][refs]) }, { heading: "stable", summary: null, [refs]: [] });
+        assert.deepEqual({ ...next, [groups]: [] }, { ...cleared, [groups]: [], flashes: [keep] });
+        assert.deepEqual(issue, before);
+        assert.equal(pruneReport(next, gone), next);
+      }
+    }
+  }
+  const issue = { ...synthesis, sections: [{ items: [keep], summary: "safe summary" }], flashes: drop };
+  const before = structuredClone(issue);
+  const next = pruneReport(issue, gone);
+  assert.deepEqual({ ...next, flashes: entries(next.flashes) }, { ...cleared, sections: before.sections, flashes: [] });
+  assert.deepEqual(issue, before);
+  assert.equal(pruneReport(next, gone), next);
+});
+
+test("maintenance prunes all mixed citation forms without reordering surviving references or editing unrelated groups", () => {
+  const gone = new Set(["removed-a", "removed-b"]);
+  const a = { itemId: "removed-a" }, b = { itemId: "removed-b" };
+  const first = { itemId: "z", sourceId: "removed-a" }, last = { itemId: "a", title: "removed-b" };
+  const issue = {
+    title: "old", headline: "old", lead: { title: "old" }, overview: "old",
+    sections: [
+      { items: [first, a, a, last], summary: "old" },
+      { items: first, summary: "untouched" },
+      { items: [b, last, first], summary: "old" },
+    ],
+    themes: { heading: "stable", storyRefs: [last, b, first, a], summary: "old" },
+    flashes: [first, b, last, a],
+    highlights: ["z", "removed-a", "a"], storyOrder: ["a", "removed-b", "z"],
+    notes: ["removed-a"],
+  };
+  const before = structuredClone(issue);
+  const next = pruneReport(issue, gone);
+  assert.deepEqual({ ...next, themes: Array.isArray(next.themes) ? next.themes : [next.themes] }, {
+    title: null, headline: null, lead: null, overview: null,
+    sections: [
+      { items: [first, last], summary: null },
+      before.sections[1],
+      { items: [last, first], summary: null },
+    ],
+    themes: [{ heading: "stable", storyRefs: [last, first], summary: null }],
+    flashes: [first, last], highlights: ["z", "a"], storyOrder: ["a", "z"], notes: ["removed-a"],
+  });
+  assert.deepEqual(issue, before);
+  assert.equal(pruneReport(next, gone), next);
+});
+
+test("maintenance never coerces non-string IDs or treats ordinary text as a singleton citation", () => {
+  const gone = new Set(["42", "same"]);
+  const issue = {
+    title: "same", lead: { title: "same" }, overview: "same", headline: "same",
+    sections: { summary: "same", items: { itemId: 42, title: "same" } },
+    themes: [{ storyRefs: [null, "same", { id: "same" }, { itemId: ["same"] }], summary: "same" }],
+    flashes: { sourceId: "same", storyId: "same", title: "same" },
+    highlights: [42, null, { itemId: "same" }], storyOrder: [false, ["same"]],
+  };
+  const before = structuredClone(issue);
+  assert.equal(pruneReport(issue, gone), issue);
+  assert.deepEqual(issue, before);
+  const mixed = { ...issue, highlights: [...issue.highlights, "same"] };
+  const next = pruneReport(mixed, gone);
+  assert.deepEqual(next, { ...before, title: null, lead: null, overview: null, headline: null });
+  assert.equal(pruneReport(next, gone), next);
 });
 
 test("deep links outside the daily index hydrate the entire default month only", () => {
@@ -1020,5 +1134,196 @@ test("report lists recheck citations and edits before honoring stale validators"
     await verify("EditedSynthesis");
   } finally {
     await sql`DELETE FROM reports WHERE kind='daily' AND key=${key}`;
+  }
+});
+
+test("pruning: drop stale counts for the affected group only", () => {
+  const gone = new Set(["withdrawn"]);
+  const metrics = { totalEvents: 2, sourcesCount: 2, modelsReleased: 1, firstPartyEvents: 1, totalStories: 3, selectedCount: 8, reportsCovered: 4 };
+  const refs = [{ itemId: "keep" }, { itemId: "withdrawn" }];
+  const daily = pruneReport({ metrics, sections: { items: refs } }, gone);
+  assert.deepEqual(daily.metrics, { totalEvents: 1, totalStories: 3, selectedCount: 8, reportsCovered: 4 });
+  const period = pruneReport({ metrics, themes: [{ storyRefs: refs[1] }, { storyRefs: refs }] }, gone);
+  assert.deepEqual(period.metrics, { totalEvents: 2, sourcesCount: 2, modelsReleased: 1, firstPartyEvents: 1, totalStories: 1, reportsCovered: 4 });
+  assert.equal(pruneReport({ metrics, flashes: refs }, gone).metrics, metrics);
+  assert.equal(metrics.totalEvents, 2);
+});
+
+
+test("daily: unique stories after pruning, section slots in the legacy index", async () => {
+  const key = "2097-06-15";
+  const kept = { itemId: "duplicate-legacy", title: "Unchanged" };
+  const content = pruneReport({ sections: [{ items: [kept, kept, { itemId: "gone" }] }], metrics: { totalEvents: 3 } }, new Set(["gone"]));
+  assert.equal(content.metrics.totalEvents, 1);
+  try {
+    await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+      VALUES ('daily',${key},now()-interval '1 day',now(),${sql.json(content as never)},now(),'manual')`;
+    assert.equal((await loadReport("daily", key))?.stories.length, 1);
+    assert.equal((await reportIndexRows("daily", 400)).find(row => row.key === key)?.count, 2);
+  } finally {
+    await sql`DELETE FROM reports WHERE kind = 'daily' AND key = ${key}`;
+  }
+});
+
+test("daily: do not revive superseded generated citations or a stale synthesis on restoration", async () => {
+  const key = "2097-06-16";
+  const id = await article();
+  await publishArticle(id, released());
+  const [original] = await sql<{ title: string; summary: string; url: string }[]>`SELECT title, summary, url FROM publications WHERE article_id = ${id}`;
+  const content = { lead: { title: "Generated headline", leadParagraph: "Stale lead" },
+    sections: [{ label: "Test", items: [{ itemId: id, title: original!.title, summary: original!.summary, sourceUrl: original!.url }] }] };
+  const index = async () => (await reportIndexRows("daily", 400)).find(row => row.key === key)!;
+  try {
+    await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+      VALUES ('daily',${key},now()-interval '1 day',now(),${sql.json(content as never)},now(),'model')`;
+    assert.equal((await index()).title, content.lead.title);
+    assert.equal((await loadReport("daily", key))?.stories[0]?.available, true);
+    await setVisibility(id, { visibility: "withdrawn", reason: "test", version: 0 }, "test");
+    await setVisibility(id, { visibility: "public", reason: "unchanged", version: 1 }, "test");
+    assert.equal((await index()).title, content.lead.title);
+    await setVisibility(id, { visibility: "withdrawn", reason: "test", version: 2 }, "test");
+    await sql`UPDATE analyses SET summary_zh = 'Corrected evidence' WHERE article_id = ${id}`;
+    await setVisibility(id, { visibility: "public", reason: "corrected", version: 3 }, "test");
+    const detail = await loadReport("daily", key);
+    assert.equal(detail?.stories[0]?.available, false);
+    assert.equal(detail?.lead, null);
+    assert.equal((await index()).title, null);
+    assert.equal((await index()).hasPublicItems, false);
+    const v1 = await v1Daily(key);
+    assert.equal(v1?.report.lead, null);
+    assert.equal(v1?.report.sections[0]?.items.length, 0);
+    assert.ok(!JSON.stringify([detail, v1]).includes(original!.summary));
+    assert.ok((await get("/api/site/items/" + id)).body.includes("Corrected evidence"));
+  } finally {
+    await sql`DELETE FROM reports WHERE kind = 'daily' AND key = ${key}`;
+  }
+});
+
+for (const variant of ["mixed", "same", "link"] as const) test("model index: stale " + variant + " reference restricts the same items as the issue", async () => {
+  const key = "2097-06-17";
+  const id = await article();
+  await publishArticle(id, released());
+  const [p] = await sql<{ title: string; url: string }[]>`SELECT title, url FROM publications WHERE article_id = ${id}`;
+  const good = { itemId: id, title: p!.title };
+  const stale = { itemId: id, title: "Superseded" };
+  const items = variant === "link" ? [{ ...good, links: { original: p!.url + "/old" } }] :
+    variant === "same" ? [good, stale] : [good];
+  const content = { lead: { title: "Old synthesis", leadParagraph: "Do not display" }, sections: { items },
+    ...(variant === "mixed" ? { themes: { storyRefs: stale } } : {}) };
+  try {
+    await sql`INSERT INTO reports(kind,key,window_start,window_end,content,generated_at,origin)
+      VALUES ('daily',${key},now()-interval '1 day',now(),${sql.json(content as never)},now(),'model')`;
+    const row = (await reportIndexRows("daily", 400)).find(row => row.key === key)!;
+    assert.equal(row.title, null);
+    assert.equal(row.hasPublicItems, false);
+    assert.equal((await loadReport("daily", key))?.stories[0]?.available, false);
+    assert.equal((await v1Daily(key))?.report.sections[0]?.items.length, 0);
+  } finally {
+    await sql`DELETE FROM reports WHERE kind = 'daily' AND key = ${key}`;
+  }
+});
+
+test("sync: old cursors cannot replay a withdrawn revision, including after restoration", async () => {
+  const id = await article();
+  const snap = async (fields: string) => JSON.parse((await get("/api/v1/selected/snapshot?limit=1000&fields=" + fields)).body);
+  const before = [await snap("minimal"), await snap("default")];
+  await publishArticle(id, released());
+  const after = await snap("default");
+  const paths = before.flatMap(s => [1, 50].map(limit => "/api/v1/selected/changes?limit=" + limit + "&cursor=" + encodeURIComponent(s.cursor)));
+  const tags = await Promise.all(paths.map(async path => {
+    const page = await get(path);
+    assert.equal(page.status, 200);
+    assert.equal(JSON.parse(page.body).changes[0].item.id, id);
+    assert.ok(page.etag);
+    return page.etag;
+  }));
+  const assertReset = async () => {
+    for (const [i, url] of paths.entries()) for (const method of ["GET", "HEAD"] as const) {
+      const response = await app.inject({ method, url, headers: { "if-none-match": tags[i]! } });
+      assert.equal(response.statusCode, 409);
+      assert.match(String(response.headers["cache-control"]), /no-store/);
+      if (method === "GET") assert.equal(response.json().code, "snapshot_required");
+      assert.equal(response.body.includes(id), false);
+    }
+  };
+  await setVisibility(id, { visibility: "withdrawn", reason: "sync withdrawal", version: 0 }, "test");
+  const removed = await get("/api/v1/selected/changes?limit=1&cursor=" + encodeURIComponent(after.cursor));
+  assert.equal(removed.status, 200);
+  assert.equal(JSON.parse(removed.body).changes[0].op, "remove");
+  await assertReset();
+  await sql`UPDATE analyses SET title_zh = 'Revised on restoration' WHERE article_id = ${id}`;
+  await setVisibility(id, { visibility: "public", reason: "restore corrected version", version: 1 }, "test");
+  await assertReset();
+  const current = await get("/api/v1/selected/changes?cursor=" + encodeURIComponent(JSON.parse(removed.body).cursor));
+  assert.equal(current.status, 200);
+  assert.equal(JSON.parse(current.body).changes[0].item.title, "Revised on restoration");
+});
+
+test("sync: snapshot continuations skip removed history after re-entry", async () => {
+  const ids = [await article(), await article()].sort();
+  for (const id of ids) await publishArticle(id, released());
+  const id = ids[1]!;
+  const first = JSON.parse((await get("/api/v1/selected/snapshot?fields=minimal&limit=1")).body);
+  const url = "/api/v1/selected/snapshot?limit=1000&page=" + encodeURIComponent(first.nextPage);
+  const old = await get(url);
+  assert.ok(JSON.parse(old.body).items.some((item: any) => item.id === id));
+  await setVisibility(id, { visibility: "withdrawn", reason: "withdraw", version: 0 }, "test");
+  await sql`UPDATE analyses SET title_zh = 'Restored snapshot title' WHERE article_id = ${id}`;
+  await setVisibility(id, { visibility: "public", reason: "restore", version: 1 }, "test");
+  const resumed = await get(url, { "if-none-match": old.etag! });
+  assert.equal(resumed.status, 200);
+  assert.ok(!JSON.parse(resumed.body).items.some((item: any) => item.id === id));
+  const current = JSON.parse((await get("/api/v1/selected/snapshot?limit=1000")).body);
+  assert.equal(current.items.find((item: any) => item.id === id)?.title, "Restored snapshot title");
+});
+
+test("sync: conditional requests always revalidate membership", async () => {
+  const snapshot = "/api/v1/selected/snapshot?fields=minimal&limit=1000";
+  const { cursor } = JSON.parse((await get(snapshot)).body);
+  await publishArticle(await article(), released());
+  for (const url of [snapshot, "/api/v1/selected/changes?cursor=" + encodeURIComponent(cursor)]) {
+    const first = await app.inject({ method: "GET", url });
+    const same = await app.inject({ method: "HEAD", url, headers: { "if-none-match": String(first.headers.etag) } });
+    assert.equal(first.statusCode, 200);
+    assert.equal(same.statusCode, 304);
+    for (const res of [first, same]) {
+      assert.equal(res.headers["cache-control"], "public, no-cache, must-revalidate");
+      assert.equal(res.headers["x-accel-expires"], "0");
+    }
+  }
+});
+
+
+test("sync: re-entry behind a gate never reinstates old text", async () => {
+  const snapshot = async () => JSON.parse((await get("/api/v1/selected/snapshot?limit=1000")).body);
+  const changes = (c: string, limit = 100) => get("/api/v1/selected/changes?cursor=" + encodeURIComponent(c) + "&limit=" + limit);
+  const before = await snapshot();
+  const safe = await article(), id = await article(), gate = await article();
+  await publishArticle(safe, released());
+  await publishArticle(id, released());
+  await publishArticle(gate);
+  try {
+    await setVisibility(id, { visibility: "withdrawn", reason: "withdraw", version: 0 }, "test");
+    await sql`UPDATE analyses SET title_zh = 'Current only' WHERE article_id = ${id}`;
+    await setVisibility(id, { visibility: "public", reason: "restore", version: 1 }, "test");
+    const first = await changes(before.cursor, 1);
+    assert.equal(first.status, 200);
+    const page = JSON.parse(first.body);
+    assert.equal(page.changes[0].item.id, safe);
+    assert.equal(page.hasMore, true);
+    assert.equal((await changes(page.cursor)).status, 409);
+    const reset = await snapshot();
+    assert.ok(!reset.items.some((i: any) => i.id === id || i.id === gate));
+    await sql`UPDATE articles SET grouped_at = now() - interval '1 second' WHERE id = ${gate}`;
+    await publishArticle(gate);
+    const resumed = await changes(reset.cursor);
+    assert.equal(resumed.status, 200);
+    const next = JSON.parse(resumed.body);
+    assert.equal(next.hasMore, false);
+    assert.deepEqual(next.changes.map((row: any) => [row.op, row.id ?? row.item.id]),
+      [["upsert", gate], ["remove", id], ["upsert", id]]);
+    assert.equal(next.changes[2].item.title, "Current only");
+  } finally {
+    await sql`UPDATE selected_ledger SET visible_at = now() WHERE article_id = ${gate} AND visible_at > now()`;
   }
 });

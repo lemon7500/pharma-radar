@@ -164,14 +164,18 @@ export async function selectedSnapshot(q: SnapshotQuery, now = new Date()) {
   // which the client applies as a no-op.
   const rows = await sql<{ article_id: string; payload: V1ItemPayload }[]>`
     SELECT latest.article_id, ${ledgerPayload(fields === "minimal", sql`latest.payload`)} AS payload FROM (
-      SELECT DISTINCT ON (article_id) article_id, op, payload FROM selected_ledger
+      SELECT DISTINCT ON (article_id) article_id, seq, op, payload FROM selected_ledger
       WHERE seq <= ${w} AND article_id > ${afterId}
       ORDER BY article_id, seq DESC
     ) latest
     JOIN selected_state st ON st.article_id = latest.article_id AND st.in_set
     JOIN publications current_publication ON current_publication.article_id = latest.article_id
     JOIN sources current_source ON current_source.id = current_publication.source_id AND current_source.participation_mode = 'editorial'
-    WHERE latest.op = 'upsert'
+    WHERE latest.op = 'upsert' AND current_publication.visibility = 'public'
+      AND current_publication.eligible AND current_publication.selected
+      -- Re-entry cannot make an old snapshot's withdrawn revision public again.
+      AND NOT EXISTS (SELECT 1 FROM selected_ledger removed
+        WHERE removed.article_id = latest.article_id AND removed.seq > latest.seq AND removed.op = 'remove')
     ORDER BY latest.article_id
     LIMIT ${q.limit + 1}`;
   const page = rows.slice(0, q.limit);
@@ -206,20 +210,28 @@ export async function selectedChanges(q: { cursor: string; limit: number }, now 
     const [max] = await sql<{ m: number }[]>`SELECT coalesce(max(seq), 0) AS m FROM selected_ledger`;
     if (c.w > Number(max?.m ?? 0)) throw new SnapshotRequiredError("watermark is ahead of this ledger");
   }
-  const rows = await sql<{ seq: number; article_id: string; op: "upsert" | "remove"; changed_at: Date; payload: V1ItemPayload | null }[]>`
-    SELECT seq, article_id, op, changed_at, ${ledgerPayload(c.f === "minimal")} AS payload FROM selected_ledger
-    WHERE seq > ${c.w} AND seq <= ${w}
-    ORDER BY seq LIMIT ${q.limit + 1}`;
+  // Validate only the bounded page in one database snapshot. Look beyond the
+  // watermark for removals, even if another article is holding the release gate.
+  // Ordinary edits in an uninterrupted membership retain their original order.
+  const rows = await sql<{ seq: number; article_id: string; op: "upsert" | "remove"; changed_at: Date; payload: V1ItemPayload | null; permitted: boolean }[]>`
+    SELECT l.*, (l.op = 'remove' OR (
+      EXISTS (SELECT 1 FROM selected_state st
+        JOIN publications p ON p.article_id = st.article_id
+        JOIN sources s ON s.id = p.source_id
+        WHERE st.article_id = l.article_id AND st.in_set AND p.eligible AND p.selected
+          AND p.visibility = 'public' AND s.participation_mode = 'editorial')
+      AND NOT EXISTS (SELECT 1 FROM selected_ledger removed
+        WHERE removed.article_id = l.article_id AND removed.seq > l.seq AND removed.op = 'remove')
+    )) AS permitted
+    FROM (
+      SELECT seq, article_id, op, changed_at, ${ledgerPayload(c.f === "minimal")} AS payload FROM selected_ledger
+      WHERE seq > ${c.w} AND seq <= ${w}
+      ORDER BY seq LIMIT ${q.limit + 1}
+    ) l ORDER BY l.seq`;
   const page = rows.slice(0, q.limit);
+  if (page.some(row => !row.permitted)) throw new SnapshotRequiredError("selected membership changed");
   const hasMore = rows.length > q.limit;
   const nextW = page.length ? page[page.length - 1]!.seq : Math.max(c.w, 0);
-  // A source may change after the epoch read. Require a new snapshot without advancing
-  // the cursor; the stored ledger remains the only authority for upsert/remove operations.
-  const upsertIds = page.filter(r => r.op === "upsert").map(r => r.article_id);
-  const permitted = new Set(upsertIds.length ? (await sql<{ id: string }[]>`
-    SELECT p.article_id AS id FROM publications p JOIN sources s ON s.id = p.source_id
-    WHERE p.article_id = ANY(${upsertIds}::text[]) AND s.participation_mode = 'editorial'`).map(row => row.id) : []);
-  if (upsertIds.some(id => !permitted.has(id))) throw new SnapshotRequiredError("source membership changed");
   const hydrated = await withLegacyPublicationTimes(page.filter(r => r.op === "upsert").map(r => r.payload!), now);
   let upsertIndex = 0;
   return {
