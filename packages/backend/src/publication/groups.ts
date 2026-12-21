@@ -1,3 +1,4 @@
+import { visibleFactTitle, visibleStoryTitle } from "./story-scope.ts";
 // Reading-group expansions: the reports behind "另有 N 家信源报道" and the developments behind
 // "展开 N 条进展". Members must pass the same visibility, pool eligibility and parent-page filters.
 import type { CategoryKey, ChannelKey } from "@aihot/contracts/taxonomy";
@@ -94,7 +95,7 @@ export type DevelopmentsResult = { kind: "ok"; body: DevelopmentsResponse } | { 
 export async function loadDevelopments(q: DevelopmentsQuery, now = new Date()): Promise<DevelopmentsResult> {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(q.storyPublicId)) return { kind: "not_found" };
   const [story] = await sql<{ id: number; public_id: string; title: string }[]>`
-    SELECT id, public_id::text, title FROM stories WHERE public_id = ${q.storyPublicId} AND merged_into IS NULL`;
+    SELECT id, public_id::text, ${visibleStoryTitle} AS title FROM stories st WHERE public_id = ${q.storyPublicId} AND merged_into IS NULL`;
   if (!story) return { kind: "not_found" };
   const filters = sql`${channelCondition(q.channel)} ${categoryCondition(q.category)} ${tagCondition(q.tag)} ${topicCondition(q.topicTags)}`;
   type Member = Pick<ItemRow, "id" | "fact_id" | "first_party" | "body_mode" | "score" | "timeline_at" | "sort_at">;
@@ -113,7 +114,7 @@ export async function loadDevelopments(q: DevelopmentsQuery, now = new Date()): 
   for (const r of selected) if (r.fact_id !== null) byFact.set(r.fact_id, [...(byFact.get(r.fact_id) ?? []), r]);
   if (byFact.size === 0) return { kind: "not_found" };
   const facts = await sql<{ id: number; public_id: string; title: string; occurred_at: Date | null }[]>`
-    SELECT id, public_id, title, occurred_at FROM facts WHERE id IN ${sql([...byFact.keys()])}`;
+    SELECT id, public_id, ${visibleFactTitle} AS title, occurred_at FROM facts f WHERE id IN ${sql([...byFact.keys()])}`;
   const list = facts
     .map((f) => {
       const rows = byFact.get(f.id)!;

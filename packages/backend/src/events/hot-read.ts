@@ -1,3 +1,4 @@
+import { restrictedStory } from "../publication/story-scope.ts";
 // Reading the latest published hot ranking. The web shows heat values; machine exits only ranks.
 import type { HotParticipant, HotStripEntry } from "@aihot/contracts/site";
 import { registerPublicCacheReset } from "../publication/cache-permissions.ts";
@@ -51,7 +52,8 @@ export function latestHotRanking(): Promise<HotRanking | null> {
   return rankingPending;
 }
 
-async function queryLatestHotRanking(): Promise<HotRanking | null> {
+// Do not join an earlier in-flight read when the caller needs current publication visibility.
+export async function queryLatestHotRanking(): Promise<HotRanking | null> {
   const [row] = await sql<{ id: number; computed_at: Date; rule_version: string; entries: HotEntry[]; evidence: Record<string, unknown> | null }[]>`
     SELECT id, computed_at, rule_version, entries, evidence FROM hot_rankings WHERE published ORDER BY computed_at DESC LIMIT 1`;
   if (!row) return null;
@@ -66,6 +68,9 @@ async function queryLatestHotRanking(): Promise<HotRanking | null> {
     UNION
     SELECT p.story_id FROM publications p JOIN sources s ON s.id=p.source_id
     WHERE p.story_id=ANY(${ids}::bigint[]) AND (s.participation_mode='isolated' OR (s.participation_mode <> 'editorial' AND p.eligible))
+    UNION
+    SELECT hit.story_id FROM unnest(${ids}::bigint[]) AS hit(story_id)
+      WHERE ${restrictedStory(sql`hit.story_id`)}
     UNION
     SELECT ss.story_id FROM story_signals ss JOIN sources s ON s.id=ss.source_id
     WHERE ss.story_id=ANY(${ids}::bigint[]) AND s.participation_mode='isolated'` : []).map(r => Number(r.story_id)));
@@ -140,7 +145,7 @@ export async function rankingExtras(ranking: HotRanking) {
 
 /** Home "current hot" strip: 3–5 entries from the same ranking, hidden when there are fewer than 3. */
 export async function loadHotStrip(): Promise<HotStripEntry[] | null> {
-  const ranking = await latestHotRanking();
+  const ranking = await queryLatestHotRanking();
   if (!ranking || ranking.entries.length < 3) return null;
   const extras = await rankingExtras(ranking);
   return ranking.entries.slice(0, 5).map((e) => ({

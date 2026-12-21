@@ -726,8 +726,18 @@ async function decide(articleId: string, opts: GroupOptions): Promise<GroupResul
       await completeReceipts(tx, receipts);
       return { manual: late, factId: null, storyId: null };
     }
-    const story = storyId ?? (await createStory(tx, newTitle, observedAt));
-    const fact = factId ?? (await createFact(tx, story, newTitle, frame, observedAt));
+    // A corrected report may still have the original model frame. Read the
+    // published correction again under the same row lock as publication.
+    const [corrected] = factId == null ? await tx<{ title: string }[]>`
+      SELECT p.title FROM publications p WHERE p.article_id = ${articleId} AND (
+        EXISTS (SELECT 1 FROM audit_log change WHERE change.subject = 'publication-frame:' || p.article_id || ':' || p.analysis_id
+          AND change.action = 'publication.text-changed')
+        OR EXISTS (SELECT 1 FROM editorial_overrides eo WHERE eo.article_id = p.article_id
+          AND (eo.fields ? 'title' OR eo.fields ? 'summary'))
+      )` : [];
+    const heading = corrected ? corrected.title.slice(0, 60) : newTitle;
+    const story = storyId ?? (await createStory(tx, heading, observedAt));
+    const fact = factId ?? (await createFact(tx, story, heading, corrected ? null : frame, observedAt));
     const [hasPrimary] = await tx<{ n: number }[]>`SELECT count(*) AS n FROM fact_articles WHERE fact_id = ${fact} AND role = 'primary'`;
     const role = a.first_party && Number(hasPrimary?.n ?? 0) === 0 ? "primary" : "report";
     await tx`INSERT INTO fact_articles (fact_id, article_id, role, created_at) VALUES (${fact}, ${articleId}, ${role}, ${observedAt}) ON CONFLICT (fact_id, article_id) DO NOTHING`;

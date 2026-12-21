@@ -11,7 +11,6 @@ import { MCP_TOOL_NAMES as T } from "@aihot/contracts/mcp";
 import { isValidDate } from "@aihot/contracts/time";
 import { publicationLabel, publicationTime } from "@aihot/contracts/publication-time";
 
-import { registerPublicCacheReset } from "@aihot/backend/publication/cache-permissions";
 import { v1Items } from "@aihot/backend/publication/v1";
 import { SearchBusyError } from "@aihot/backend/publication/pool";
 import { resolveStory, v1HotTopics, v1Story } from "@aihot/backend/publication/stories";
@@ -82,20 +81,6 @@ const DAILY_INPUT = z.strictObject({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Optional real calendar date in YYYY-MM-DD. Omit for the latest daily report."),
 });
 
-// Agents repeat the same calls. Answers are kept 30 s, within the minute the v1 HTTP answers are
-// shared for; a failed read is not kept.
-const results = new Map<string, { at: number; value: Promise<unknown> }>();
-registerPublicCacheReset(() => results.clear());
-function recent<T>(key: string, load: () => Promise<T>): Promise<T> {
-  const hit = results.get(key);
-  if (hit && Date.now() - hit.at < 30_000) return hit.value as Promise<T>;
-  const value = load();
-  value.catch(() => { if (results.get(key)?.value === value) results.delete(key); });
-  if (results.size >= 500) results.delete(results.keys().next().value!);
-  results.set(key, { at: Date.now(), value });
-  return value;
-}
-
 function itemsText(heading: string, res: ItemList): string {
   const lines = [heading, ""];
   res.items.forEach((it, i) => {
@@ -126,7 +111,8 @@ export function buildMcpServer(): McpServer {
     },
     safe(T.latest, async (args: z.infer<typeof LATEST_INPUT>) => {
       const query = { mode: args.mode, window: args.window, by: "timeline", category: args.category ?? null, q: null, limit: args.limit, cursor: null } as const;
-      const res = await recent(`items:${JSON.stringify(query)}`, () => v1Items(query));
+      // Read each tool result afresh. An item can be withdrawn or restored without a source permission change.
+      const res = await v1Items(query);
       return ok(itemsText(`${SITE.name} 最新资讯｜${args.window}｜${args.mode === "selected" ? "精选" : "全部公开"}（${res.items.length} 条）`, res), { schemaVersion: 1, query: res.query, items: res.items });
     }),
   );
@@ -142,10 +128,10 @@ export function buildMcpServer(): McpServer {
       const q = args.q.trim();
       if ([...q].length < 2) return fail("invalid_request", "搜索词需要 2 到 200 个字符。");
       const query = (mode: "selected" | "all") => ({ mode, window: args.window, by: "timeline", category: args.category ?? null, q, limit: args.limit, cursor: null } as const);
-      let res = await recent(`items:${JSON.stringify(query("selected"))}`, () => v1Items(query("selected")));
+      let res = await v1Items(query("selected"));
       let scope = "精选";
       if (res.items.length === 0) {
-        res = await recent(`items:${JSON.stringify(query("all"))}`, () => v1Items(query("all")));
+        res = await v1Items(query("all"));
         scope = "全部公开（精选无结果，已扩展）";
       }
       return ok(itemsText(`${SITE.name} 搜索「${q}」｜${args.window}｜${scope}（${res.items.length} 条）`, res), { schemaVersion: 1, query: res.query, items: res.items });
@@ -160,7 +146,7 @@ export function buildMcpServer(): McpServer {
       annotations: ANNOTATIONS,
     },
     safe(T.hot, async (args: z.infer<typeof HOT_INPUT>) => {
-      const all = await recent("hot", () => v1HotTopics());
+      const all = await v1HotTopics();
       const items = all.items.slice(0, args.limit);
       const lines = [`${SITE.name} 当前热点（${items.length} 个）`, ""];
       for (const t of items) {
@@ -202,7 +188,7 @@ export function buildMcpServer(): McpServer {
     },
     safe(T.daily, async (args: z.infer<typeof DAILY_INPUT>) => {
       if (args.date && !isValidDate(args.date)) return fail("invalid_request", `${args.date} 不是有效日期。`);
-      const res = await recent(`daily:${args.date ?? "latest"}`, () => v1Daily(args.date ?? "latest"));
+      const res = await v1Daily(args.date ?? "latest");
       if (!res) return fail("not_found", args.date ? `没有 ${args.date} 的公开${withSubject("日报")}。` : `还没有公开的${withSubject("日报")}。`);
       const r = res.report;
       const lines = [`${SITE.name} ${withSubject("日报")} · ${r.date}`];

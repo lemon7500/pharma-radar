@@ -1,10 +1,11 @@
+import { restrictedStory, visibleStoryTitle } from "./story-scope.ts";
 // Stories (events) and the hot ranking through the public read layer. The website sees heat values;
 // v1 / MCP / Skill only see ranks and counts.
 import { registerPublicCacheReset } from "./cache-permissions.ts";
 import type { HeatPoint, HotResponse, StoryDetail, StoryReportView } from "@aihot/contracts/site";
 import { sql } from "../db.ts";
 import { proxiedImage, proxiedImageSet } from "../media/imgproxy.ts";
-import { latestHotRanking, rankingExtras } from "../events/hot-read.ts";
+import { queryLatestHotRanking, rankingExtras } from "../events/hot-read.ts";
 import { behindSources, sourceClocks } from "../events/hot.ts";
 import { storyStatusFor } from "../events/digest.ts";
 import { itemUrl, storyApiUrl, storyUrl } from "./links.ts";
@@ -90,8 +91,9 @@ function reportView(r: ReportRow): StoryReportView {
 }
 
 async function storyContent(storyId: number, now: Date) {
-  const [s] = await sql<{ public_id: string; title: string; summary: string | null; first_report_at: Date | null; latest_at: Date | null; digest: string | null; digest_updated_at: Date | null; latest: string | null }[]>`
-    SELECT public_id::text, title, summary, first_report_at, latest_at, digest, digest_updated_at, latest FROM stories WHERE id = ${storyId}`;
+  const [s] = await sql<{ public_id: string; restricted: boolean; title: string; summary: string | null; first_report_at: Date | null; latest_at: Date | null; digest: string | null; digest_updated_at: Date | null; latest: string | null }[]>`
+    SELECT public_id::text, title, summary, first_report_at, latest_at, digest, digest_updated_at, latest,
+      ${restrictedStory(sql`st.id`)} AS restricted FROM stories st WHERE id = ${storyId}`;
   if (!s) return null;
   const reports = await storyReports(storyId, now);
   if (reports.length === 0) return null;
@@ -107,16 +109,21 @@ async function storyContent(storyId: number, now: Date) {
       const members = byFact.get(f.id)!;
       const rep = [...members].sort((a, b) => Number(b.first_party) - Number(a.first_party) || Number(b.selected) - Number(a.selected) || a.at.getTime() - b.at.getTime())[0]!;
       const first = members.reduce((m, r) => (r.at < m ? r.at : m), members[0]!.at);
-      return { factId: f.public_id, title: f.title, occurredAt: f.occurred_at?.toISOString() ?? null, firstReportAt: first.toISOString(), reportCount: members.length, representative: rep };
+      return { factId: f.public_id, title: s.restricted ? rep.title : f.title, occurredAt: f.occurred_at?.toISOString() ?? null, firstReportAt: first.toISOString(), reportCount: members.length, representative: rep };
     })
     .sort((a, b) => Date.parse(b.firstReportAt) - Date.parse(a.firstReportAt));
 
+  if (s.restricted) {
+    s.title = reports[0]!.title;
+    s.summary = s.digest = s.latest = null;
+    s.digest_updated_at = s.first_report_at = s.latest_at = null;
+  }
   return { s, reports, developments };
 }
 
 async function relatedStories(storyId: number) {
   return sql<{ public_id: string; title: string; relation: "storyline" | "related"; latest_at: Date | null }[]>`
-    SELECT st.public_id::text, st.title, l.relation, st.latest_at FROM story_links l JOIN stories st ON st.id = l.other_id
+    SELECT st.public_id::text, ${visibleStoryTitle} AS title, l.relation, st.latest_at FROM story_links l JOIN stories st ON st.id = l.other_id
     WHERE l.story_id = ${storyId} AND st.merged_into IS NULL ORDER BY st.latest_at DESC NULLS LAST LIMIT 8`;
 }
 
@@ -130,7 +137,7 @@ export async function loadStoryDetail(storyId: number, now = new Date()): Promis
              AND participant_key NOT IN (SELECT participant_key FROM story_signals x WHERE x.story_id = ${storyId} AND x.observed_at <= ${now}::timestamptz - interval '6 hours')) AS p6,
            count(*) FILTER (WHERE kind = 'editorial' AND observed_at > ${now}::timestamptz - interval '24 hours') AS r24
     FROM story_signals WHERE story_id = ${storyId} AND observed_at <= ${now}`;
-  const ranking = await latestHotRanking();
+  const ranking = await queryLatestHotRanking();
   const entry = ranking?.entries.find((e) => e.storyId === storyId) ?? null;
   // Only hours observed in full are drawn (the chart leaves a gap otherwise).
   const heat = await sql<{ hour: Date; heat: number; participants: number }[]>`
@@ -236,7 +243,7 @@ async function queryHotCovers(entries: Array<{ storyId: number; representativeIt
 }
 
 export async function loadHot(): Promise<HotResponse> {
-  const ranking = await latestHotRanking();
+  const ranking = await queryLatestHotRanking();
   if (!ranking) return { computedAt: null, ruleVersion: null, windowHours: 48, entries: [] };
   const at = new Date(ranking.computedAt);
   const [sparks, covers, extras] = await Promise.all([
@@ -285,7 +292,7 @@ export async function loadHot(): Promise<HotResponse> {
 // ---------------------------------------------------------------------------
 
 export async function v1HotTopics() {
-  const ranking = await latestHotRanking();
+  const ranking = await queryLatestHotRanking();
   const items = (ranking?.entries ?? []).map((e) => ({
     rank: e.rank,
     id: e.representativeItemId ?? e.storyPublicId,

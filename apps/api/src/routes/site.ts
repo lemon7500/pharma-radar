@@ -91,7 +91,7 @@ function itemNotFound(req: FastifyRequest, reply: FastifyReply) {
 export function registerSite(app: FastifyInstance) {
   app.get("/api/site/research/overview", siteHandler(async (req, reply) => {
     const body = await researchOverview();
-    return sendJsonWithEtag(req, reply, body, { etagPrefix:"research",cacheControl:cacheUntil(reply,60,body.refreshAt) });
+    return sendJsonWithEtag(req, reply, body, { etagPrefix:"research",cacheControl:body.hot || body.selected.some(i => i.story) || body.latest.some(i => i.story) ? REPORT_CACHE_CONTROL : cacheUntil(reply,60,body.refreshAt) });
   }));
   app.get("/api/site/research/topics", siteHandler(async (req, reply) => sendJsonWithEtag(req, reply, { topics:await researchTopics() }, { etagPrefix:"research-topics", cacheControl:"public, max-age=60, s-maxage=60" })));
   app.get("/api/site/research/topics/:slug", siteHandler(async (req, reply) => {
@@ -99,7 +99,7 @@ export function registerSite(app: FastifyInstance) {
     const area = RESEARCH_AREAS.some(a => a.key === q.area) ? q.area as ResearchArea : undefined;
     const data = await researchTopicPage((req.params as { slug:string }).slug, Number(q.page || 1), area, { from:q.from, to:q.to });
     if (!data) return sendProblem(req, reply, { status:404, code:"not_found", detail:"topic page not found", cacheControl:"public, max-age=60" });
-    return sendJsonWithEtag(req, reply, data, { etagPrefix:"research-topic", cacheControl:"public, max-age=60, s-maxage=60" });
+    return sendJsonWithEtag(req, reply, data, { etagPrefix:"research-topic", cacheControl:data.items.some(i => i.story) ? REPORT_CACHE_CONTROL : "public, max-age=60, s-maxage=60" });
   }));
   app.get("/api/site/meta", siteHandler(async (req, reply) => {
     return sendJsonWithEtag(req, reply, siteMeta(), { etagPrefix: "meta", cacheControl: "public, max-age=60, s-maxage=60" });
@@ -117,7 +117,7 @@ export function registerSite(app: FastifyInstance) {
       unfiltered ? loadHotStrip() : null,
     ]);
     const body = { ...data, hot, generatedAt: new Date().toISOString() };
-    const cc = cacheUntil(reply, 60, data.refreshAt);
+    const cc = hot || data.cards.some(c => c.item.story || c.group?.story || c.group?.latestDevelopment) ? REPORT_CACHE_CONTROL : cacheUntil(reply, 60, data.refreshAt);
     return sendJsonWithEtag(req, reply, body, { etagPrefix: "tl", cacheControl: cc, etagOf: { ...data, hot } });
   }));
 
@@ -206,7 +206,7 @@ export function registerSite(app: FastifyInstance) {
     const page = Number(looseQuery(req).page ?? 1);
     const data = Number.isInteger(page) ? await loadTopicPage(slug, page) : null;
     if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "topic page not found", cacheControl: "public, max-age=60" });
-    return sendJsonWithEtag(req, reply, data, { etagPrefix: "topic", cacheControl: "public, max-age=60, s-maxage=60" });
+    return sendJsonWithEtag(req, reply, data, { etagPrefix: "topic", cacheControl: data.items.some(i => i.story) ? REPORT_CACHE_CONTROL : "public, max-age=60, s-maxage=60" });
   }));
 
   registerFeedback(app);
@@ -214,7 +214,7 @@ export function registerSite(app: FastifyInstance) {
 
   app.get("/api/site/hot", siteHandler(async (req, reply) => {
     const data = await loadHot();
-    return sendJsonWithEtag(req, reply, data, { etagPrefix: "hot", cacheControl: "public, max-age=30, s-maxage=30" });
+    return sendJsonWithEtag(req, reply, data, { etagPrefix: "hot", cacheControl: "public, no-cache, must-revalidate" });
   }));
 
   app.get("/api/site/stories/:publicId", siteHandler(async (req, reply) => {
@@ -223,10 +223,10 @@ export function registerSite(app: FastifyInstance) {
     if (found.kind === "merged") {
       return reply.code(308).header("Location", `/api/site/stories/${found.target}`).header("Cache-Control", "public, max-age=300").send({ mergedInto: found.target });
     }
-    if (found.kind === "not_found") return sendProblem(req, reply, { status: 404, code: "not_found", detail: "story not found", cacheControl: "public, max-age=60" });
+    if (found.kind === "not_found") return sendProblem(req, reply, { status: 404, code: "not_found", detail: "story not found", cacheControl: "public, no-cache, must-revalidate" });
     const data = await loadStoryDetail(found.storyId);
-    if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "story not public", cacheControl: "public, max-age=60" });
-    return sendJsonWithEtag(req, reply, data, { etagPrefix: "story", cacheControl: "public, max-age=60, s-maxage=60" });
+    if (!data) return sendProblem(req, reply, { status: 404, code: "not_found", detail: "story not public", cacheControl: "public, no-cache, must-revalidate" });
+    return sendJsonWithEtag(req, reply, data, { etagPrefix: "story", cacheControl: "public, no-cache, must-revalidate" });
   }));
 
   app.get("/api/site/reports/:kind", siteHandler(async (req, reply) => {

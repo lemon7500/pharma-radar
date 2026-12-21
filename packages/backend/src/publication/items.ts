@@ -1,3 +1,4 @@
+import { visibleStoryTitle } from "./story-scope.ts";
 // Public read layer, item level. Every exit (site API, v1, RSS, MCP, sitemap) reads
 // items through these functions; visibility, release gate and body licences are applied here.
 import type { CategoryKey, ChannelKey } from "@aihot/contracts/taxonomy";
@@ -69,7 +70,7 @@ export const ITEM_COLUMNS = sql`
   (p.syndicate AND s.site_fulltext AND s.syndicate_fulltext) AS syndicate, p.indexable, p.visible_after, p.backfill, p.fact_id, p.story_id,
   s.id AS source_id, s.name AS source_name, s.kind AS source_kind, s.participation_mode AS source_mode, s.site_fulltext AS source_site_fulltext, s.icon_url AS source_icon,
   CASE WHEN s.site_fulltext THEN a.x_post END AS x_post, a.author, a.language,
-  st.public_id::text AS story_public_id, st.title AS story_title,
+  st.public_id::text AS story_public_id, ${visibleStoryTitle} AS story_title,
   CASE WHEN p.channel = 'x' AND s.site_fulltext THEN tr.body_text END AS zh_text,
   CASE WHEN s.site_fulltext THEN qt.text_zh END AS quoted_zh`;
 
