@@ -1,5 +1,6 @@
 // A short database lock makes admission atomic; uploads never hold a transaction open.
 import { randomUUID } from "node:crypto";
+import { allowsFeedbackForwarding } from "@aihot/contracts/feedback";
 import { sql, type Tx } from "../db.ts";
 import { config } from "../config.ts";
 import { durableStorageConfigured, removeDurableFile } from "./durable-files.ts";
@@ -121,8 +122,10 @@ export async function finishFeedback(reservation: FeedbackReservation, input: { 
     const [attempt] = await tx<{ id: string; storage_remote: boolean }[]>`SELECT id, storage_remote FROM feedback_submission_attempts
       WHERE id = ${reservation.id}::uuid AND state = 'pending' AND lease_until > now() FOR UPDATE`;
     if (!attempt) throw new FeedbackRejected(409, "submission_expired", "本次提交已超时，请保留草稿并重新发送。", 5);
+    // No retry marker for private submissions, even if the installation later changes its policy.
+    const pending = allowsFeedbackForwarding() ? "pending" : null;
     const [row] = await tx<{ id: number }[]>`INSERT INTO feedback (content, email, page_url, screenshot_key, screenshot_bytes, screenshot_remote, source_hash, forward_error)
-      VALUES (${input.content}, ${input.email}, ${input.pageUrl}, ${input.screenshotKey}, ${input.screenshotBytes}, ${attempt.storage_remote}, ${reservation.source}, 'pending') RETURNING id`;
+      VALUES (${input.content}, ${input.email}, ${input.pageUrl}, ${input.screenshotKey}, ${input.screenshotBytes}, ${attempt.storage_remote}, ${reservation.source}, ${pending}) RETURNING id`;
     await tx`UPDATE feedback_submission_attempts SET state = 'succeeded', finished_at = now() WHERE id = ${reservation.id}::uuid`;
     await tx`UPDATE feedback_submission_receipts SET feedback_id = ${row!.id}, updated_at = now()
       WHERE source_hash = ${reservation.source} AND submission_id = ${reservation.submissionId}::uuid AND active_attempt = ${reservation.id}::uuid`;
