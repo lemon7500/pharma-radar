@@ -1,4 +1,4 @@
-import type { BackfillHistory, ResearchWait } from "@aihot/contracts/research-wait";
+import { isBackfillStreak, type BackfillStage, type BackfillHistory, type ResearchWait } from "@aihot/contracts/research-wait";
 
 type Counts = { total: number; waiting: number; retrying: number; breakdown?: ResearchWait };
 const count = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0;
@@ -65,10 +65,23 @@ export function backfillSummary(h?: BackfillHistory) {
     processed: h.processedItems, failed: h.failedItems };
 }
 
-export type BackfillState = { paused: boolean; pauseReason: string | null };
+export type BackfillState = { paused: boolean; pauseReason: string | null; failureStages?: readonly BackfillStage[] };
+
+const stageNames: Record<BackfillStage, string> = {
+  material: "准备材料", claim: "领取任务", model: "模型处理",
+  "provider-rejected": "连接失败或服务拒绝", "unknown-receipt": "请求结果未知",
+  "model-output": "模型输出不可用", validation: "研究信息校验",
+  commit: "保存前核对或写入", publication: "归并或发布",
+};
+
+export function backfillTrace({ paused, failureStages }: BackfillState) {
+  return paused && isBackfillStreak(failureStages)
+    ? failureStages.map(stage => stageNames[stage]).join(" → ") : null;
+}
 
 export function backfillChanged(opened: BackfillState, current: BackfillState) {
-  return opened.paused !== current.paused || opened.pauseReason !== current.pauseReason;
+  return opened.paused !== current.paused || opened.pauseReason !== current.pauseReason ||
+    backfillTrace(opened) !== backfillTrace(current);
 }
 
 export function backfillFailure(requestId: unknown) {

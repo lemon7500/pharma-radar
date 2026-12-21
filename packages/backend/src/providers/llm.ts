@@ -95,6 +95,8 @@ export interface ChatJsonOptions<S extends z.ZodType> {
   temperature?: number;
   maxTokens?: number;
   attemptTag?: string;
+  /** Report a newly persisted unknown outcome separately. Does not affect billing or retry policy. */
+  reportCommittedUnknown?: boolean;
   timeoutMs?: number;
   /** false: the model answers in its own text format (no JSON mode); `parse` turns it into the schema's input. */
   json?: boolean;
@@ -210,6 +212,7 @@ export async function chatJson<S extends z.ZodType>(opts: ChatJsonOptions<S>): P
       identity: { model: spec.model, promptVersion: opts.promptVersion, system: sha256(opts.system), user: sha256(userText), temperature, maxTokens, extra: spec.extra ?? null },
       requestSummary: { promptVersion: opts.promptVersion, systemHash: sha256(opts.system), userHash: sha256(userText), userChars: userText.length, temperature, maxTokens },
       attemptTag: opts.attemptTag,
+      reportCommittedUnknown: opts.reportCommittedUnknown,
     },
     async ({ observeRequestId }) => {
       const started = Date.now();

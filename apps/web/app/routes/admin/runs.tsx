@@ -8,7 +8,7 @@ import { useAdminAction } from "../../features/admin/action";
 import { budgetClock, budgetTiming, type ModelBudget } from "../../features/admin/budget";
 import { HEALTH_LABEL } from "../../features/admin/labels";
 import type { BackfillHistory, ResearchWait } from "@aihot/contracts/research-wait";
-import { backfillChanged, backfillFailure, backfillLabel, confirmsBackfill, backfillSummary, waitSummary, type BackfillState } from "../../features/admin/research-wait";
+import { backfillTrace, backfillChanged, backfillFailure, backfillLabel, confirmsBackfill, backfillSummary, waitSummary, type BackfillState } from "../../features/admin/research-wait";
 import type { SourceFetch } from "@aihot/contracts/source-fetch";
 import { cleanFetch, fetchLabel } from "../../features/admin/source-fetch";
 import { scheduleNote, sourceIssue, sourceTime, sourceTimes } from "../../features/admin/source-health";
@@ -31,7 +31,7 @@ interface Runs {
   };
   deferredEvents:Array<{queue:string;reason:string;service:string|null;n:number;next:string;oldest:string}>;
   modelBudget: ModelBudget;
-  research:{breakdown?:ResearchWait;history?:BackfillHistory;rejected:number;rejectedFields:Array<{reason:string;count:number}>;processingVersion:string;total:number;ready:number;insufficient:number;waiting:number;retrying:number;attempted:number;database_bytes:string|number;requests:number;cost:string|null;paused:boolean;pauseReason:string|null};
+  research:BackfillState & {breakdown?:ResearchWait;history?:BackfillHistory;rejected:number;rejectedFields:Array<{reason:string;count:number}>;processingVersion:string;total:number;ready:number;insufficient:number;waiting:number;retrying:number;attempted:number;database_bytes:string|number;requests:number;cost:string|null};
   checkedAt: string;
   processes: Array<{ role: string; pid: number; host: string; release: string; startedAt: string; at: string; alive: boolean; mode?:string; status?:string }>;
   jobs: Row[];
@@ -265,6 +265,7 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
     setBackfill(null);
     setBackfillError("");
   }, []);
+  const failureTrace = backfillTrace(r.research);
   const staleBackfill = backfill !== null && backfillChanged(backfill, r.research);
 
   // Live view: refresh every 20 s while visible.
@@ -349,12 +350,14 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
         {backfillError && <p role="alert" className="break-words text-hot">{backfillError}</p>}
       </ReasonDialog>
       <div className="mb-5"><Card title="研究整理与资源用量" right={<Button size="sm" disabled={busy || refresh.state !== "idle" || backfill !== null} onClick={() => {
-        const state = { paused: r.research.paused, pauseReason: r.research.pauseReason };
+        const state = { paused: r.research.paused, pauseReason: r.research.pauseReason, failureStages: r.research.failureStages };
         openedBackfill.current = state;
         setBackfill(state);
       }}>{r.research.paused?'恢复渐进回填':'暂停渐进回填'}</Button>}>
         {r.research.paused && <p className="mb-4 text-[13px] text-hot">已暂停：{r.research.pauseReason || '管理员暂停'}</p>}
         <div className="grid grid-cols-2 gap-4 text-[13px]"><p>导读已整理 <strong>{r.research.ready}</strong> / {r.research.total}</p><p>材料不足 <strong>{r.research.insufficient}</strong></p><p>未整理或版本待更新 <strong>{r.research.waiting}</strong></p><p>字段有拒收 <strong>{r.research.rejected}</strong></p><p>待重试 <strong>{r.research.retrying}</strong></p><p>全库近 24 小时已占名额 <strong>{r.research.attempted}</strong> / 20</p><p>数据库 <strong>{(Number(r.research.database_bytes)/1048576).toFixed(1)}</strong> MiB</p><p>24 小时回填模型请求 <strong>{r.research.requests}</strong> 次</p><p>已记录费用 <strong>{r.research.cost === null ? "服务商未提供" : Number(r.research.cost).toFixed(4)}</strong></p></div>
+        {failureTrace && <p className="mb-4 text-[13px] leading-6 text-ink-2">连续三篇失败的环节（从早到晚）<br />{failureTrace}<br />请先核对任务与回执。仅凭失败环节无法判断调用次数或计费情况。
+          {r.research.failureStages?.includes("unknown-receipt") && <>请求结果未知时，请先核对服务商账单。无法确认时保留阻断。</>}</p>}
         <ResearchWaitPanel research={r.research} last={r.jobs.find(j => j.job === "research.backfill")} />
         <p className="mt-4 text-[12px] text-ink-3">当前处理版本为 {r.research.processingVersion}。待整理含未整理或版本待更新的资料。请求次数和费用只统计近 24 小时的研究回填，包含重试。完整用量和账单请在服务商核对。暂停后保留正常采集与阅读。</p><Json value={r.research.rejectedFields} label="字段拒收原因统计" />
       </Card></div>

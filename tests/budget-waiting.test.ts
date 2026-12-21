@@ -1,5 +1,5 @@
 // Every write is confined to the local throwaway test DB; providers use local stubs only.
-import { stub, tag } from "./setup.ts";
+import { Reply, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { setResearchBackfillPaused } from "@aihot/backend/admin/runs";
@@ -15,7 +15,7 @@ import { readServiceBudget } from "@aihot/backend/providers/budget";
 import { MODELS, ModelOutputError } from "@aihot/backend/providers/llm";
 import { BudgetExceededError, paidRequest, ProviderRejectedError, ReceiptBusyError, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
 import { publishArticle } from "@aihot/backend/publication/publish";
-import { backfillResearch, claimResearchBackfill, releaseResearchBackfillClaim, researchBackfillPaused } from "@aihot/backend/research/backfill";
+import { backfillResearch, claimResearchBackfill, releaseResearchBackfillClaim, researchBackfillPaused, researchBackfillState } from "@aihot/backend/research/backfill";
 import { normalizeBibliography } from "@aihot/backend/research/profile";
 
 const T = tag(), SOURCE = `budget-wait-${T}`;
@@ -203,10 +203,12 @@ test("releasing an old claim preserves a later reservation and its retry schedul
   } finally { await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=${id}`; }
 });
 
-async function withBackfillProvider(run: (provider: Awaited<ReturnType<typeof stub>>, name: string) => Promise<void>, beforeReply?: () => Promise<void>) {
+async function withBackfillProvider(run: (provider: Awaited<ReturnType<typeof stub>>, name: string) => Promise<void>, beforeReply?: () => Promise<void>, response?: () => Reply | undefined) {
   const name = await service(100), model = `budget-wait-model-${tag()}`;
   const provider = await stub(async () => {
     await beforeReply?.();
+    const reply = response?.();
+    if (reply) return reply;
     return { choices: [{ message: { content: JSON.stringify({ research: { areas: [], foci: [], evidenceStages: [], claims: {} } }) }, finish_reason: "stop" }] };
   });
   const environment = ["RESEARCH_BACKFILL_ENABLED", "MODEL_CALLS_ENABLED", "STRUCTURE_MODEL", "BUDGET_WAIT_TEST_BASE_URL", "BUDGET_WAIT_TEST_API_KEY"];
@@ -729,7 +731,331 @@ test("three consecutive failures durably auto-pause with exactly one transition"
       AND action='research.backfill.pause' AND subject='research.backfill' ORDER BY id DESC`;
     assert.equal(rows.length, count!.n + 1);
     assert.deepEqual(rows[0]!.before, { paused: false });
-    assert.deepEqual(rows[0]!.after, { paused: true });
-    assert.deepEqual((await pauseRow())!.value, { paused: true, reason: rows[0]!.reason });
+    const failureStages = Array(3).fill("material");
+    assert.deepEqual(rows[0]!.after, { paused: true, failureStages });
+    assert.deepEqual((await pauseRow())!.value, { paused: true, reason: rows[0]!.reason, failureStages });
   });
+});
+
+for (const mode of ["model-output", "provider-rejected", "commit"] as const) {
+  test("auto-pause persists only safe ordered diagnostics for " + mode, async () => {
+    const ids = [await article(), await article(), await article()];
+    let key = "";
+    await withBackfillProvider(async provider => {
+      try {
+        const result = await backfillResearch({ articleIds: ids, enrichMaterial: async id => { key = id; } });
+        assert.deepEqual([result.failed, result.processed, provider.hits()], [3, 0, 3]);
+        const state = await researchBackfillState();
+        assert.equal(state.paused, true);
+        assert.deepEqual(state.failureStages, [mode, mode, mode]);
+        assert.deepEqual((await pauseRow())!.value, { paused: true, reason: state.pauseReason, failureStages: [mode, mode, mode] });
+        assert.equal((await backfillResearch({ articleIds: ids })).disabled, true);
+        assert.equal(provider.hits(), 3);
+        await setResearchBackfillPaused(false, "Reviewed", T);
+        assert.deepEqual(await researchBackfillState(), { paused: false, pauseReason: "Reviewed" });
+      } finally {
+        await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=ANY(${ids}::text[])`;
+      }
+    }, async () => {
+      if (mode === "commit") {
+        await sql`UPDATE articles SET research_abstract=${body + " Changed after claim."} WHERE id=${key}`;
+      }
+    }, () => mode === "commit" ? undefined : new Reply(mode === "model-output" ? 200 : 503, { detail: "private fixture" }));
+  });
+}
+
+test("only consecutive failures are saved, in order, even with mixed claim counts", async () => {
+  const ids = [await article(), await article(), await article(), await article(), await article()];
+  let reads = 0;
+  await withBackfillProvider(async provider => {
+    try {
+      const result = await backfillResearch({ articleIds: ids, enrichMaterial: async () => {
+        if (![2, 4].includes(++reads)) throw new Error("fixture details");
+      } });
+      assert.deepEqual([reads, result.failed, result.processed, provider.hits()], [5, 4, 1, 2]);
+      assert.deepEqual((await researchBackfillState()).failureStages, ["material", "model-output", "material"]);
+    } finally {
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=ANY(${ids}::text[])`;
+    }
+  }, undefined, () => reads === 4 ? new Reply(200, {}) : undefined);
+});
+
+test("existing unknown receipts block repeat calls after papers become eligible again", async () => {
+  const ids = [await article(), await article(), await article()];
+  await withBackfillProvider(async (provider, name) => {
+    const options = { articleIds: ids, enrichMaterial: async () => {} };
+    try {
+      assert.equal((await backfillResearch(options)).failed, 3);
+      await setResearchBackfillPaused(false, "Review synthetic receipts", T);
+      // Model three matching unresolved receipts in this isolated service only.
+      const changed = await sql`WITH unresolved AS (
+        UPDATE receipts SET status='unknown',error=NULL WHERE service=${name} AND status='failed' RETURNING id,attempts
+      ) UPDATE receipt_attempts a SET status='unknown',error=NULL FROM unresolved r
+        WHERE a.receipt_id=r.id AND a.attempt=r.attempts AND a.status='failed'`;
+      assert.equal(changed.count, 3);
+      await sql`UPDATE articles SET research_backfill_attempted_at=now()-interval '25 hours',
+        research_retry_at=now()-interval '1 hour' WHERE id=ANY(${ids}::text[])`;
+      const hits = provider.hits();
+      assert.equal((await backfillResearch(options)).failed, 3);
+      assert.deepEqual([hits, provider.hits()], [3, 3]);
+      assert.deepEqual((await researchBackfillState()).failureStages, Array(3).fill("unknown-receipt"));
+      assert.equal((await sql`SELECT id FROM receipts WHERE service=${name} AND status='unknown'`).length, 3);
+    } finally {
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=ANY(${ids}::text[])`;
+    }
+  }, undefined, () => new Reply(503, {}));
+});
+
+test("legacy, malformed and unrelated holds expose no failure stages", async () => {
+  await withBackfillProvider(async () => {
+    const reason = "研究整理连续失败 3 次，已自动暂停旧稿整理；请核对任务和模型服务";
+    for (const value of [
+      { paused: true, reason }, { paused: true, reason, failureStages: ["model", "model"] },
+      { paused: true, reason, failureStages: ["material", "__proto__", "commit"] },
+      { paused: true, reason: "Manual", failureStages: Array(3).fill("model") },
+      { paused: false, reason, failureStages: Array(3).fill("model") },
+    ]) {
+      await sql`INSERT INTO settings(key,value) VALUES('research.backfill.paused',${sql.json(value as never)})
+        ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`;
+      assert.deepEqual(await researchBackfillState(), { paused: value.paused, pauseReason: value.reason });
+    }
+  });
+});
+
+test("publication outages preserve completed work, stop on the third paper and resume without another paid request", async () => {
+  const ids = [await article(), await article(), await article(), await article()];
+  const enrichMaterial = async () => {};
+  await sql`UPDATE articles SET research_retry_at=date_trunc('second',now())-interval '1.123456 seconds'
+    WHERE id=ANY(${ids}::text[])`;
+  await withBackfillProvider(async (provider, name) => {
+    try {
+      await sql`ALTER TABLE publications ADD CONSTRAINT test_backfill_projection CHECK(false) NOT VALID`;
+      try {
+        const result = await backfillResearch({ articleIds: ids, enrichMaterial });
+        assert.deepEqual([result.processed, result.failed, provider.hits()], [0, 3, 3]);
+        assert.deepEqual((await researchBackfillState()).failureStages, Array(3).fill("publication"));
+      } finally {
+        await sql`ALTER TABLE publications DROP CONSTRAINT test_backfill_projection`;
+      }
+      const saved = await sql<{ id: string }[]>`SELECT id FROM articles WHERE id=ANY(${ids}::text[])
+        AND research_retry_at=research_checked_at+interval '24 hours' AND research_backfill_attempted_at IS NOT NULL`;
+      assert.equal(saved.length, 3);
+      assert.equal((await sql`SELECT id FROM receipts WHERE service=${name} AND status='completed'`).length, 3);
+      const articleIds = saved.map(row => row.id);
+      await sql`UPDATE articles SET research_backfill_attempted_at=now()-interval '25 hours',
+        research_retry_at=now()-interval '1 hour' WHERE id=ANY(${articleIds}::text[])`;
+      await setResearchBackfillPaused(false, "Resume after projection recovery", T);
+      const second = await backfillResearch({ articleIds, enrichMaterial });
+      assert.deepEqual([second.processed, second.failed, provider.hits()], [3, 0, 3]);
+      assert.equal((await sql`SELECT id FROM articles WHERE id=ANY(${articleIds}::text[]) AND research_retry_at IS NULL`).length, 3);
+      assert.equal((await sql`SELECT attempt FROM receipt_attempts WHERE service=${name}`).length, 3);
+    } finally {
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=ANY(${ids}::text[])`;
+    }
+  });
+});
+
+test("a failed DOI representative projection rolls back the alias and keeps its retry reachable", async () => {
+  const anchor = await article(), id = await article();
+  await sql`UPDATE articles SET discovered_at=now()-interval '1 day' WHERE id=${anchor}`;
+  await sql`UPDATE articles SET bibliography=(SELECT bibliography FROM articles WHERE id=${anchor}),
+    research_retry_at=now()-interval '1 hour' WHERE id=${id}`;
+  const options = { articleIds: [id], enrichMaterial: async () => {} };
+  await withBackfillProvider(async provider => {
+    try {
+      // The alias becomes ineligible. Only the later write of the representative fails.
+      await sql`ALTER TABLE publications ADD CONSTRAINT test_backfill_anchor CHECK(NOT eligible) NOT VALID`;
+      try {
+        const first = await backfillResearch(options);
+        assert.deepEqual([first.processed, first.failed], [0, 1]);
+      } finally {
+        await sql`ALTER TABLE publications DROP CONSTRAINT test_backfill_anchor`;
+      }
+      const [saved] = await sql`SELECT canonical_article_id,eligible,research_retry_at>now() AS scheduled
+        FROM articles a JOIN publications p ON a.id=p.article_id WHERE a.id=${id}`;
+      assert.deepEqual([saved!.canonical_article_id, saved!.eligible, saved!.scheduled], [null, true, true]);
+      await sql`UPDATE articles SET research_backfill_attempted_at=now()-interval '25 hours',
+        research_retry_at=now()-interval '1 hour' WHERE id=${id}`;
+      const second = await backfillResearch(options);
+      assert.deepEqual([second.processed, second.failed, provider.hits()], [1, 0, 1]);
+      const [pair] = await sql`SELECT a.canonical_article_id,p.eligible,r.eligible AS visible,a.research_retry_at
+        FROM articles a JOIN publications p ON p.article_id=a.id JOIN publications r ON r.article_id=${anchor} WHERE a.id=${id}`;
+      assert.deepEqual([pair!.canonical_article_id, pair!.eligible, pair!.visible, pair!.research_retry_at], [anchor, false, true, null]);
+    } finally {
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=${id}`;
+    }
+  });
+});
+
+test("a new retry schedule during a paid request prevents a stale profile commit", async () => {
+  const id = await article();
+  const future = new Date(Date.now()+48*3_600_000);
+  await withBackfillProvider(async (provider, name) => {
+    try {
+      const result = await backfillResearch({ articleIds: [id], enrichMaterial: async () => {} });
+      const [row] = await sql`SELECT research_enriched_at,research_retry_at FROM articles WHERE id=${id}`;
+      assert.deepEqual([result.processed, provider.hits(), row!.research_enriched_at, row!.research_retry_at], [0, 1, null, future]);
+      assert.equal((await sql`SELECT id FROM receipts WHERE service=${name} AND status='received'`).length, 1);
+    } finally {
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=${id}`;
+    }
+  }, async () => { await sql`UPDATE articles SET research_retry_at=${future} WHERE id=${id}`; });
+});
+
+test("cancelling or replacing a due retry during free refresh stops admission before billing", async () => {
+  const ids = [await article(), await article()];
+  await sql`UPDATE articles SET research_retry_at=date_trunc('second',now())-interval '1.123456 seconds'
+    WHERE id=ANY(${ids}::text[])`;
+  await withBackfillProvider(async provider => {
+    try {
+      const result = await backfillResearch({ articleIds: ids, enrichMaterial: async id => {
+        await sql`UPDATE articles SET research_retry_at=CASE WHEN id=${ids[0]!} THEN NULL
+          ELSE research_retry_at+interval '1 microsecond' END WHERE id=${id}`;
+      } });
+      assert.deepEqual([result.processed, result.failed, provider.hits()], [0, 0, 0]);
+    } finally {
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=ANY(${ids}::text[])`;
+    }
+  });
+});
+
+test("a failed fallback projection cannot prevent the third failure from persisting a safety stop", async () => {
+  const ids = [await article(), await article(), await article()];
+  await withBackfillProvider(async provider => {
+    let attempts = 0;
+    try {
+      await assert.rejects(backfillResearch({ articleIds: ids, enrichMaterial: async () => {
+        if (++attempts === 3) await sql`ALTER TABLE publications ADD CONSTRAINT test_backfill_fallback CHECK(false) NOT VALID`;
+        throw new Error("fixture material failure");
+      } }), { code: "23514" });
+      assert.deepEqual((await researchBackfillState()).failureStages, Array(3).fill("material"));
+      assert.equal(provider.hits(), 0);
+    } finally {
+      await sql`ALTER TABLE publications DROP CONSTRAINT IF EXISTS test_backfill_fallback`;
+    }
+  });
+});
+
+test("even persistent fallback failures stop at three papers and surface the original projection error", async () => {
+  const ids = [await article(), await article(), await article(), await article()];
+  await withBackfillProvider(async provider => {
+    let attempts = 0;
+    await sql`ALTER TABLE publications ADD CONSTRAINT test_backfill_all_fallbacks CHECK(false) NOT VALID`;
+    try {
+      await assert.rejects(backfillResearch({ articleIds: ids, enrichMaterial: async () => {
+        attempts++;
+        throw new Error("fixture material failure");
+      } }), { code: "23514" });
+      assert.deepEqual([attempts, provider.hits()], [3, 0]);
+      assert.deepEqual((await researchBackfillState()).failureStages, Array(3).fill("material"));
+      assert.equal((await sql`SELECT id FROM articles WHERE id=ANY(${ids}::text[]) AND research_retry_at>now()`).length, 3);
+    } finally {
+      await sql`ALTER TABLE publications DROP CONSTRAINT test_backfill_all_fallbacks`;
+    }
+  });
+});
+
+test("an unused reservation can be released without replacing a newer schedule or revision", async () => {
+  for (const change of ["retry", "revision"]) {
+    const id = await article();
+    assert.equal(await claimResearchBackfill(id), true);
+    const [claim] = await sql<{ at: Date; revision: number }[]>`SELECT research_backfill_attempted_at AS at, revision FROM articles WHERE id=${id}`;
+    const next = change === "retry" ? new Date(Date.now()+48*3_600_000) : null;
+    await sql`UPDATE articles SET research_retry_at=${next},revision=revision+${next ? 0 : 1} WHERE id=${id}`;
+    assert.equal(await releaseResearchBackfillClaim(id, claim!.at, new Date(Date.now()+60_000),
+      { revision: claim!.revision, retry: null }), true);
+    const [saved] = await sql`SELECT research_retry_at,research_backfill_attempted_at FROM articles WHERE id=${id}`;
+    assert.deepEqual([saved!.research_retry_at, saved!.research_backfill_attempted_at], [next, null]);
+  }
+});
+
+test("a replacement claim with unchanged inputs cannot be finalized by the earlier request", async () => {
+  const id = await article();
+  const replacement = new Date(Date.now()+5_000);
+  await withBackfillProvider(async (provider, name) => {
+    try {
+      const result = await backfillResearch({ articleIds: [id], enrichMaterial: async () => {} });
+      const [saved] = await sql`SELECT research_enriched_at,research_backfill_attempted_at,research_retry_at FROM articles WHERE id=${id}`;
+      assert.deepEqual([result.processed, provider.hits(), saved!.research_enriched_at, saved!.research_backfill_attempted_at,
+        saved!.research_retry_at], [0, 1, null, replacement, null]);
+      assert.equal((await sql`SELECT id FROM receipts WHERE service=${name} AND status='received'`).length, 1);
+    } finally {
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=${id}`;
+    }
+  }, async () => { await sql`UPDATE articles SET research_backfill_attempted_at=${replacement} WHERE id=${id}`; });
+});
+
+test("an interrupted backfill response marks the first pause and never resends an unresolved request", async () => {
+  const ids = [await article(), await article(), await article(), await article()];
+  await withBackfillProvider(async (provider, name) => {
+    const requested: string[] = [];
+    const fetchImpl = globalThis.fetch;
+    try {
+      // The local server has already accepted the request. Lose the answer after its headers.
+      globalThis.fetch = async (...args) => {
+        const res = await fetchImpl(...args);
+        if (String(args[0]) !== provider.url + "/chat/completions") return res;
+        await res.text();
+        return new Response(new ReadableStream({ start(c) { c.error(new Error("fixture interrupted")); } }),
+          { headers: { "x-request-id": "fixture-request-" + provider.hits() } });
+      };
+      const run = (articleIds: string[]) => backfillResearch({ articleIds, enrichMaterial: async id => { requested.push(id); } });
+      const result = await run(ids);
+      assert.deepEqual([result.failed, result.processed, provider.hits(), new Set(requested).size], [3, 0, 3, 3]);
+      const stages = Array(3).fill("unknown-receipt");
+      const verify = async () => {
+        const rows = await sql`SELECT r.status, r.attempts, a.status AS attempt_status, a.request_id
+          FROM receipts r JOIN receipt_attempts a ON a.receipt_id=r.id
+          WHERE r.service=${name} AND r.purpose='research_backfill' ORDER BY a.id`;
+        assert.deepEqual([...rows], [1, 2, 3].map(i => ({ status: "unknown", attempts: 1,
+          attempt_status: "unknown", request_id: "fixture-request-" + i })));
+        assert.equal(provider.hits(), 3);
+        const [logged] = await sql`SELECT after FROM audit_log WHERE actor='research.backfill'
+          AND action='research.backfill.pause' ORDER BY id DESC LIMIT 1`;
+        assert.deepEqual(logged!.after, { paused: true, failureStages: stages });
+        assert.deepEqual((await researchBackfillState()).failureStages, stages);
+      };
+      await verify();
+      const first = [...requested];
+      assert.equal((await run(ids)).disabled, true);
+      await setResearchBackfillPaused(false, "Synthetic pause recovery", T);
+      await sql`UPDATE articles SET research_backfill_attempted_at=now()-interval '25 hours',
+        research_retry_at=now()-interval '1 hour' WHERE id=ANY(${first}::text[])`;
+      assert.equal((await run(first)).failed, 3);
+      await verify();
+    } finally {
+      globalThis.fetch = fetchImpl;
+      await sql`UPDATE articles SET research_backfill_attempted_at=NULL WHERE id=ANY(${ids}::text[])`;
+    }
+  });
+});
+
+test("only the attempt that commits an unknown outcome opts into a typed error", async () => {
+  const name = await service(100);
+  const req = { service: name, purpose: "research_backfill", identity: { key: tag() } };
+  const original = new Error("fixture connection lost");
+  const fail = async () => { throw original; };
+  await assert.rejects(paidRequest(req, fail), e => e === original);
+  const typed = { ...req, reportCommittedUnknown: true };
+  // Identical logical key even if the reporting option changes.
+  await assert.rejects(paidRequest(typed, async () => assert.fail()), ReceiptUnknownError);
+  await assert.rejects(paidRequest({ ...typed, identity: { key: tag() } }, fail),
+    e => e instanceof ReceiptUnknownError && !e.message.includes(original.message));
+  const late = { ...typed, identity: { key: tag() } };
+  await assert.rejects(paidRequest(late, async () => {
+    // A different writer already owns the outcome by the time this failure arrives.
+    const changed = await sql`WITH stale AS (
+      UPDATE receipts SET status='unknown', error='fixture stale' WHERE service=${name} AND status='pending'
+      RETURNING id, attempts
+    ) UPDATE receipt_attempts a SET status='unknown',error='fixture stale' FROM stale s
+      WHERE a.receipt_id=s.id AND a.attempt=s.attempts AND a.status='pending'`;
+    assert.equal(changed.count, 1);
+    throw original;
+  }), e => e === original);
+  const [stale] = await sql`SELECT error FROM receipt_attempts WHERE service=${name} ORDER BY id DESC LIMIT 1`;
+  assert.equal(stale!.error, "fixture stale");
+  const rejected = new ProviderRejectedError("fixture rejected", 503, true);
+  await assert.rejects(paidRequest({ ...typed, identity: { key: tag() } }, async () => { throw rejected; }), e => e === rejected);
+  const rows = await sql`SELECT status, attempts FROM receipts WHERE service=${name} ORDER BY id`;
+  assert.deepEqual([...rows], ["unknown", "unknown", "unknown", "failed"].map(status => ({ status, attempts: 1 })));
 });

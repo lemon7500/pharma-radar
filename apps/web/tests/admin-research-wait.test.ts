@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { backfillChanged, backfillFailure, backfillLabel, confirmsBackfill, backfillSummary, waitSummary } from "../app/features/admin/research-wait.ts";
+import { backfillTrace, backfillChanged, backfillFailure, backfillLabel, confirmsBackfill, backfillSummary, waitSummary } from "../app/features/admin/research-wait.ts";
 
 const breakdown = { both: 2, retryDue: 3, needsAnalysis: 1, current: 1, retryLater: 1, recentlyClaimed: 1, candidates: 3, routineCandidates: 5 };
 const input = { total: 12, waiting: 5, retrying: 4, breakdown };
@@ -89,5 +89,18 @@ test("a successful backfill response must explicitly confirm the requested state
     for (const bad of [null, undefined, { paused: !value }, {}, value, { paused: String(value) }]) {
       assert.equal(confirmsBackfill(bad, value), false);
     }
+  }
+});
+
+test("automatic backfill pauses report ordered stages and invalidate stale confirmations", () => {
+  const state = { paused: true, pauseReason: "held", failureStages: ["material", "unknown-receipt", "commit"] } as const;
+  assert.equal(backfillTrace(state), "准备材料 → 请求结果未知 → 保存前核对或写入");
+  assert.equal(backfillTrace({ ...state, paused: false }), null);
+  assert.equal(backfillChanged(state, { ...state, failureStages: [...state.failureStages] }), false);
+  assert.equal(backfillChanged(state, { ...state, failureStages: ["commit", "unknown-receipt", "material"] }), true);
+  for (const failureStages of [undefined, null, "detail", [], Array(3), ["model", "model", "detail"], ["model", "model", {}]]) {
+    const legacy = { ...state, failureStages: failureStages as never };
+    assert.equal(backfillTrace(legacy), null);
+    assert.equal(backfillChanged(state, legacy), true);
   }
 });

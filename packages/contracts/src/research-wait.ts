@@ -27,3 +27,14 @@ export interface BackfillHistory {
   processedItems: number;
   failedItems: number;
 }
+
+/** Last three failed papers in order. No messages, subjects or provider identifiers. */
+export const backfillStages = [
+  "material", "claim", "model", "provider-rejected", "unknown-receipt", "model-output",
+  "validation", "commit", "publication",
+] as const;
+export type BackfillStage = typeof backfillStages[number];
+export function isBackfillStreak(stages: unknown): stages is BackfillStage[] {
+  return Array.isArray(stages) && stages.length === 3 &&
+    [0, 1, 2].every(i => typeof stages[i] === "string" && backfillStages.some(stage => stage === stages[i]));
+}
