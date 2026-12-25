@@ -140,9 +140,9 @@ function sameVersion(given: string | null, expected: string | null): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function createSession(userId: number, userAgent: string | undefined, method: AuthMethod, version: string): Promise<string> {
+async function createSession(tx: Db, userId: number, userAgent: string | undefined, method: AuthMethod, version: string): Promise<string> {
   const token = randomBytes(32).toString("base64url");
-  await sql`INSERT INTO admin_sessions (id_hash, user_id, csrf_token, expires_at, user_agent, auth_method, credential_version)
+  await tx`INSERT INTO admin_sessions (id_hash, user_id, csrf_token, expires_at, user_agent, auth_method, credential_version)
             VALUES (${sha256(token)}, ${userId}, ${randomBytes(18).toString("base64url")}, ${new Date(Date.now() + SESSION_DAYS * 86400_000)}, ${userAgent?.slice(0, 300) ?? null}, ${method}, ${version})`;
   return token;
 }
@@ -157,17 +157,19 @@ export async function completeLogin(code: string, state: string, stateCookie: st
   const email = (u.enterprise_email ?? u.email ?? "").toLowerCase() || null;
   const allowed = (u.union_id && config.adminUnionIds.includes(u.union_id)) || (email && config.adminEmails.includes(email));
   if (!allowed) throw new LoginRejected("这个飞书账号没有后台权限");
-  const [existing] = await sql<{ id: number }[]>`
-    SELECT id FROM admin_users WHERE (${u.union_id ?? null}::text IS NOT NULL AND feishu_union_id = ${u.union_id ?? null}) OR (${email}::text IS NOT NULL AND email = ${email}) LIMIT 1`;
-  const [user] = existing
-    ? await sql<{ id: number }[]>`UPDATE admin_users SET feishu_union_id = coalesce(feishu_union_id, ${u.union_id ?? null}), email = coalesce(email, ${email}),
-        display_name = coalesce(${u.name ?? null}, display_name), last_login_at = now() WHERE id = ${existing.id} RETURNING id`
-    : await sql<{ id: number }[]>`INSERT INTO admin_users (feishu_union_id, email, display_name, last_login_at) VALUES (${u.union_id ?? null}, ${email}, ${u.name ?? null}, now()) RETURNING id`;
-  const version = sessionVersion("feishu");
-  if (!version) throw new LoginRejected("飞书登录配置已失效，请联系管理员");
-  const token = await createSession(user!.id, userAgent, "feishu", version);
-  await audit(`admin:${user!.id}`, "auth.login", null, null, null, { union_id: u.union_id ?? null });
-  return { token, returnTo, userId: user!.id };
+  return sql.begin(async (tx) => {
+    const [existing] = await tx<{ id: number }[]>`
+      SELECT id FROM admin_users WHERE (${u.union_id ?? null}::text IS NOT NULL AND feishu_union_id = ${u.union_id ?? null}) OR (${email}::text IS NOT NULL AND email = ${email}) LIMIT 1`;
+    const [user] = existing
+      ? await tx<{ id: number }[]>`UPDATE admin_users SET feishu_union_id = coalesce(feishu_union_id, ${u.union_id ?? null}), email = coalesce(email, ${email}),
+          display_name = coalesce(${u.name ?? null}, display_name), last_login_at = now() WHERE id = ${existing.id} RETURNING id`
+      : await tx<{ id: number }[]>`INSERT INTO admin_users (feishu_union_id, email, display_name, last_login_at) VALUES (${u.union_id ?? null}, ${email}, ${u.name ?? null}, now()) RETURNING id`;
+    const version = sessionVersion("feishu");
+    if (!version) throw new LoginRejected("飞书登录配置已失效，请联系管理员");
+    const token = await createSession(tx, user!.id, userAgent, "feishu", version);
+    await audit(`admin:${user!.id}`, "auth.login", null, null, null, { union_id: u.union_id ?? null }, undefined, tx);
+    return { token, returnTo, userId: user!.id };
+  });
 }
 
 /** The single password admin: one row, found by its reserved address. */
@@ -182,12 +184,14 @@ export async function passwordLogin(password: string, returnTo: string, userAgen
   const given = createHmac("sha256", "admin-password").update(password).digest();
   const wanted = createHmac("sha256", "admin-password").update(expected).digest();
   if (!timingSafeEqual(given, wanted)) throw new LoginRejected("密码不对");
-  const [user] = await sql<{ id: number }[]>`
-    INSERT INTO admin_users (email, display_name, last_login_at) VALUES (${PASSWORD_ADMIN}, '管理员', now())
-    ON CONFLICT (email) DO UPDATE SET last_login_at = now() RETURNING id`;
-  const token = await createSession(user!.id, userAgent, "password", version);
-  await audit(`admin:${user!.id}`, "auth.login", null, null, null, { method: "password" });
-  return { token, returnTo: safeReturn(returnTo), userId: user!.id };
+  return sql.begin(async (tx) => {
+    const [user] = await tx<{ id: number }[]>`
+      INSERT INTO admin_users (email, display_name, last_login_at) VALUES (${PASSWORD_ADMIN}, '管理员', now())
+      ON CONFLICT (email) DO UPDATE SET last_login_at = now() RETURNING id`;
+    const token = await createSession(tx, user!.id, userAgent, "password", version);
+    await audit(`admin:${user!.id}`, "auth.login", null, null, null, { method: "password" }, undefined, tx);
+    return { token, returnTo: safeReturn(returnTo), userId: user!.id };
+  });
 }
 
 export async function sessionPrincipal(cookieHeader: string | undefined): Promise<AdminPrincipal | null> {
