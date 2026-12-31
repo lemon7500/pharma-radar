@@ -1,5 +1,6 @@
 // Runs view: task timeline, queue backlog, source lag, error classes, process
 // heartbeats, and the receipts and deliveries whose outcome needs an operator.
+import { checkEmptyPath, emptyPageCheck } from "@aihot/contracts/source-fetch";
 import { sourceIssue } from "@aihot/contracts/source-issue";
 import { sql } from "../db.ts";
 import { audit } from "./auth.ts";
@@ -44,6 +45,7 @@ export async function runsOverview() {
       id: string; name: string; kind: string; health: string; fail_count: number; interval_minutes: number;
       last_ok_at: Date | null; last_fetch_at: Date | null; next_fetch_at: Date | null; last_error: string | null;
       attention: boolean; overdue: boolean; stale: boolean; source_total: number; attention_total: number;
+      empty_page: unknown; empty_path: unknown;
     } & (FetchEvidence | { status: null }))[]>`
       WITH active_sources AS (
         SELECT id, name, kind, health, fail_count, last_ok_at, last_fetch_at, next_fetch_at, interval_minutes,
@@ -65,6 +67,22 @@ export async function runsOverview() {
       SELECT s.id, s.name, s.kind, s.health, s.fail_count, s.last_ok_at, s.last_fetch_at, s.next_fetch_at, s.interval_minutes,
         s.attention, s.overdue, s.stale, s.source_total, s.attention_total,
         CASE WHEN length(s.last_error) > 200 THEN 'hidden' ELSE s.last_error END AS last_error,
+        CASE WHEN s.pmc AND f.status = 'failed' AND f.error ~ '^Europe PMC · 第 [23] 次请求（固定窗口）· '
+          AND (NOT (f.detail ? 'provider') OR f.detail->>'provider' = 'europe-pmc')
+          AND NOT (f.detail ? 'emptyPath')
+          AND jsonb_typeof(f.detail->'savedEmpty') = 'object' AND length((f.detail->'savedEmpty')::text) <= 256
+          THEN f.detail->'savedEmpty' END AS empty_page,
+        CASE WHEN s.pmc AND f.status = 'failed'
+          AND f.error = 'Europe PMC · 第 2 次请求（固定窗口）· 未读完却返回空页'
+          AND jsonb_typeof(f.detail->'emptyPath') = 'object' AND length((f.detail->'emptyPath')::text) <= 96
+          AND ((f.detail = jsonb_build_object('emptyPath', f.detail->'emptyPath') AND f.found_count = 0 AND f.new_count = 0)
+            OR f.detail = jsonb_build_object('emptyPath', f.detail->'emptyPath', 'partialLatest', true)
+            OR (f.detail = jsonb_build_object('emptyPath', f.detail->'emptyPath', 'partialLatest', true,
+                  'bibliographyConflicts', f.detail->'bibliographyConflicts')
+              AND jsonb_typeof(f.detail->'bibliographyConflicts') = 'number'
+              AND f.detail->>'bibliographyConflicts' ~ '^([1-9]|1[0-5])$'
+              AND f.detail->'bibliographyConflicts' <= to_jsonb(f.found_count::bigint - f.new_count)))
+          THEN f.detail->'emptyPath' END AS empty_path,
         f.status, f.started_at AS started, f.finished_at AS finished,
         f.found_count AS found, f.new_count AS added,
         isfinite(f.started_at) AND f.started_at <= statement_timestamp() AND (f.finished_at IS NULL OR
@@ -133,12 +151,17 @@ export async function runsOverview() {
   // Articles waiting to retry after a passing provider problem (they are not failed).
   const [retrying] = await sql<{ n: number; next: Date | null }[]>`
     SELECT count(*)::int AS n, min(processing_retry_at) AS next FROM articles WHERE processing_state = 'new' AND processing_attempts > 0`;
-  const rows = sourceRows.map(s => ({
-    id: s.id, name: s.name, kind: s.kind, health: s.health, fail_count: s.fail_count, interval_minutes: s.interval_minutes,
-    last_ok_at: s.last_ok_at, last_fetch_at: s.last_fetch_at, next_fetch_at: s.next_fetch_at,
-    last_error: sourceIssue(s.last_error), attention: s.attention, overdue: s.overdue, stale: s.stale,
-    latestFetch: sourceFetch(s.status === null ? null : s),
-  }));
+  const rows = sourceRows.map(s => {
+    const latestFetch = sourceFetch(s.status === null ? null : s);
+    const issue = sourceIssue(s.last_error);
+    return {
+      id: s.id, name: s.name, kind: s.kind, health: s.health, fail_count: s.fail_count, interval_minutes: s.interval_minutes,
+      last_ok_at: s.last_ok_at, last_fetch_at: s.last_fetch_at, next_fetch_at: s.next_fetch_at,
+      last_error: issue, attention: s.attention, overdue: s.overdue, stale: s.stale,
+      emptyPath: checkEmptyPath(s.empty_path, latestFetch, issue, s.empty_page),
+      latestFetch, emptyPage: emptyPageCheck(s.empty_page, latestFetch, issue),
+    };
+  });
   const now = Date.now();
   const research = await researchOverview();
   const [modelUsage] = await sql<{requests:number;cost:string|null}[]>`SELECT count(*)::int AS requests,sum(a.cost) AS cost FROM receipt_attempts a JOIN receipts r ON r.id=a.receipt_id WHERE r.purpose='research_backfill' AND a.started_at >= now()-interval '24 hours'`;

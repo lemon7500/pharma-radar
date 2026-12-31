@@ -10,7 +10,7 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { extractArticleBody, readable } from "@aihot/backend/content/extract";
 import { collectSource } from "@aihot/backend/sources/collect";
-import { updateSource } from "@aihot/backend/admin/sources";
+import { sourceDetail, updateSource } from "@aihot/backend/admin/sources";
 
 const T = tag();
 const LONG = `${"A card label that swallowed the summary of the article it links to, ".repeat(2)}${T}`;
@@ -136,4 +136,35 @@ test("detail HTML supplies the ordinary extracted body once, while short pages k
   assert.deepEqual([full!.body_html, full!.body_text, full!.body_status], [expected.html, expected.text, "ok"]);
   assert.equal(await extractArticleBody(full!.id, false), "skipped");
   assert.equal(pageReads.get(`/p/b-${T}`), 1, "known listings and extraction never download the same confirmed body again");
+});
+
+test("source responses omit extended checkpoint history without changing collection state", async () => {
+  const key = "test-checkpoint-" + T;
+  const recent = Array.from({ length: 45 }, (_, i) => i.toString(16).padStart(64, "0"));
+  const window = { read: 960, hitCount: 1000, cursor: "next", recentRecordHashes: recent };
+  const extra = Array.from({ length: 915 }, (_, i) => (i + 45).toString(16).padStart(64, "0"));
+  const cursor = { initializedAt: "2026-12-01T00:00:00Z", europePmc: {
+    version: 1, windows: [{ ...window, earlierRecordHashes: extra }, { read: 0 }] } };
+  const visible = { ...cursor, europePmc: { ...cursor.europePmc, windows: [window, { read: 0 }] } };
+  const [saved] = await sql<{ updated_at: Date }[]>`INSERT INTO sources
+    (id, name, kind, config, tier, participation_mode, cursor, next_fetch_at)
+    VALUES (${key}, 'checkpoint', 'json_list', '{}', 'T1', 'editorial', ${sql.json(cursor)}, '2100-01-01') RETURNING updated_at`;
+  const version = saved!.updated_at.toISOString();
+  assert.deepEqual((await sourceDetail(key))?.source.cursor, visible);
+  assert.deepEqual((await updateSource(key, { version, patch: {} }, "test"))?.cursor, visible);
+  await assert.rejects(updateSource(key, { version, patch: { cursor: visible } }, "test"), /cursor/);
+  const edited = await updateSource(key, { version, patch: { interval_minutes: 181 } }, "test");
+  assert.deepEqual(edited?.cursor, visible);
+  const [stored] = await sql`SELECT cursor, interval_minutes FROM sources WHERE id = ${key}`;
+  assert.deepEqual(stored!.cursor, cursor);
+  assert.equal(stored!.interval_minutes, 181);
+  const detail = await sourceDetail(key);
+  assert.deepEqual(detail?.source.cursor, visible);
+  assert.equal(detail?.history.length, 1);
+  assert.deepEqual(detail?.history[0]?.after, { interval_minutes: 181 });
+  assert.ok(!JSON.stringify(detail).includes("earlierRecordHashes"));
+  // On an isolated fixture row the edit and audit entry must belong to the same transaction.
+  const [audit] = await sql`SELECT s.xmin = a.xmin AS same_tx FROM sources s JOIN audit_log a
+    ON a.subject = 'source:' || s.id AND a.action = 'source.update' WHERE s.id = ${key}`;
+  assert.equal(audit?.same_tx, true);
 });

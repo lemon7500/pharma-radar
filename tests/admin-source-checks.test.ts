@@ -160,3 +160,122 @@ test("failure summaries preserve partial inserts, wait states and safe errors wi
     await sql`DELETE FROM sources WHERE id = ${id}`;
   }
 });
+
+test("fixed window diagnosis belongs to one failed second request and is strictly bounded", async () => {
+  const id = tag(), msg = "Europe PMC · 第 2 次请求（固定窗口）· 未读完却返回空页";
+  const path = { profile: "other", position: "saved" };
+  const load = async () => {
+    const { sourceChecks, lagging } = await runsOverview();
+    const row = sourceChecks.rows.find(s => s.id === id)!;
+    assert.deepEqual(lagging.find(s => s.id === id), row);
+    assert.doesNotMatch(JSON.stringify(row), /private-marker|cursorMark|savedEmpty/);
+    return row.emptyPath;
+  };
+  try {
+    await sql`INSERT INTO sources (id,name,kind,interval_minutes,config,fail_count,health,last_error,last_fetch_at)
+      VALUES (${id},'test','json_list',180,'{"url":"https://www.ebi.ac.uk/europepmc/webservices/rest/search?private-marker"}',
+        2,'degraded',${msg}, now() - interval '1 second')`;
+    await sql`INSERT INTO fetch_runs (source_id,started_at,finished_at,status,error,found_count,new_count,detail)
+      SELECT id,last_fetch_at - interval '1 second',now(),'failed',last_error,0,0,
+        ${sql.json({ emptyPath: path })} FROM sources WHERE id=${id}`;
+    assert.deepEqual(await load(), path);
+    await sql`UPDATE fetch_runs SET found_count=2,new_count=1 WHERE source_id=${id}`;
+    assert.equal(await load(), undefined);
+    await sql`UPDATE fetch_runs SET detail=${sql.json({emptyPath: path, partialLatest:true})} WHERE source_id=${id}`;
+    assert.deepEqual(await load(), path);
+    for (const n of [1, 0, 2, 0.5, "1", null]) {
+      await sql`UPDATE fetch_runs SET detail=${sql.json({emptyPath:path,partialLatest:true,bibliographyConflicts:n})} WHERE source_id=${id}`;
+      assert.deepEqual(await load(), n === 1 ? path : undefined);
+    }
+    await sql`UPDATE fetch_runs SET detail=${sql.json({emptyPath: path, partialLatest:true, pendingWindows:[]})} WHERE source_id=${id}`;
+    assert.equal(await load(), undefined);
+    await sql`UPDATE fetch_runs SET found_count=0,new_count=0 WHERE source_id=${id}`;
+    for (const detail of [
+      "private-marker", [],
+      { emptyPath: path, cursorMark: "private-marker" },
+      { emptyPath: { ...path, raw: "private-marker" } }, { emptyPath: { ...path, profile: "legacy" } },
+      { emptyPath: path, savedEmpty: {} }, { emptyPath: path, provider: "private-marker" },
+      { emptyPath: { profile: "standard", position: "latest" }, partialLatest: true },
+    ]) {
+      await sql`UPDATE fetch_runs SET detail=${sql.json(detail as never)} WHERE source_id=${id}`;
+      assert.equal(await load(), undefined);
+    }
+    await sql`UPDATE fetch_runs SET detail=${sql.json({ emptyPath: path })} WHERE source_id=${id}`;
+    await sql`UPDATE sources SET kind='rss' WHERE id=${id}`;
+    assert.equal(await load(), undefined);
+    await sql`UPDATE sources SET kind='json_list',last_error='private-marker' WHERE id=${id}`;
+    assert.equal(await load(), undefined);
+    await sql`UPDATE sources SET last_error=${msg} WHERE id=${id}`;
+    await sql`INSERT INTO fetch_runs (source_id,started_at) VALUES (${id},now())`;
+    assert.equal(await load(), undefined);
+  } finally {
+    await sql`DELETE FROM sources WHERE id=${id}`;
+  }
+});
+
+test("admin empty-page detail is evidence from the latest matching PMC failure only", async () => {
+  const id = tag(), msg = "Europe PMC · 第 3 次请求（固定窗口）· 未读完却返回空页";
+  const savedEmpty = { total: "increased", echo: "matched", token: "absent", eligibleLatest: 2, replay: "empty-again" };
+  const load = async () => {
+    const { sourceChecks, lagging } = await runsOverview();
+    const row = sourceChecks.rows.find(s => s.id === id);
+    assert.ok(row);
+    assert.deepEqual(lagging.find(s => s.id === id), row);
+    assert.doesNotMatch(JSON.stringify(row), /private-marker|cursorMark|savedEmpty/);
+    return row;
+  };
+  try {
+    await sql`INSERT INTO sources (id, name, kind, interval_minutes, config, fail_count, health, last_error, last_fetch_at)
+      VALUES (${id}, 'test', 'json_list', 180, '{"url":"https://www.ebi.ac.uk/europepmc/webservices/rest/search?private-marker"}',
+        2, 'degraded', ${msg}, now() - interval '1 second')`;
+    await sql`INSERT INTO fetch_runs (source_id, started_at, finished_at, status, error, found_count, new_count, detail)
+      SELECT id, last_fetch_at - interval '10 seconds', now(), 'failed', last_error, 2, 1,
+        ${sql.json({ partialLatest: true, savedEmpty, cursorMark: "private-marker" })} FROM sources WHERE id = ${id}`;
+    const first = await load();
+    assert.equal(first.latestFetch?.state, "partial");
+    assert.deepEqual(first.emptyPage, savedEmpty);
+    for (const other of [msg.replace("第 3", "第 2"), msg.replace("未读完却返回空页", "请求超时")]) {
+      await sql`UPDATE sources SET last_error = ${other} WHERE id = ${id}`;
+      const mismatch = await load();
+      assert.equal(mismatch.latestFetch?.state, "unverified");
+      assert.equal(mismatch.emptyPage, undefined);
+    }
+    await sql`UPDATE sources SET last_error = ${msg} WHERE id = ${id}`;
+    await sql`UPDATE fetch_runs SET detail = ${sql.json({ savedEmpty, provider: "private-marker" })} WHERE source_id = ${id}`;
+    assert.equal((await load()).emptyPage, undefined);
+    for (const value of [{ ...savedEmpty, extra: "private-marker" }, { ...savedEmpty, replay: "private-marker" },
+      { ...savedEmpty, eligibleLatest: 3 }, { ...savedEmpty, token: "present" }, { ...savedEmpty, eligibleLatest: "2" }]) {
+      await sql`UPDATE fetch_runs SET detail = ${sql.json({ partialLatest: true, savedEmpty: value })} WHERE source_id = ${id}`;
+      assert.equal((await load()).emptyPage, undefined);
+    }
+    await sql`UPDATE fetch_runs SET detail = ${sql.json({ savedEmpty: { ...savedEmpty, eligibleLatest: 0 } })}
+      WHERE source_id = ${id}`;
+    assert.equal((await load()).emptyPage?.eligibleLatest, 0);
+    const insufficient = "Europe PMC · 第 3 次请求（固定窗口）· 缺少完整的已读记录，保留原进度";
+    const replay = { ...savedEmpty, total: "unchanged", replay: "requested" };
+    await sql`UPDATE sources SET last_error = ${insufficient} WHERE id = ${id}`;
+    await sql`UPDATE fetch_runs SET error = ${insufficient}, found_count = 0, new_count = 0,
+      detail = ${sql.json({ savedEmpty: replay, cursorMark: "private-marker" })} WHERE source_id = ${id}`;
+    const failed = await load();
+    assert.equal(failed.latestFetch?.state, "failed");
+    assert.deepEqual(failed.emptyPage, replay);
+    await sql`UPDATE fetch_runs SET detail = ${sql.json({ savedEmpty: { ...replay, total: "increased" } })} WHERE source_id = ${id}`;
+    assert.equal((await load()).emptyPage, undefined);
+    await sql`UPDATE sources SET last_error = ${msg} WHERE id = ${id}`;
+    await sql`UPDATE fetch_runs SET error = ${msg}, found_count = 2, new_count = 1,
+      detail = ${sql.json({ partialLatest: true, savedEmpty })} WHERE source_id = ${id}`;
+    assert.deepEqual((await load()).emptyPage, savedEmpty);
+    await sql`UPDATE sources SET kind = 'rss' WHERE id = ${id}`;
+    assert.equal((await load()).emptyPage, undefined);
+    await sql`UPDATE sources SET kind = 'json_list' WHERE id = ${id}`;
+    await sql`UPDATE fetch_runs SET finished_at = (SELECT last_fetch_at - interval '1 microsecond'
+      FROM sources WHERE id = ${id}) WHERE source_id = ${id}`;
+    assert.equal((await load()).emptyPage, undefined);
+    await sql`INSERT INTO fetch_runs (source_id, started_at) VALUES (${id}, now())`;
+    const active = await load();
+    assert.equal(active.latestFetch?.state, "unfinished");
+    assert.equal(active.emptyPage, undefined);
+  } finally {
+    await sql`DELETE FROM sources WHERE id = ${id}`;
+  }
+});

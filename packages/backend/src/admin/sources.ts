@@ -50,6 +50,22 @@ export async function listSources(f: SourceListFilters) {
   return { page, rows, totals };
 }
 
+// The additional checkpoint history belongs to the collector. Keep the
+// original v1 fields for older admin clients. Never edit the stored cursor.
+function adminSource<T extends Record<string, unknown>>(row: T) {
+  const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  const cursor = row.cursor;
+  if (!object(cursor) || !object(cursor.europePmc)) return row;
+  const pmc = cursor.europePmc;
+  if (!Array.isArray(pmc.windows)) return row;
+  const windows = pmc.windows.map((w: unknown) => {
+    if (!object(w) || !Object.hasOwn(w, "earlierRecordHashes")) return w;
+    const { earlierRecordHashes: _, ...progress } = w;
+    return progress;
+  });
+  return { ...row, cursor: { ...cursor, europePmc: { ...pmc, windows } } };
+}
+
 export async function sourceDetail(id: string) {
   const [source] = await sql`SELECT * FROM sources WHERE id = ${id}`;
   if (!source) return null;
@@ -63,7 +79,7 @@ export async function sourceDetail(id: string) {
     FROM articles a WHERE a.source_id = ${id}`;
   const history = await sql`SELECT created_at, actor, action, reason, before, after FROM audit_log WHERE subject = ${`source:${id}`} ORDER BY created_at DESC LIMIT 20`;
   const [republish] = await sql<{ value: Record<string, unknown> }[]>`SELECT value FROM settings WHERE key = ${republishKey(id)}`;
-  return { source, runs, items, stats, history, republish: republish?.value ?? null };
+  return { source: adminSource(source), runs, items, stats, history, republish: republish?.value ?? null };
 }
 
 /** Fetches a source (saved or draft) and returns what it would collect, without storing anything. */
@@ -110,7 +126,7 @@ export async function updateSource(id: string, input: { patch: unknown; version:
     if (new Date(before.updated_at as Date).toISOString() !== input.version) throw new Conflict("信源已被其他操作修改，请刷新后再改");
     if (patch.config) assertSupportedConfig(before.kind as SourceRow["kind"], patch.config);
     const keys = Object.keys(patch) as Array<keyof typeof patch>;
-    if (!keys.length) return before;
+    if (!keys.length) return adminSource(before);
     const values = Object.fromEntries(keys.map((k) => [k, k === "config" ? tx.json(patch.config as never) : patch[k]]));
     const [after] = await tx`UPDATE sources SET ${tx(values as never, ...(keys as string[]))}, updated_at = now(),
       health = CASE WHEN ${patch.enabled ?? null}::boolean IS FALSE THEN 'paused' WHEN ${patch.enabled ?? null}::boolean IS TRUE AND health = 'paused' THEN 'unknown' ELSE health END,
@@ -123,7 +139,7 @@ export async function updateSource(id: string, input: { patch: unknown; version:
       await tx`INSERT INTO settings (key, value, updated_by) VALUES ('selected_ledger_epoch', ${tx.json({ epoch: newShortId(6) })}, ${actor})
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
     }
-    await audit(actor, "source.update", `source:${id}`, input.reason ?? null, Object.fromEntries(keys.map((k) => [k, before[k]])), patch);
+    await audit(actor, "source.update", `source:${id}`, input.reason ?? null, Object.fromEntries(keys.map((k) => [k, before[k]])), patch, undefined, tx);
     // What public exits show for this source's articles is derived from these fields: re-derive them
     // all (in the worker) so a revoked licence or an isolated source stops on every exit.
     if (keys.some((k) => PUBLICATION_FIELDS.includes(k) && JSON.stringify(before[k]) !== JSON.stringify(patch[k])) ||
@@ -132,7 +148,7 @@ export async function updateSource(id: string, input: { patch: unknown; version:
                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`;
       await enqueue(QUEUES.republishSource, { sourceId: id }, { singletonKey: id }, tx);
     }
-    return after;
+    return adminSource(after!);
   });
 }
 

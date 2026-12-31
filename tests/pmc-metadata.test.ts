@@ -8,7 +8,9 @@ import { guardedFetch } from "@aihot/backend/lib/http-fetch";
 import { closeDb, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { collectSource } from "@aihot/backend/sources/collect";
-import { fetchEuropePmc } from "@aihot/backend/sources/europe-pmc";
+import { sourceIssue } from "@aihot/contracts/source-issue";
+import { emptyPageCheck } from "@aihot/contracts/source-fetch";
+import { europePmcQuery, fetchEuropePmc, type EuropePmcCursor } from "@aihot/backend/sources/europe-pmc";
 import { fetchJsonData } from "@aihot/backend/sources/json-list";
 import { FetchError, type SourceRow } from "@aihot/backend/sources/types";
 import { publishArticle } from "@aihot/backend/publication/publish";
@@ -120,6 +122,40 @@ async function olderScan(t: import("node:test").TestContext) {
   return { sid, id, entry, tail, prev, cursor, prior, today };
 }
 
+for (const mode of ["saved", "start", "legacy", "latest", "boundary", "canonical", "third", "fake"] as const) {
+  test("second empty response: " + mode, async t => {
+    const { sid, entry, tail, cursor, prev, prior } = await olderScan(t);
+    if (mode === "latest") cursor.europePmc = prev.cursor.europePmc;
+    const w = cursor.europePmc.windows[0];
+    if (mode === "start" || mode === "legacy") Object.assign(w, { read: 0, hitCount: 0, cursor: "*", recentCursorHashes: [], recentRecordHashes: [] });
+    if (mode === "boundary") w.hitCount = w.read;
+    const canonical = { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" };
+    const cfg = mode === "saved" ? { ...canonical, headers: {} }
+      : mode === "legacy" ? { ...canonical, authorPaths: ["authorString"], externalIdPath: "id", url: canonical.url + "&sort_date=y" }
+      : canonical;
+    await sql`UPDATE sources SET config=${sql.json(cfg)}, cursor=${sql.json(cursor)} WHERE id=${sid}`;
+    let requests = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => {
+      if (++requests === 1) return listingPage([entry]);
+      if (mode === "third" && requests === 2) return { ...listingPage([{ ...tail, firstPublicationDate: prior }]), hitCount: 5, nextCursorMark: "private-marker" };
+      if (mode === "fake") throw new FetchError("Europe PMC empty page before total");
+      return { ...listingPage([]), hitCount: 5, nextCursorMark: "private-marker" };
+    } });
+    assert.deepEqual([result.status, requests], ["failed", mode === "third" ? 3 : 2]);
+    const [row] = await sql`SELECT s.cursor, s.last_ok_at, f.detail FROM sources s
+      JOIN fetch_runs f ON f.source_id=s.id WHERE s.id=${sid} ORDER BY f.id DESC LIMIT 1`;
+    assert.deepEqual([row!.cursor, row!.last_ok_at], [cursor, prev.last_ok_at]);
+    assert.doesNotMatch(JSON.stringify(row!.detail ?? {}), /private-marker|p3|query|sort_date|https?:|cursor/i);
+    if (mode === "canonical" || mode === "third" || mode === "fake") {
+      assert.equal(row!.detail?.emptyPath, undefined);
+      if (mode === "canonical") assert.equal(row!.detail.savedEmpty.token, "present");
+    } else {
+      assert.deepEqual(row!.detail, { emptyPath: { profile: mode === "saved" ? "other" : mode === "legacy" ? "legacy" : "standard",
+        position: mode === "legacy" ? "start" : mode } });
+    }
+  });
+}
+
 for (const omitted of [true, false]) {
   test(`empty saved continuation with ${omitted ? "absent" : "null"} token keeps only a later publication once`, async t => {
     const { sid, id, entry, tail, prev, cursor, prior } = await olderScan(t);
@@ -140,7 +176,7 @@ for (const omitted of [true, false]) {
       assert.deepEqual([s!.cursor, s!.last_ok_at, s!.fail_count, s!.health, s!.last_error, s!.waiting],
         [cursor, prev.last_ok_at, 2 - added, "degraded", result.error, true]);
       const [f] = await sql`SELECT status, new_count, detail, error FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
-      assert.deepEqual([f!.status, f!.new_count, f!.detail, f!.error], ["failed", added, { partialLatest: true }, result.error]);
+      assert.deepEqual([f!.status, f!.new_count, f!.detail, f!.error], ["failed", added, { partialLatest: true, emptyPath: { profile: "other", position: "saved" } }, result.error]);
       assert.deepEqual(await snapshot(id), before);
     }
     const rows = await sql`SELECT id FROM articles WHERE source_id=${sid} AND bibliography->>'doi'=${entry.doi}`;
@@ -1057,6 +1093,17 @@ test("a latest header replay consumes a request but not a continuation page", as
     .then(() => assert.fail("expected a header timeout"), (err: unknown) => err);
   assert(timeout instanceof Error);
 
+  await t.test("legacy sort does not authorize a header retry", async t => {
+    const { sid, cursor, prev } = await olderScan(t);
+    const legacy = { ...config, authorPaths: ["authorString"], externalIdPath: "id",
+      url: config.url + "&format=json&resultType=core&pageSize=15&sort_date=y" };
+    await sql`UPDATE sources SET config=${sql.json(legacy)} WHERE id=${sid}`;
+    let calls = 0;
+    const result = await collectSource(sid, { europePmcRead: async () => { calls++; throw timeout; } });
+    const [s] = await sql`SELECT cursor,last_ok_at FROM sources WHERE id=${sid}`;
+    assert.deepEqual([calls, result.status, s!.cursor, s!.last_ok_at], [1, "failed", cursor, prev.last_ok_at]);
+  });
+
   for (const retry of [false, true]) for (const defect of ["duplicate", "padded", "invalid"]) {
     await t.test("latest before gap: " + defect + (retry ? " retry" : ""), async t => {
       const { sid, entry, cursor, prev } = await olderScan(t);
@@ -1105,7 +1152,7 @@ test("a latest header replay consumes a request but not a continuation page", as
   });
   for (const kind of ["saved-empty", "wrong-position", "wrong-query", "total-change", "saved-503", "latest-503", "success"] as const) {
     await t.test(kind, async t => {
-      const { sid, id, entry, cursor, prev, tail } = await olderScan(t);
+      const { sid, id, entry, cursor, prev, tail, prior } = await olderScan(t);
       const canonical = { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" };
       await sql`UPDATE sources SET config=${sql.json(canonical)} WHERE id=${sid}`;
       const before = await snapshot(id);
@@ -1122,7 +1169,8 @@ test("a latest header replay consumes a request but not a continuation page", as
           if (latestError) throw new FetchError("fixture", 503);
           if (tokens.length === 2) return { ...listingPage([entry]), request: { cursorMark: mark, queryString, pageSize: 15, resultType: "core" } };
           if (kind === "saved-503") throw new FetchError("fixture", 503);
-          if (kind === "success") return { ...listingPage([tail]), hitCount: 4, request: { cursorMark: mark, queryString } };
+          if (kind === "success") return { ...listingPage([{ ...tail, firstPublicationDate: prior }]),
+            hitCount: 4, request: { cursorMark: mark, queryString } };
           return { ...listingPage([]), hitCount: kind === "total-change" ? 5 : 4,
             request: { cursorMark: kind === "wrong-position" ? "*" : mark, queryString: kind === "wrong-query" ? "different" : queryString,
               pageSize: 15, resultType: "core" } };
@@ -1434,6 +1482,75 @@ test("a saved-window timeout cannot admit a substituted MED number", async () =>
   assert.equal((await sql`SELECT 1 FROM articles WHERE source_id=${sid} AND bibliography->>'doi'=${lead.doi}`).length, 0);
 });
 
+// Older packs put sorting outside the query. The effective search and
+// saved queryKey must still agree, without accepting arbitrary URL options.
+for (const kind of ["resume", "empty", "shrink", "incomplete", "conflict", "wrong-sort", "twice", "extra", "mixed", "headers",
+  "missing-history", "partial-history", "known-duplicate", "extra-date", "mapped", "filtered", "replayed-old"]) {
+  test("legacy Europe PMC sort: " + kind, async t => {
+    const { sid, id, entry, tail, prev, cursor, prior } = await olderScan(t);
+    const resumes = ["resume", "missing-history", "partial-history", "known-duplicate", "replayed-old"].includes(kind);
+    const w = cursor.europePmc.windows[0];
+    const digest = (key: string) => createHash("sha256").update("epmc-record\0").update(key).digest("hex");
+    if (kind === "resume" || kind === "known-duplicate" || kind === "partial-history") {
+      w.recentRecordHashes = ["paper1", "paper2", kind === "known-duplicate"
+        ? "https://europepmc.org/article/MED/" + tail.id : "paper3"].map(digest);
+      if (kind === "partial-history") w.recentRecordHashes.shift();
+    }
+    const query = kind === "extra-date" ? config.url.replace("drug", "drug+AND+FIRST_PDATE:[NOW-7DAYS+TO+NOW]")
+      : config.url + (kind === "mixed" ? "+sort_date%3Ay" : "");
+    const sort = kind === "wrong-sort" ? "n" : kind === "twice" ? "y&sort_date=y" : kind === "extra" ? "y&extra=y" : "y";
+    if (kind === "extra-date") {
+      for (const [row, key] of [[cursor.europePmc, "queryKey"], [w, "query"]] as const) {
+        row[key] = row[key].replace(/FIRST_PDATE:\[[^\]]+\]/, "$& AND $&");
+      }
+    }
+    const legacy = { ...config, authorPaths: ["authorString"], externalIdPath: "id",
+      titlePaths: kind === "mapped" ? ["title", "name"] : ["title"],
+      ...(kind === "filtered" ? { urlTemplateFallback: "https://example.invalid/{id}" } : {}),
+      url: query + "&format=json&resultType=core&pageSize=15&sort_date=" + sort,
+      ...(kind === "headers" ? { headers: {} } : {}) };
+    await sql`UPDATE sources SET config=${sql.json(legacy)}, cursor=${sql.json(cursor)} WHERE id=${sid}`;
+    const oldId = kind === "replayed-old" ? (await sql`SELECT url FROM articles WHERE id=${id}`)[0]!.url.split("/").at(-1) : tail.id;
+    const urls: string[] = [];
+    const result = await collectSource(sid, { europePmcRead: async url => {
+      const p = new URL(url).searchParams;
+      const request = { cursorMark: p.get("cursorMark"), queryString: p.get("query"), resultType: "core", pageSize: 15 };
+      if (urls.push(url) === 1) return { ...listingPage([entry]), request };
+      if (resumes && urls.length === 3) {
+        return { ...listingPage([{ ...tail, id: oldId, firstPublicationDate: prior, electronicPublicationDate: prior }]), hitCount: 4, request };
+      }
+      const hitCount = kind === "shrink" ? 0 : resumes || kind === "incomplete" ? 4
+        : kind === "conflict" && urls.length === 3 ? 6 : 5;
+      return { ...listingPage([]), hitCount, request: kind === "incomplete" ? undefined : request };
+    } });
+    const [s] = await sql`SELECT cursor,last_ok_at FROM sources WHERE id=${sid}`;
+    const [f] = await sql`SELECT detail,error FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
+    assert.doesNotMatch(JSON.stringify([f!.detail, f!.error]), /p3|cursorMark|FIRST_PDATE|abstractText|sort_date/);
+    const replay = resumes || kind === "empty" || kind === "conflict";
+    assert.equal(urls.length, replay ? 3 : 2);
+    if (replay) assert.equal(urls[1], urls[2]);
+    const saved = new URL(urls[1]!).searchParams;
+    assert.equal(saved.has("sort_date"), false);
+    assert.equal(saved.get("query"), cursor.europePmc.windows[0].query);
+    assert.equal(saved.get("cursorMark"), cursor.europePmc.windows[0].cursor);
+    const diagnostic = f!.detail?.savedEmpty;
+    if (kind === "resume") {
+      assert.deepEqual([result.status, result.created, diagnostic?.replay], ["ok", 2, "rows"]);
+      assert.equal(s!.cursor.europePmc.windows[0].read, 0);
+    } else {
+      assert.deepEqual([result.status, result.created, s!.cursor, s!.last_ok_at],
+        ["failed", kind === "empty" ? 1 : 0, cursor, prev.last_ok_at]);
+      if (kind === "known-duplicate") assert.match(result.error!, /同一窗口重复记录/);
+      else if (resumes) assert.match(result.error!, /缺少完整的已读记录/);
+      else if (kind === "empty") assert.equal(diagnostic?.replay, "empty-again");
+      else if (kind === "shrink") assert.equal(diagnostic?.total, "decreased");
+      else if (kind === "incomplete") assert.equal(diagnostic?.echo, "incomplete");
+      else if (kind === "conflict") assert.equal(diagnostic?.replay, "requested");
+      else assert.equal(diagnostic, undefined);
+    }
+  });
+}
+
 // The newest query and both copies of the saved request must agree on
 // provenance. The second copy consumes the third (and last) request.
 for (const kind of ["same-empty", "resume", "resume-more", "missing-next", "token", "drift", "shrink",
@@ -1739,4 +1856,545 @@ test("Europe PMC bounds history only at commit and rejects invalid checkpoints b
     await assert.rejects(fetchEuropePmc({ ...src, cursor }, { now, read: async () => assert.fail("unexpected request") }),
       /invalid saved progress/);
   }
+});
+
+test("saved history label: preserve a sanitized cause in both the API and the runs loader", () => {
+  const label = "第 3 次请求（固定窗口）· 缺少完整的已读记录，保留原进度";
+  const raw = "Europe PMC · " + label;
+  assert.equal(sourceIssue(raw), label);
+  assert.equal(sourceIssue(sourceIssue(raw), true), label);
+  for (const dirty of [raw + " ", raw + "\n", raw + " https://example.invalid/?x=1", raw + " cursorMark=example", label]) {
+    assert.equal(sourceIssue(dirty), "其他采集异常（原文已隐藏）");
+    if (dirty !== label) assert.equal(sourceIssue(dirty, true), "其他采集异常（原文已隐藏）");
+  }
+});
+
+// After a contradictory empty page a full rolling tail is not necessarily
+// a complete history. Model both a final page and an intermediate one.
+for (const [readCount, total, chain] of [[68, 71, 2], [521, 760, 16], [45, 48, 2], [46, 49, 2]] as const) {
+  const modes = readCount < 68 ? ["unique"] : ["outside-tail", "unique", "direct", "double-empty",
+    "legacy-empty", "no-confirmation", "boundary", "drift", "wrong-query", "legacy-unique"];
+  for (const mode of modes) {
+    test("long Europe PMC " + readCount + " " + mode, async t => {
+      const { sid, id, entry, tail, prev, cursor, today } = await olderScan(t);
+      const start = cursor.europePmc.windows[0];
+      const day = (ago: number) => new Date(Date.parse(today) - ago * 86_400_000).toISOString().slice(0, 10);
+      const query = (from: string, to: string) =>
+        start.query.replace(/FIRST_PDATE:\[[^\]]+\]/, "FIRST_PDATE:[" + from + " TO " + to + "]");
+      const from = day(chain + 3), to = day(chain + 2);
+      const digest = (url: string) => createHash("sha256").update("epmc-record\0").update(url).digest("hex");
+      const history = Array.from({ length: 45 }, (_, i) => digest("https://europepmc.org/article/MED/" + (100000 + i)));
+      const first = { ...start, from, to, query: query(from, to), read: readCount, hitCount: total, recentRecordHashes: history };
+      cursor.europePmc.windows = [first, ...Array.from({ length: chain - 1 }, (_, i) => {
+        const a = day(chain + 2 - i), b = day(chain + 1 - i);
+        return { from: a, to: b, query: query(a, b), read: 0, hitCount: 0, cursor: "*" };
+      })];
+      cursor.europePmc.queuedThrough = day(3);
+      const canonical = { ...config, authorPaths: ["authorString"], externalIdPath: "id",
+        url: config.url + "&format=json&resultType=core&pageSize=15" + (mode.startsWith("legacy") ? "&sort_date=y" : "") };
+      await sql`UPDATE sources SET config=${sql.json(canonical)}, cursor=${sql.json(cursor)} WHERE id=${sid}`;
+      const before = await snapshot(id);
+      const [seed] = await sql`SELECT url,bibliography->>'doi' AS doi FROM articles WHERE id=${id}`;
+      const oldId = seed!.url.split("/").at(-1);
+      assert(!history.includes(digest(seed!.url)));
+      const size = Math.min(total - readCount, 15);
+      const older = Array.from({ length: size }, (_, i) => ({
+        ...tail, firstPublicationDate: to, electronicPublicationDate: to,
+        id: i === 0 && mode === "outside-tail" ? oldId : String(Number(tail.id) + i),
+        doi: i === 0 && mode === "outside-tail" ? seed!.doi : "10.1234/" + tag(),
+      }));
+      const latest = mode === "no-confirmation" ? { ...entry, electronicPublicationDate: undefined }
+        : mode === "boundary" ? { ...entry, firstPublicationDate: day(3), electronicPublicationDate: day(3) } : entry;
+      const partial = mode === "double-empty" || mode === "legacy-empty";
+      const empty = partial || ["no-confirmation", "boundary", "drift", "wrong-query"].includes(mode);
+      for (const turn of partial ? [1, 2] : [1]) {
+        const urls: string[] = [];
+        const result = await collectSource(sid, { europePmcRead: async url => {
+          const p = new URL(url).searchParams;
+          const request = { cursorMark: p.get("cursorMark"), queryString: p.get("query"), resultType: "core", pageSize: 15 };
+          if (urls.push(url) === 1) return { ...listingPage([latest]), request };
+          if (mode === "direct" && urls.length === 3) {
+            if (readCount !== 521) return { ...listingPage([]), request };
+            return { ...listingPage([{ ...older[0], id: String(Number(tail.id) + 16), doi: "10.1234/" + tag() }]),
+              hitCount: total, nextCursorMark: "synthetic-following", request };
+          }
+          if (mode !== "direct" && (urls.length === 2 || empty)) {
+            return { ...listingPage([]), hitCount: total + (empty ? 1 : 0) + (mode === "drift" && urls.length === 3 ? 1 : 0),
+              request: mode === "wrong-query" && urls.length === 3 ? { ...request, queryString: "different-search" } : request };
+          }
+          return { ...listingPage(older), hitCount: total, request, nextCursorMark: total === readCount + size ? null : "synthetic-next" };
+        } });
+        assert.equal(urls.length, 3);
+        assert.equal(new URL(urls[1]!).searchParams.get("query"), first.query);
+        assert.equal(new URL(urls[1]!).searchParams.get("cursorMark"), first.cursor);
+        if (mode !== "direct") assert.equal(urls[1], urls[2]);
+        const [saved] = await sql`SELECT cursor,last_ok_at,fail_count FROM sources WHERE id=${sid}`;
+        const [f] = await sql`SELECT status,detail,error,new_count FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
+        assert.doesNotMatch(JSON.stringify([f!.detail, f!.error]), /p3|synthetic-next|different-search|FIRST_PDATE|abstractText|cursorMark/);
+        if (mode === "direct" || readCount === 45) {
+          assert.deepEqual([result.status, result.created, saved!.fail_count], ["ok", 1 + size + (readCount === 521 ? 1 : 0), 0]);
+          const next = saved!.cursor.europePmc.windows[0];
+          if (readCount === 521) assert.deepEqual([next.read, next.cursor], [537, "synthetic-following"]);
+          else assert.notEqual(next.query, first.query);
+          continue;
+        }
+        assert.equal(result.status, "failed", "retain the incomplete window");
+        assert.deepEqual([saved!.cursor, saved!.last_ok_at, saved!.fail_count], [cursor, prev.last_ok_at, turn]);
+        assert.deepEqual(await snapshot(id), before);
+        const added = partial && turn === 1 ? 1 : 0;
+        assert.deepEqual([result.created, result.revised, f!.status, f!.new_count], [added, 0, "failed", added]);
+        if (!empty) {
+          assert.match(result.error!, /缺少完整的已读记录/);
+          const check = emptyPageCheck(f!.detail.savedEmpty, { state: "failed", startedAt: null, finishedAt: null }, sourceIssue(f!.error));
+          assert.equal(check?.replay, "requested");
+          assert.equal(check?.total, "unchanged");
+        }
+        const rows = await sql`SELECT id,bibliography->>'doi' AS doi FROM articles WHERE source_id=${sid} AND id<>${id}`;
+        assert.equal(rows.length, partial ? 1 : 0);
+        if (partial) {
+          assert.equal(f!.detail.savedEmpty.replay, "empty-again");
+          assert.equal(rows[0]!.doi, entry.doi);
+          assert.equal(Number((await snapshot(rows[0]!.id)).jobs), 1);
+        }
+        if (mode === "no-confirmation" || mode === "boundary") assert.equal(f!.detail.savedEmpty.eligibleLatest, 0);
+      }
+    });
+  }
+}
+
+test("long Europe PMC 68 evicted", async t => {
+  // Read 68 real fixture rows through the fetcher, then put the first
+  // one back on the last page after its hash has actually been evicted.
+  const { sid, id, prev, entry, today, prior } = await olderScan(t);
+  const canonical = { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" };
+  const now = Date.parse(prior + "T12:00:00Z");
+  const records = Array.from({ length: 71 }, (_, i) => ({
+    ...entry, id: String(Number(entry.id) + i + 1), doi: "10.1234/" + tag(),
+    firstPublicationDate: prior, electronicPublicationDate: prior,
+  }));
+  const first = { ...listing, config: canonical };
+  const fixed = async (url: string) => {
+    const at = new URL(url).searchParams.get("cursorMark")!;
+    assert(["*", "15", "30", "45", "60"].includes(at));
+    const i = at === "*" ? 0 : Number(at);
+    const end = Math.min(i + 15, 68);
+    return { ...listingPage(records.slice(i, end)), hitCount: 71, nextCursorMark: String(end) };
+  };
+  const start = await fetchEuropePmc(first, { now, read: fixed });
+  assert.deepEqual([start.cursor.windows[0]?.read, start.candidates.length], [45, 45]);
+  const checkpoint = await fetchEuropePmc({ ...first, cursor: { europePmc: start.cursor } }, { now, read: fixed });
+  const w = checkpoint.cursor.windows[0]!;
+  const hash = createHash("sha256").update("epmc-record\0https://europepmc.org/article/MED/" + records[0]!.id).digest("hex");
+  assert.equal(start.cursor.windows[0]!.recentRecordHashes![0], hash);
+  assert.deepEqual([w.read, w.hitCount, w.recentRecordHashes?.length, w.recentRecordHashes?.includes(hash)], [68, 71, 45, false]);
+  const cursor = { ...prev.cursor, europePmc: checkpoint.cursor };
+  await sql`UPDATE sources SET config=${sql.json(canonical)}, cursor=${sql.json(cursor)} WHERE id=${sid}`;
+  const before = await snapshot(id);
+  for (const recover of [false, true]) {
+    const urls: string[] = [];
+    const result = await collectSource(sid, { europePmcRead: async url => {
+      const p = new URL(url).searchParams;
+      const request = { cursorMark: p.get("cursorMark"), queryString: p.get("query"), resultType: "core", pageSize: 15 };
+      if (urls.push(url) === 1) return { ...listingPage([entry]), request };
+      if (!recover && urls.length === 2) return { ...listingPage([]), request, hitCount: 71 };
+      if (recover && urls.length === 3) return { ...listingPage([]), request };
+      const last = records.slice(68);
+      if (!recover) last[0] = records[0]!;
+      return { ...listingPage(last), hitCount: 71, request };
+    } });
+    assert.equal(urls.length, 3);
+    assert.equal(new URL(urls[1]!).searchParams.get("cursorMark"), "68");
+    assert.equal(new URL(urls[1]!).searchParams.get("query"), w.query);
+    const [s] = await sql`SELECT cursor,fail_count,last_ok_at FROM sources WHERE id=${sid}`;
+    const rows = await sql`SELECT bibliography->>'doi' AS doi FROM articles WHERE source_id=${sid} AND id<>${id}`;
+    if (!recover) {
+      assert.equal(urls[1], urls[2]);
+      assert.equal(result.status, "failed", "retain the incomplete window");
+      assert.match(result.error!, /缺少完整的已读记录/);
+      assert.deepEqual([result.created, rows.length, s!.cursor, s!.fail_count, s!.last_ok_at], [0, 0, cursor, 1, prev.last_ok_at]);
+    } else {
+      assert.notEqual(urls[1], urls[2]);
+      assert.deepEqual([result.status, result.created, s!.fail_count, s!.cursor.europePmc.windows], ["ok", 4, 0, []]);
+      assert.equal(s!.cursor.europePmc.queuedThrough, today);
+      assert.deepEqual(rows.map(r => r.doi).sort(), [entry.doi, ...records.slice(68).map(r => r.doi)].sort());
+    }
+    assert.deepEqual(await snapshot(id), before);
+  }
+});
+
+// A real core listing can return 15 + 10 + an empty confirmation for 25 hits.
+// A further position on the empty reply is inconsistent, even at a matching total.
+for (const kind of ["new", "cycle", "missing-echo", "wrong-size", "wrong-type", "missing-query",
+  "legacy-new", "legacy-no-position", "third-new", "third-no-echo", "blank", "number", "smaller",
+  "larger", "shrink-to-read", "restart", "padded-self", "no-list", "wrong-query", "same", "absent", "null", "legacy-same", "third-absent"]) {
+  test("Europe PMC terminal confirmation: " + kind, async t => {
+    const { sid, id, cursor, prior, tail, prev } = await olderScan(t);
+    const canonical = { ...config, authorPaths: ["authorString"], externalIdPath: "id",
+      url: config.url + "&format=json&resultType=core&pageSize=15" + (kind.startsWith("legacy-") ? "&sort_date=y" : "") };
+    const w = cursor.europePmc.windows[0];
+    const third = kind.startsWith("third-");
+    w.read = third || kind === "shrink-to-read" ? 24 : 25;
+    w.hitCount = 25;
+    w.recentCursorHashes = [createHash("sha256").update("hidden-earlier").digest("hex")];
+    await sql`UPDATE sources SET config=${sql.json(canonical)},cursor=${sql.json(cursor)} WHERE id=${sid}`;
+    const before = await snapshot(id);
+    const older = { ...tail, firstPublicationDate: prior, electronicPublicationDate: prior };
+    const good = ["same", "absent", "null", "legacy-same", "third-absent"].includes(kind);
+    for (const recovery of good ? [false] : [false, true]) {
+      const marks: (string | null)[] = [];
+      const result = await collectSource(sid, { europePmcRead: async url => {
+        const p = new URL(url).searchParams;
+        const request = { cursorMark: p.get("cursorMark"), queryString: p.get("query"), resultType: "core", pageSize: 15 };
+        const call = marks.push(request.cursorMark);
+        assert(call <= 3);
+        if (call === 1 || (!third && call === 3)) return { ...listingPage([]), request };
+        assert.equal(request.queryString, w.query);
+        if (third && call === 2) return { ...listingPage([older]), hitCount: 25, request, nextCursorMark: "hidden-end" };
+        const reply = { resultList: { result: [] }, request, hitCount: 25 };
+        if (recovery) return kind === "shrink-to-read" ? { ...reply, resultList: { result: [older] } } : reply;
+        switch (kind) {
+          case "legacy-new": case "new": case "third-new": return { ...reply, nextCursorMark: "hidden-fresh" };
+          case "cycle": return { ...reply, nextCursorMark: "hidden-earlier" };
+          case "third-no-echo": case "missing-echo": return { ...reply, request: undefined };
+          case "wrong-size": return { ...reply, request: { ...request, pageSize: 30 } };
+          case "wrong-type": return { ...reply, request: { ...request, resultType: "lite" } };
+          case "wrong-query": return { ...reply, request: { ...request, queryString: "hidden-query" } };
+          case "missing-query": return { ...reply, request: { cursorMark: request.cursorMark, resultType: "core", pageSize: 15 } };
+          case "legacy-no-position": return { ...reply, request: { queryString: request.queryString, resultType: "core", pageSize: 15 } };
+          case "blank": return { ...reply, nextCursorMark: "" };
+          case "number": return { ...reply, nextCursorMark: 4 };
+          case "restart": return { ...reply, nextCursorMark: "*" };
+          case "padded-self": return { ...reply, nextCursorMark: " " + request.cursorMark };
+          case "shrink-to-read": case "smaller": return { ...reply, hitCount: 24 };
+          case "larger": return { ...reply, hitCount: 26 };
+          case "no-list": return { request, hitCount: 25 };
+          case "legacy-same": case "same": return { ...reply, nextCursorMark: request.cursorMark };
+          case "null": return { ...reply, nextCursorMark: null };
+          default: return reply;
+        }
+      } });
+      const [s] = await sql`SELECT cursor,last_ok_at,fail_count FROM sources WHERE id=${sid}`;
+      const [f] = await sql`SELECT status,detail,error FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
+      assert.doesNotMatch(JSON.stringify(f), /hidden-|cursorMark|FIRST_PDATE|abstractText|[a-f0-9]{64}/);
+      assert.equal(f!.status, result.status);
+      assert.deepEqual(await snapshot(id), before);
+      if (!good && !recovery) {
+        assert.equal(result.status, "failed", "keep the terminal checkpoint");
+        assert.deepEqual(marks, third ? ["*", w.cursor, "hidden-end"] : ["*", w.cursor]);
+        assert.deepEqual([s!.cursor, s!.last_ok_at, s!.fail_count, result.created], [cursor, prev.last_ok_at, 1, 0]);
+        assert(sourceIssue(result.error!));
+      } else {
+        assert.deepEqual(marks, ["*", w.cursor, third ? "hidden-end" : "*"]);
+        assert.deepEqual([result.status, result.created, s!.fail_count], ["ok", third || kind === "shrink-to-read" ? 1 : 0, 0]);
+        assert.notEqual(s!.last_ok_at, null);
+        assert.equal(s!.cursor.europePmc.windows.length, third ? 1 : 0);
+        if (third) assert.equal(s!.cursor.europePmc.windows[0].cursor, "*");
+      }
+    }
+  });
+}
+
+test("Europe PMC terminal confirmation: three-page boundary", async () => {
+  const now = Date.parse("2026-12-13T12:00:00Z");
+  const src = { ...listing, config: { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" } };
+  const marks: (string | null)[] = [];
+  const read = async (url: string) => {
+    const p = new URL(url).searchParams;
+    const request = { cursorMark: p.get("cursorMark"), queryString: p.get("query"), resultType: "core", pageSize: 15 };
+    marks.push(request.cursorMark);
+    const at = request.cursorMark === "*" ? 0 : Number(request.cursorMark);
+    const size = Math.min(15, 37 - at);
+    const result = Array.from({ length: size }, (_, i) => ({ ...index, id: String(at + i + 100), doi: "10.1234/record." + (at + i) }));
+    return { resultList: { result }, hitCount: 37, request, ...(size ? { nextCursorMark: String(at + size) } : {}) };
+  };
+  const start = await fetchEuropePmc(src, { now, read });
+  assert.deepEqual(marks, ["*", "15", "30"]);
+  assert.equal(start.candidates.length, 37);
+  assert.equal(start.cursor.windows[0]?.read, 37);
+  assert.equal(start.cursor.windows[0]?.cursor, "37");
+  const checkpoint = structuredClone(start.cursor);
+  const end = await fetchEuropePmc({ ...src, cursor: { europePmc: start.cursor } }, { now, read });
+  assert.deepEqual(marks.slice(3), ["*", "37"]);
+  assert.deepEqual(start.cursor, checkpoint);
+  assert.deepEqual(end.cursor.windows, []);
+});
+
+test("Europe PMC terminal confirmation: contradictory empty start", async () => {
+  const src = { ...listing, config: { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" } };
+  await assert.rejects(fetchEuropePmc(src, { read: async () => ({ ...listingPage([]), nextCursorMark: "hidden-fresh" }) }),
+    /invalid end token/, "keep the terminal checkpoint");
+});
+
+// An exhausted historical cursor can outlive the total it was saved with.
+// An independently confirmed latest row never repairs the historical checkpoint.
+for (const variant of ["new", "legacy", "missing-history", "duplicate", "no-echo", "lease", "rows", "drift", "token", "old"]) {
+  test("Europe PMC saved end with a growing total: " + variant, async () => {
+    const now = Date.parse("2026-12-13T12:00:00Z");
+    const url = config.url + "&format=json&resultType=core&pageSize=15" + (variant === "legacy" ? "&sort_date=y" : "");
+    const src = { ...listing, config: { ...config, authorPaths: ["authorString"], externalIdPath: "id", url } };
+    const entry = (id: number, date: string) => ({
+      ...index, id: String(id), pmid: String(id), doi: "10.1234/synthetic." + id,
+      firstPublicationDate: date, electronicPublicationDate: date,
+      abstractText: "We compared drug discovery methods on a synthetic benchmark. Two independent approaches to screening were evaluated. The ranking remained stable across simulated datasets.",
+    });
+    const echo = (page: string) => {
+      const q = new URL(page).searchParams;
+      return { cursorMark: q.get("cursorMark"), queryString: q.get("query"), pageSize: 15, resultType: "core" };
+    };
+    const { cursor } = await fetchEuropePmc(src, { now, read: async page => {
+      const request = echo(page);
+      const at = request.cursorMark === "*" ? 0 : Number(request.cursorMark);
+      const n = Math.min(15, 37 - at);
+      const rows = Array.from({ length: n }, (_, i) => entry(60000 + at + i, "2026-12-11"));
+      return { ...listingPage(rows), hitCount: 37, request, nextCursorMark: String(at + n) };
+    } });
+    const w = cursor.windows[0]!;
+    assert.deepEqual([w.read, w.hitCount, w.recentRecordHashes?.length], [37, 37, 37]);
+    if (variant === "missing-history") w.recentRecordHashes!.shift();
+    const checkpoint = structuredClone(cursor);
+    const calls: string[] = [], kept: string[] = [], paths: string[] = [], replays: string[] = [];
+    let leaseChecks = 0;
+    const eligible = variant === "new" || variant === "legacy";
+    const replay = eligible || ["rows", "drift", "token"].includes(variant);
+    const newer = entry(variant === "duplicate" ? 60001 : 60100, variant === "old" ? "2026-12-13" : "2026-12-14");
+    await assert.rejects(fetchEuropePmc({ ...src, cursor: { europePmc: cursor, initializedAt: "2026-12-13T12:00:00Z" } }, {
+      now: now + 86_400_000,
+      beforeLatestRetry: async () => { leaseChecks++; if (variant === "lease") throw new Error("ownership changed"); },
+      onContinuationInterruption: rows => { kept.push(...rows.map(r => r.url)); },
+      onEmptyPath: p => { paths.push(p.position); },
+      onSavedEmpty: d => { replays.push(d.replay); },
+      read: async page => {
+        const call = calls.push(page), request = echo(page);
+        if (call === 1) return { ...listingPage([newer]), request };
+        if (call === 2) return { ...listingPage([]), hitCount: 38, request: variant === "no-echo" ? undefined : request };
+        const rows = variant === "rows" ? [entry(61000, "2026-12-11")] : [];
+        return { ...listingPage(rows), request, hitCount: variant === "drift" ? 39 : 38,
+          nextCursorMark: variant === "token" ? "unexpected" : null };
+      },
+    }), variant === "lease" ? /ownership changed/ : variant === "rows" ? /inconsistent window count/
+      : variant === "drift" || variant === "token" ? /inconsistent replay/ : /empty page before total/);
+    assert.deepEqual(cursor, checkpoint);
+    assert.deepEqual(paths, ["boundary"]);
+    assert.equal(leaseChecks, replay || variant === "lease" ? 1 : 0);
+    assert.equal(calls.length, replay ? 3 : 2);
+    if (replay) assert.equal(calls[1], calls[2]);
+    assert.deepEqual(kept, eligible ? ["https://europepmc.org/article/MED/60100"] : []);
+    assert.deepEqual(replays, eligible ? ["requested", "empty-again"] : replay ? ["requested"] : []);
+  });
+}
+
+for (const size of [68, 521, 975]) {
+  test("Europe PMC ordinary nonempty continuation rejects earlier records across rounds at " + size, async () => {
+    const now = Date.parse("2026-12-13T12:00:00Z");
+    const src = { ...listing, config: { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" } };
+    const total = size + 3;
+    const entry = (i: number) => ({
+      ...index, id: String(51000 + i), pmid: String(51000 + i), doi: "10.1234/sample." + i,
+      firstPublicationDate: "2026-12-12", electronicPublicationDate: "2026-12-12",
+    });
+    let calls = 0;
+    const pages = (repeat?: number) => async (url: string) => {
+      assert(++calls <= 3);
+      const q = new URL(url).searchParams;
+      const cursorMark = q.get("cursorMark");
+      const start = cursorMark === "*" ? 0 : Number(cursorMark);
+      const request = { cursorMark, queryString: q.get("query"), resultType: "core", pageSize: 15 };
+      const end = start === size ? total : Math.min(start + 15, size);
+      const records = Array.from({ length: end - start }, (_, i) => entry(start + i));
+      if (start === size && repeat !== undefined) records[0] = entry(repeat);
+      return { ...listingPage(records), hitCount: total, request, nextCursorMark: end < total ? String(end) : null };
+    };
+    let { cursor } = await fetchEuropePmc(src, { now, read: pages() });
+    for (let pos = 45; pos < size; pos += 30) {
+      assert.equal(cursor.windows[0]?.read, pos);
+      calls = 0;
+      ({ cursor } = await fetchEuropePmc({ ...src, cursor: { europePmc: cursor } }, { now, read: pages() }));
+    }
+    const checkpoint = structuredClone(cursor);
+    const w = cursor.windows[0]!;
+    assert.deepEqual([w.read, w.recentRecordHashes?.length], [size, 45]);
+    const resume = { ...src, cursor: { europePmc: cursor } };
+    for (const repeat of [Math.max(0, size - 960), size - 46, size - 1]) {
+      calls = 0;
+      await assert.rejects(fetchEuropePmc(resume, { now, read: pages(repeat) }), /duplicate window record/);
+      assert.equal(calls, 2);
+      assert.deepEqual(cursor, checkpoint);
+    }
+    calls = 0;
+    const done = await fetchEuropePmc(resume, { now, read: pages() });
+    assert.deepEqual([done.cursor.windows.length, done.candidates.length, calls], [0, 18, 2]);
+    const older = w.earlierRecordHashes!;
+    assert.equal(older.length, Math.min(960, size) - 45);
+    assert(JSON.stringify(older).length < 64 * 1024);
+    assert(older.every(h => /^[0-9a-f]{64}$/.test(h)));
+    assert.equal(new Set([...older, ...w.recentRecordHashes!]).size, Math.min(960, size));
+    if (size !== 68) return;
+    calls = 0;
+    await assert.rejects(fetchEuropePmc({ ...resume, config: { ...resume.config, headers: {} } },
+      { now, read: pages() }), /invalid saved progress/);
+    assert.equal(calls, 0);
+    assert.deepEqual(cursor, checkpoint);
+    for (const invalid of [[], null, ["xyz"], [older[0], older[0]], [w.recentRecordHashes![0]], [...older, "0".repeat(64)]]) {
+      const bad = { ...cursor, windows: [{ ...w, earlierRecordHashes: invalid }] };
+      calls = 0;
+      await assert.rejects(fetchEuropePmc({ ...src, cursor: { europePmc: bad } }, { now, read: pages() }), /invalid saved progress/);
+      assert.equal(calls, 0);
+    }
+    // A v1 checkpoint made before the extension still resumes with the known suffix.
+    delete w.earlierRecordHashes;
+    calls = 0;
+    await assert.rejects(fetchEuropePmc(resume, { now, read: pages(67) }), /duplicate window record/);
+    calls = 0;
+    assert.equal((await fetchEuropePmc(resume, { now, read: pages() })).cursor.windows.length, 0);
+  });
+}
+
+// A correct request echo or total cannot make a row from another day count.
+for (const legacy of [false, true]) {
+  test("Europe PMC checks the actual date of each page, legacy=" + legacy, async () => {
+    const now = Date.parse("2026-12-13T12:00:00Z");
+    const url = config.url + "&format=json&resultType=core&pageSize=15" + (legacy ? "&sort_date=y" : "");
+    const src = { ...listing, config: { ...config, authorPaths: ["authorString"], externalIdPath: "id", url } };
+    const entry = (n: number, day?: unknown) => ({
+      ...index, id: String(70000 + n), doi: "10.1234/date." + n,
+      ...(day === undefined ? {} : { firstPublicationDate: day }),
+    });
+    const seed = await fetchEuropePmc(src, { now, read: async page => {
+      const mark = new URL(page).searchParams.get("cursorMark");
+      const start = mark === "*" ? 0 : Number(mark);
+      return { ...listingPage([entry(start, "2026-12-11")]), hitCount: 6, nextCursorMark: String(start + 1) };
+    } });
+    const cursor = seed.cursor, before = structuredClone(cursor);
+    assert.equal(cursor.windows[0]!.read, 3);
+    assert.equal(cursor.windows[0]!.recentRecordHashes?.length, 3);
+    assert.equal(cursor.windows[0]!.earlierRecordHashes, undefined);
+    for (const changed of [{ headers: {} }, { urlTemplate: "https://europepmc.org/article/MED/{id}" }]) {
+      let calls = 0;
+      await assert.rejects(fetchEuropePmc({ ...src, config: { ...src.config, ...changed }, cursor: { europePmc: cursor } },
+        { now, read: async () => { calls++; return listingPage([]); } }), /invalid saved progress/);
+      assert.equal(calls, 0);
+      assert.deepEqual(cursor, before);
+    }
+    const run = async (bad: number, date?: unknown, echo = true) => {
+      let requests = 0;
+      const result = fetchEuropePmc({ ...src, cursor: { europePmc: cursor } }, {
+        now: now + 11 * 86_400_000,
+        onContinuationInterruption: () => assert.fail("unverified page"),
+        read: async page => {
+          const p = new URL(page).searchParams;
+          const request = echo ? { queryString: p.get("query"), cursorMark: p.get("cursorMark"), resultType: "core", pageSize: 15 } : undefined;
+          const call = ++requests;
+          if (call === 1) return { ...listingPage([entry(20, bad === 1 ? date : "2026-12-24")]), request };
+          if (call === 2) return { ...listingPage([entry(3, "2026-12-06"), entry(4, bad === 2 ? date : "2026-12-13")]),
+            request, hitCount: 6, nextCursorMark: "5" };
+          return { ...listingPage([entry(5, bad === 3 ? date : undefined)]), request, hitCount: 6 };
+        },
+      });
+      if (bad) await assert.rejects(result, /response cursor mismatch/);
+      else {
+        const ok = await result;
+        assert.equal(ok.cursor.windows[0]?.from, "2026-12-13");
+        assert.equal(ok.candidates.length, 4);
+      }
+      assert.equal(requests, bad || 3);
+      assert.deepEqual(cursor, before);
+    };
+    await run(1, "2026-12-13");
+    for (const date of ["2026-12-05", "2026-12-14", "2026-12-24", "2026-12-32", "", null, 20261206]) {
+      await run(2, date);
+      await run(3, date, false);
+    }
+    await run(0);
+  });
+}
+
+// A bad third response must not commit the valid second page or its jobs.
+test("Europe PMC date mismatch preserves the position until a complete retry", async t => {
+  const { sid, id, cursor, prior, today, prev, tail, entry } = await olderScan(t);
+  const canonical = { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" };
+  cursor.europePmc.windows[0].hitCount = 5;
+  await sql`UPDATE sources SET config=${sql.json(canonical)}, cursor=${sql.json(cursor)} WHERE id=${sid}`;
+  const before = await snapshot(id);
+  const articleJobs = async () => (await sql`SELECT count(*) AS n FROM pgboss.job WHERE data->>'articleId' IS NOT NULL`)[0]!.n;
+  const initialJobs = Number(await articleJobs());
+  for (const retry of [false, true]) {
+    let calls = 0;
+    const out = await collectSource(sid, { europePmcRead: async page => {
+      const p = new URL(page).searchParams;
+      const request = { queryString: p.get("query"), cursorMark: p.get("cursorMark"), resultType: "core", pageSize: 15 };
+      if (++calls === 1) return { ...listingPage([]), request };
+      if (calls === 2) {
+        assert.equal(request.cursorMark, "p3");
+        return { ...listingPage([{ ...tail, firstPublicationDate: prior }]), request, hitCount: 5, nextCursorMark: "next" };
+      }
+      const date = retry ? prior : today;
+      return { ...listingPage([{ ...entry, firstPublicationDate: date, electronicPublicationDate: date }]), request, hitCount: 5 };
+    } });
+    assert.equal(calls, 3);
+    const [s] = await sql`SELECT cursor, fail_count, last_ok_at FROM sources WHERE id=${sid}`;
+    const added = await sql`SELECT id FROM articles WHERE source_id=${sid} AND id<>${id}`;
+    assert.equal(Number(await articleJobs()), initialJobs + (retry ? 2 : 0));
+    if (!retry) {
+      assert.deepEqual([out.status, out.created, added.length, s!.fail_count], ["failed", 0, 0, 1]);
+      assert.equal(out.error, "Europe PMC · 第 3 次请求（固定窗口）· 返回页与请求不符");
+      assert.deepEqual([s!.cursor, s!.last_ok_at, await snapshot(id)], [cursor, prev.last_ok_at, before]);
+    } else {
+      assert.deepEqual([out.status, out.created, added.length, s!.fail_count], ["ok", 2, 2, 0]);
+      assert.equal(s!.cursor.europePmc.windows[0]?.from, prior);
+      for (const a of added) assert.equal(Number((await snapshot(a.id)).jobs), 1);
+    }
+  }
+});
+
+test("Europe PMC only resumes the first saved window", async () => {
+  const url = config.url + "&format=json&resultType=core&pageSize=15";
+  const src = { ...listing, config: { ...config, authorPaths: ["authorString"], externalIdPath: "id", url } };
+  const window = (from: string, to: string) => ({
+    from, to, query: europePmcQuery(url, from, to), cursor: "*", read: 0, hitCount: 0,
+  });
+  const first = { ...window("2026-12-10", "2026-12-13"), cursor: "first-tail", read: 15, hitCount: 16 };
+  const second = window(first.to, "2026-12-14");
+  const third = window(second.to, "2026-12-15");
+  const now = Date.parse(third.to + "T12:00:00Z");
+  const chain: EuropePmcCursor = {
+    version: 1, queryKey: europePmcQuery(url, "DATE_FROM", "DATE_TO"),
+    windows: [first, second, third], queuedThrough: third.to,
+  };
+  const original = structuredClone(chain);
+  for (const i of [1, 2]) {
+    const damaged = structuredClone(chain);
+    Object.assign(damaged.windows[i]!, { read: 15, hitCount: 16, cursor: "untrusted" });
+    const before = structuredClone(damaged);
+    let requests = 0;
+    await assert.rejects(fetchEuropePmc({ ...src, cursor: { europePmc: damaged } }, {
+      now, read: async () => { requests++; return listingPage([]); },
+    }), /Europe PMC invalid saved progress/);
+    assert.equal(requests, 0);
+    assert.deepEqual(damaged, before);
+  }
+
+  const marks: string[] = [];
+  const read = async (page: string) => {
+    const params = new URL(page).searchParams;
+    const query = params.get("query"), mark = params.get("cursorMark")!;
+    marks.push(mark);
+    const entry = (n: number, date: string) => ({
+      ...index, id: String(81000 + n), doi: "10.1234/position." + n, firstPublicationDate: date,
+    });
+    if (query === first.query) return { ...listingPage([entry(0, first.from)]), hitCount: 16 };
+    if (query === second.query && mark === "*") {
+      return { ...listingPage([entry(1, second.from)]), hitCount: 2, nextCursorMark: "second-tail" };
+    }
+    if (query === second.query) return { ...listingPage([entry(2, second.to)]), hitCount: 2 };
+    return listingPage([]);
+  };
+  const round = await fetchEuropePmc({ ...src, cursor: { europePmc: chain } }, { now, read });
+  assert.deepEqual(chain, original);
+  assert.deepEqual(marks, ["*", "first-tail", "*"]);
+  assert.equal(round.cursor.windows[0]!.query, second.query);
+  assert.equal(round.cursor.windows[0]!.read, 1);
+  assert.deepEqual(round.cursor.windows[1], third);
+  const end = await fetchEuropePmc({ ...src, cursor: { europePmc: round.cursor } }, { now, read });
+  assert.deepEqual(marks.slice(3), ["*", "second-tail", "*"]);
+  assert.deepEqual(end.cursor.windows, []);
 });

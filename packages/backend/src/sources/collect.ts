@@ -1,5 +1,6 @@
 // Collection run for one source: fetch listing → filter → store material → enqueue processing.
 // A failed fetch never advances the success cursor; the source's health reflects consecutive failures.
+import type { EmptyPath } from "@aihot/contracts/source-fetch";
 import { sql, type Tx } from "../db.ts";
 import { guardedTimeoutPhase } from "../lib/http-fetch.ts";
 import { identityKeyFor, upsertMaterial } from "../content/materials.ts";
@@ -41,6 +42,7 @@ function pmcFailure(error: unknown, phase: PmcPhase, ordinal: number, retry: boo
       case "Europe PMC unmapped records; cursor retained": return where + "文献字段映射失败";
       case "Europe PMC response cursor mismatch": return where + "返回页与请求不符";
       case "Europe PMC empty after total decrease": return where + "空页命中数下降，保留原进度";
+      case "Europe PMC incomplete replay history": return where + "缺少完整的已读记录，保留原进度";
       case "Europe PMC inconsistent replay": return where + "复取空页与上次不一致";
       case "Europe PMC invalid replay cursor": return where + "复取续页标记异常";
       case "Europe PMC invalid replay records": return where + "复取记录与窗口不符";
@@ -209,6 +211,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
   let pmc = false;
   let progress: PmcProgress | undefined;
   let interrupted: Error | undefined;
+  let emptyPath: EmptyPath | undefined;
   let savedEmpty: SavedEmpty | undefined;
   let phase: PmcPhase = "配置检查";
   let ordinal = 0, latestRetry = false;
@@ -244,6 +247,7 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
             }));
             phase = "准备检索";
           },
+          onEmptyPath: path => { emptyPath = path; },
           onSavedEmpty: diagnostic => { savedEmpty = diagnostic; },
           onRequest: (n, retry) => { ordinal = n; latestRetry = retry; },
           onLatestPageIssue: n => { ordinal = n; latestRetry = n === 2; },
@@ -387,13 +391,16 @@ export async function collectSource(sourceId: string, opts: { force?: boolean; e
         AND ${pmc ? sql`kind = 'json_list' AND enabled = ${source.enabled} AND config = ${sql.json(source.config as never)}` : sql`true`}
         AND (NOT ${pmc} OR NOT EXISTS (SELECT 1 FROM fetch_runs WHERE source_id = ${sourceId} AND id > ${run!.id}))`;
     const conflictCount = progress?.conflicts;
+    const verifiedPath = emptyPath && pmc && phase === "准备检索" && !latestRetry && ordinal === 2
+      && message === "Europe PMC · 第 2 次请求（固定窗口）· 未读完却返回空页" && !savedEmpty ? emptyPath : undefined;
     const failedDetail = {
+      ...(verifiedPath ? { emptyPath: verifiedPath } : {}),
       ...(savedEmpty ? { savedEmpty } : {}),
       ...(conflictCount ? { bibliographyConflicts: conflictCount } : {}),
       ...(interrupted ? { partialLatest: true } : {}),
     };
     await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, new_count = ${created},
-      detail = coalesce(${conflictCount || interrupted || savedEmpty ? sql.json(failedDetail) : null}::jsonb, detail),
+      detail = coalesce(${conflictCount || interrupted || savedEmpty || verifiedPath ? sql.json(failedDetail) : null}::jsonb, detail),
       error = ${message} WHERE id = ${run!.id} AND status <> 'ok'`;
     return { sourceId, status: "failed", found, created, revised, error: message };
   }
