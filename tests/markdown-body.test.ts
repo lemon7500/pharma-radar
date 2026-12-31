@@ -80,3 +80,16 @@ Footer navigation`;
   assert.doesNotMatch($("body").text(), /Products|Introducing Example|Keep reading|Another article|Footer|_/);
   assert.ok(markdownBody(input, "https://example.org/index/example/").includes("Footer navigation"), "publisher-specific boundaries must not trim unrelated publishers");
 });
+
+test("HTML streams and XML feeds support selectors through the production DOM adapter", async () => {
+  const html = await new Promise<cheerio.CheerioAPI>((resolve, reject) => {
+    const input = cheerio.stringStream({}, (err, $) => err ? reject(err) : resolve($));
+    input.write("<article><p>A &amp;");
+    input.end(" B</p><p>second</p></article>");
+  });
+  assert.equal(html("article > p:first-child").text(), "A & B");
+  assert.equal(html("article > p").first().next().text(), "second");
+
+  const feed = cheerio.load("<rss><item><title>A &amp; B</title></item></rss>", { xml: true });
+  assert.equal(feed("item > title").text(), "A & B");
+});
