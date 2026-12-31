@@ -744,6 +744,243 @@ test("an interrupted admin read offers a document GET and a separate current-ses
   }
 });
 
+test("login offers a protected document only after a positive session check and exposes no cookie or identity", async () => {
+  const login = await import("../app/routes/admin-login.tsx");
+  const previous = globalThis.fetch;
+  const session = "aihot_admin=" + "A".repeat(43);
+  const calls: string[] = [];
+  const open = (to: string, extra = "") => login.loader({
+    request: new Request("http://local/admin/login?" + new URLSearchParams({ return: to }) + extra, {
+      headers: { cookie: "unrelated=private; " + session + "; other=discard", authorization: "private" },
+    }),
+  } as Parameters<typeof login.loader>[0]);
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push(new URL(String(url)).pathname);
+      assert.equal(new URL(String(url)).hostname, "127.0.0.1");
+      assert.equal(new URL(String(url)).search, "");
+      assert.deepEqual([...new Headers(init?.headers)], [["cookie", session]]);
+      assert.equal(init?.method, "GET");
+      assert.equal(init?.cache, "no-store");
+      assert.equal(init?.redirect, "error");
+      assert.ok(init?.signal);
+      return new Response(null, { status: 204, headers: { "x-private": "unrelated" } });
+    };
+    const dest = "/admin/runs?page=3";
+    const state = await open(dest);
+    const html = await renderReaderPage("/admin/login", login.default, state);
+    assert.deepEqual(calls, ["/api/auth/check"]);
+    assert.equal(state.resume, dest);
+    assert.match(html, /href="\/admin\/runs\?page=3"/);
+    assert.match(html, /继续使用后台/);
+    assert.match(html, /action="\/api\/auth\/logout"/);
+    assert.match(html, /reauth=1/);
+    assert.match(html, /打开登录表单不会退出当前账号/);
+    assert.doesNotMatch(html, /暂时无法确认登录状态/);
+    assert.doesNotMatch(JSON.stringify(state) + html, /unrelated|private|discard|aihot_admin|AAAAAA|type="password"|autoFocus|\/auth\/password/);
+    for (const to of ["/admin/login", "/admin/login?return=loop", "/admin/other", "/admin/%2Fexample", "/admin/extra/path"]) {
+      assert.equal((await open(to)).resume, "/admin/runs");
+    }
+    for (const to of ["/admin", "/admin/content/doc_123", "/admin/sources/", "/admin/feedback?status=new", "/admin/audit"]) {
+      assert.equal((await open(to)).resume, to);
+    }
+    const before = calls.length;
+    await assert.rejects(open("/admin/feedback?q=private&page=7&status=new"), (e: unknown) =>
+      e instanceof Response && e.headers.get("Location") === "/admin/login?return=%2Fadmin%2Ffeedback%3Fstatus%3Dnew");
+    assert.equal(calls.length, before);
+  } finally { globalThis.fetch = previous; }
+});
+
+test("login skips probes for missing, malformed or ambiguous cookies and preserves explicit login and errors", async () => {
+  const login = await import("../app/routes/admin-login.tsx");
+  const previous = globalThis.fetch;
+  const session = "aihot_admin=" + "A".repeat(43);
+  const calls: string[] = [];
+  try {
+    globalThis.fetch = async (url, init) => {
+      calls.push(new URL(String(url)).pathname);
+      assert.ok(!new Headers(init?.headers).has("cookie"));
+      return Response.json({ password: true, feishu: true });
+    };
+    const open = (cookie: string, search = "") => login.loader({
+      request: new Request("http://local/admin/login?return=%2Fadmin%2Fruns" + search, { headers: { cookie } }),
+    } as Parameters<typeof login.loader>[0]);
+    for (const cookie of ["", "visitor=app", session.slice(1), session + "X", session + "; " + session, session + "; aihot_admin =broken", "aihot_admin=%ZZ"]) {
+      const state = await open(cookie);
+      assert.equal(state.resume, null);
+      assert.ok(state.password && state.feishu);
+    }
+    const html = await renderReaderPage("/admin/login", login.default, await open(session, "&reauth=1"));
+    assert.match(html, /type="password"/);
+    assert.match(html, /name="return" value="\/admin\/runs"/);
+    assert.match(html, /用飞书登录/);
+    assert.doesNotMatch(html, /继续使用后台/);
+    assert.match((await open(session, "&error=too-many")).message!, /暂停尝试/);
+    assert.match((await open(session, "&error=wrong")).message!, /管理员密码/);
+    assert.equal(calls.length, 10);
+    assert.ok(calls.every(p => p === "/api/auth/options"));
+  } finally { globalThis.fetch = previous; }
+});
+
+test("unavailable checks fall back to existing login options without forwarding credentials", async () => {
+  const login = await import("../app/routes/admin-login.tsx");
+  const previous = globalThis.fetch;
+  try {
+    for (const status of [200, 204, 301, 401, 403, 429, 503, null]) {
+      const routes: string[] = [];
+      globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        routes.push(path);
+        if (path === "/api/auth/options") {
+          assert.ok(!new Headers(init?.headers).has("cookie"));
+          return Response.json({ password: true, feishu: false });
+        }
+        if (!status) throw new DOMException("private-fixture", "TimeoutError");
+        return new Response(status === 204 ? null : "private-fixture", {
+          status, headers: status === 301 || status === 204 ? { location: "https://example.invalid/" } : {},
+        });
+      };
+      const state = await login.loader({ request: new Request("http://local/admin/login", {
+        headers: { cookie: "aihot_admin=" + "B".repeat(43) },
+      }) } as Parameters<typeof login.loader>[0]);
+      assert.deepEqual(routes, ["/api/auth/check", "/api/auth/options"]);
+      assert.equal(state.resume, null);
+      assert.ok(state.password && !state.feishu);
+      assert.equal(state.checkPending, status !== 401);
+      const html = await renderReaderPage("/admin/login", login.default, state);
+      assert.equal(html.includes("暂时无法确认登录状态"), status !== 401);
+      assert.match(html, /type="password"/);
+      assert.doesNotMatch(JSON.stringify(state) + html, /private-fixture|BBBB|example.invalid/);
+    }
+  } finally { globalThis.fetch = previous; }
+});
+
+test("login offers one retry when both checks fail and never promises a disabled option", async () => {
+  const login = await import("../app/routes/admin-login.tsx");
+  const previous = globalThis.fetch;
+  try {
+    for (const mode of ["down", "disabled", "password"]) {
+      globalThis.fetch = async url => {
+        if (String(url).endsWith("/api/auth/check") || mode === "down") throw new Error("unavailable");
+        return Response.json({ password: mode === "password", feishu: false });
+      };
+      const state = await login.loader({ request: new Request("http://local/admin/login?return=%2Fadmin%2Fruns", {
+        headers: { cookie: "aihot_admin=" + "B".repeat(43) },
+      }) } as Parameters<typeof login.loader>[0]);
+      const html = await renderReaderPage("/admin/login", login.default, state);
+      assert.equal(html.split('href="/admin/login?return=%2Fadmin%2Fruns"').length, 2);
+      assert.ok(html.includes("暂时无法确认登录状态"));
+      assert.doesNotMatch(html, /或用下方方式登录|继续使用后台|用飞书登录/);
+      assert.equal(html.includes('type="password"'), mode !== "disabled");
+    }
+  } finally { globalThis.fetch = previous; }
+});
+
+test("explicit sign-in survives canonical login redirects without retaining search or reauth values", async () => {
+  const login = await import("../app/routes/admin-login.tsx");
+  const previous = globalThis.fetch;
+  const calls: string[] = [];
+  const open = (url: string) => login.loader({
+    request: new Request(new URL(url, "http://local"), { headers: { cookie: "aihot_admin=" + "A".repeat(43) } }),
+  } as Parameters<typeof login.loader>[0]);
+  try {
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      calls.push(path);
+      if (path === "/api/auth/check") return new Response(null, { status: 204 });
+      assert.equal(path, "/api/auth/options");
+      assert.ok(!new Headers(init?.headers).has("cookie"));
+      return Response.json({ password: true, feishu: false });
+    };
+    for (const [raw, clean, mode] of [
+      ["/admin/feedback.data?q=hidden-text&page=7&status=resolved", "/admin/feedback?status=resolved", "&reauth=1"],
+      ["/admin/feedback?status=new&q=hidden-text", "/admin/feedback?status=new", "&reauth=hidden-text&reauth=1"],
+      ["/admin/runs.data?_routes=hidden-text&page=2", "/admin/runs?page=2", "&reauth="],
+      ["/admin/feedback.data?q=hidden-text", "/admin/feedback", ""],
+    ]) {
+      calls.length = 0;
+      let location = "";
+      await assert.rejects(open("/admin/login?" + new URLSearchParams({ return: raw }) + mode), (e: unknown) => {
+        assert(e instanceof Response);
+        assert.equal(e.status, 302);
+        location = e.headers.get("Location")!;
+        return true;
+      });
+      assert.deepEqual(calls, []);
+      const state = await open(location);
+      const html = await renderReaderPage("/admin/login", login.default, state);
+      assert.doesNotMatch(location + JSON.stringify(state) + html, /hidden-text|aihot_admin|AAAAAA/);
+      assert.equal(state.returnTo, clean);
+      if (mode) {
+        assert.equal(state.resume, null);
+        assert.deepEqual(calls, ["/api/auth/options"]);
+        assert.equal(location, "/admin/login?" + new URLSearchParams({ return: clean, reauth: "1" }));
+        assert.match(html, /type="password"/);
+        assert.doesNotMatch(html, /继续使用后台/);
+      } else {
+        assert.equal(state.resume, clean);
+        assert.deepEqual(calls, ["/api/auth/check"]);
+        assert.match(html, /继续使用后台/);
+        assert.doesNotMatch(html, /type="password"/);
+      }
+    }
+  } finally { globalThis.fetch = previous; }
+});
+
+test("an unsuccessful sign-in offers a safe session check without automatically resending the password", async () => {
+  const login = await import("../app/routes/admin-login.tsx");
+  const previous = globalThis.fetch;
+  const calls: string[] = [];
+  const traffic: [string, boolean, boolean][] = [];
+  const cookie = "aihot_admin=" + "H".repeat(43);
+  const open = (path: string) => login.loader({
+    request: new Request(new URL(path, "http://local"), { headers: { cookie } }),
+  } as Parameters<typeof login.loader>[0]);
+  try {
+    for (const available of [true, false]) {
+      calls.length = 0;
+      traffic.length = 0;
+      globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        calls.push(path);
+        traffic.push([init?.method ?? "GET", !!init?.body, new Headers(init?.headers).has("cookie")]);
+        if (path === "/api/auth/check") return new Response(null, { status: 204 });
+        return available ? Response.json({ password: true, feishu: false }) : new Response(null, { status: 503 });
+      };
+      const state = await open("/admin/login?return=%2Fadmin%2Fruns&error=wrong&extra=private-fixture");
+      const html = await renderReaderPage("/admin/login", login.default, state);
+      assert.equal(state.resume, null);
+      assert.deepEqual(calls, ["/api/auth/options"]);
+      assert.match(html, /服务暂时不可用/);
+      assert.doesNotMatch(html, /autofocus|private-fixture|HHHHHH|继续使用后台/i);
+      assert.match(html, /type="password"/);
+      const retry = /href="(\/admin\/login\?return=%2Fadmin%2Fruns)"/g;
+      assert.equal(html.match(retry)?.length, 1);
+      assert.match(html, available ? /检查已有登录/ : /重新检查登录方式/);
+      const restored = await open(retry.exec(html)![1]!);
+      assert.equal(restored.resume, "/admin/runs");
+      assert.equal(restored.password, false);
+      assert.deepEqual(calls, ["/api/auth/options", "/api/auth/check"]);
+      const limited = await renderReaderPage("/admin/login", login.default, await open("/admin/login?error=too-many"));
+      assert.match(limited, /暂停尝试/);
+      assert.doesNotMatch(limited, /检查已有登录|autofocus/i);
+      const explicit = await open("/admin/login?return=%2Fadmin%2Fruns&error=wrong&reauth=private-fixture");
+      const form = await renderReaderPage("/admin/login", login.default, explicit);
+      assert.match(form, /type="password"/);
+      assert.doesNotMatch(form, /检查已有登录|private-fixture|继续使用后台|autofocus/i);
+      if (available) assert.doesNotMatch(form, /重新检查登录方式/);
+      else {
+        const href = form.match(/href="(\/admin\/login\?return=%2Fadmin%2Fruns&amp;reauth=1)"/)?.[1];
+        assert.ok(href);
+        assert.equal((await open(href.replace("&amp;", "&"))).resume, null);
+      }
+      assert.equal(traffic.length, available ? 4 : 5);
+      assert.deepEqual(calls, traffic.map((_, i) => i === 1 ? "/api/auth/check" : "/api/auth/options"));
+      assert.deepEqual(traffic, calls.map(path => ["GET", false, path === "/api/auth/check"]));
+    }
+  } finally { globalThis.fetch = previous; }
+});
+
 test("old feedback sign-in destinations are cleaned before checking login options", async () => {
   const { loader: signIn } = await import("../app/routes/admin-login.tsx");
   const previous = globalThis.fetch;
