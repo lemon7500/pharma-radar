@@ -12,7 +12,7 @@ export function adminLoginState(options: { password?: boolean; feishu?: boolean 
   } else if (error === "unset") {
     message = "上次尝试时密码登录尚未启用，请向网站负责人确认。";
   } else if (error === "wrong") {
-    message = "登录未成功。请先核对本站的管理员密码，不确定时请联系网站负责人。";
+    message = "登录未完成。可能是密码不符或服务暂时不可用，请勿连续提交。需要重新登录时再核对本站的管理员密码。";
   } else if (error) {
     message = "登录未成功，请联系网站负责人。";
   } else if (unavailable) {

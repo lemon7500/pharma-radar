@@ -15,6 +15,7 @@ COPY apps/web/package.json apps/web/
 COPY apps/worker/package.json apps/worker/
 COPY packages/backend/package.json packages/backend/
 COPY packages/contracts/package.json packages/contracts/
+COPY packages/domutils-compat/package.json packages/domutils-compat/
 COPY industry/package.json industry/
 RUN npm ci --no-audit --no-fund ${NPM_REGISTRY:+--registry=$NPM_REGISTRY}
 COPY . .
@@ -25,5 +26,7 @@ ENV NODE_ENV=production
 COPY --from=build --chown=node:node /app /app
 RUN mkdir -p /data && chown node:node /data
 USER node
+# Exercise the CommonJS selector stack after production pruning.
+RUN node -e "const assert = require('node:assert/strict'); const { load } = require('cheerio'); assert.equal(load('<article><p>ok</p></article>')('article > p').text(), 'ok')"
 EXPOSE 3000
 CMD ["node", "apps/web/server.ts"]

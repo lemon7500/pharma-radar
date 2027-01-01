@@ -387,3 +387,17 @@ test("slow successful requests record only the route template and counters", asy
     { level: "warn", keys: ["method", "ms", "requestId", "route", "status"], route: "/api/auth/test-slow/:value", id: res.json().id, leaked: false },
   ]);
 });
+
+test("both login methods commit the session, account update and login audit together", async () => {
+  for (const { token, userId } of [await passwordSession(), await feishuSession()]) {
+    const [result] = await sql`
+      SELECT s.xmin = u.xmin AS user_matches, EXISTS (
+        SELECT 1 FROM audit_log a WHERE a.actor = 'admin:' || u.id::text
+          AND a.action = 'auth.login' AND a.xmin = s.xmin
+      ) AS audited
+      FROM admin_sessions s JOIN admin_users u ON u.id = s.user_id
+      WHERE s.user_id = ${userId} AND s.id_hash = ${sha256(token)}`;
+    assert.equal(result?.user_matches, true);
+    assert.equal(result?.audited, true);
+  }
+});

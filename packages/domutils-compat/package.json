@@ -1,0 +1,11 @@
+{
+  "name": "@pharma-radar/domutils-compat",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "exports": "./index.js",
+  "dependencies": {
+    "domhandler": "5.0.3",
+    "domutils": "4.1.2"
+  }
+}
