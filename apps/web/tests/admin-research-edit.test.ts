@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { researchChanges, type ResearchDraft } from "../app/features/admin/research-edit.ts";
+import { researchChanges, researchSubmission, summaryReviewMode, SummaryReviewError, type ResearchDraft } from "../app/features/admin/research-edit.ts";
 
 const metadata = {
   publishedDate: "2026-12-10", doi: null, pmid: null, journal: "Journal",
@@ -103,4 +103,104 @@ test("JSON key order changes alone cannot turn automated fields into manual edit
   const existing = {...initial,metadata:{...metadata,authors:["A","B"]}};
   const reorderedAuthors = {...existing.metadata,authors:["B","A"]};
   assert.deepEqual(researchChanges(existing,{...next,metadata:reorderedAuthors}),{researchBibliography:reorderedAuthors});
+});
+
+const custom = "原有人工概要";
+const replacement = "更正范围后的人工概要";
+const corrected = { ...initial, structure:JSON.stringify({ ...record, claims:{ ...record.claims,
+  results:{ text:"准确率为60%至70%。", quote:"The review reports accuracy of 60 to 70 percent." } } }) };
+const changes = researchChanges(initial,corrected);
+
+test("the research panel requires an explicit decision for an existing independent summary", () => {
+  assert.equal(summaryReviewMode(initial,corrected,custom),"review");
+  assert.throws(() => researchSubmission(initial,corrected,custom,"",custom), /选择处理方式/);
+  assert.deepEqual(researchSubmission(initial,corrected,custom,"keep",custom), {fields:changes});
+  assert.deepEqual(researchSubmission(initial,corrected,custom,"derive",custom), {fields:changes,clear:["summary"]});
+});
+
+test("send a corrected public summary with the quoted results and no private material", () => {
+  const body = researchSubmission(initial,corrected,custom,"replace"," "+replacement+" ");
+  assert.deepEqual(body,{fields:{...changes,summary:replacement}});
+  assert.ok(!JSON.stringify(body).includes(material.text));
+  for (const s of ["", "  ", " "+custom, "x".repeat(2001)]) {
+    assert.throws(() => researchSubmission(initial,corrected,custom,"replace",s),SummaryReviewError);
+  }
+  assert.equal(researchSubmission(initial,corrected,custom,"replace","x".repeat(2000)).fields.summary?.length,2000);
+});
+
+test("automatic summaries stay automatic, regardless of a previous dialog choice", () => {
+  for (const s of ["", "  "]) {
+    assert.equal(summaryReviewMode(initial,corrected,s),"none");
+    assert.deepEqual(researchSubmission(initial,corrected,s,"replace",replacement),{fields:changes});
+  }
+});
+
+test("preserve editorial text on metadata, link-only, formatting and no-op edits", () => {
+  for (const draft of [initial,{ ...initial,structure:JSON.stringify(record) },
+    { ...initial,metadata:{ ...metadata,journal:"Updated" } },
+    { ...initial,material:{ ...material,sources:"[]" } }]) {
+    assert.equal(summaryReviewMode(initial,draft,custom),"none");
+    for (const choice of ["", "derive", "replace"] as const) {
+      assert.deepEqual(researchSubmission(initial,draft,custom,choice,custom), {fields:researchChanges(initial,draft)});
+    }
+  }
+});
+
+test("new, changed and removed private evidence require withdrawal, never carry old conclusions", () => {
+  for (const [old,draft] of [[initial,{ ...initial,material:null }],[{ ...initial,material:null },initial],
+    [initial,{ ...initial,material:{ ...material,text:"different material" } }],
+    [initial,{ ...initial,material:{ ...material,kind:"abstract-supplement" as const } }]] as const) {
+    assert.equal(summaryReviewMode(old,draft,custom),"withdraw");
+    for (const choice of ["","keep","replace"] as const) {
+      assert.throws(() => researchSubmission(old,draft,custom,choice,choice==="replace" ? replacement : custom),/补核材料已改变/);
+    }
+    assert.deepEqual(researchSubmission(old,draft,custom,"derive",custom),{fields:researchChanges(old,draft),clear:["summary"]});
+  }
+});
+
+test("an invalid research draft cannot publish a partial summary or clear the earlier one", () => {
+  const malformed={...initial,structure:"{"};
+  assert.equal(summaryReviewMode(initial,malformed,custom),"none");
+  for (const action of ["derive","replace"] as const) {
+    assert.throws(()=>researchSubmission(initial,malformed,custom,action,replacement),SyntaxError);
+  }
+});
+
+test("a partially written summary cannot silently disappear when the structure is reverted or the choice changes", () => {
+  const book = { ...initial,metadata:{...metadata,journal:"Revised journal"} };
+  for (const choice of ["","derive","keep","replace"] as const) {
+    assert.throws(() => researchSubmission(initial,book,custom,choice,replacement),/未提交/);
+    assert.throws(() => researchSubmission(initial,initial,custom,choice,""),/未提交/);
+    if (choice!=="replace") assert.throws(() => researchSubmission(initial,corrected,custom,choice,replacement),/未提交/);
+  }
+  assert.throws(() => researchSubmission(initial,{...initial,material:null},custom,"derive",replacement),/未提交/);
+  assert.deepEqual(researchSubmission(initial,book,custom,"",custom),{fields:{researchBibliography:book.metadata}});
+});
+
+test("reject accidentally pasted private material and quoted source text in a replacement summary", () => {
+  for (const copied of [material.text, "公开说明 "+material.text, "The review reports accuracy of 60 to 70 percent."]) {
+    assert.throws(() => researchSubmission(initial,corrected,custom,"replace",copied),/材料原文/);
+  }
+});
+
+
+test("review old and new facet, document and claim quotes even when the quote is removed", () => {
+  const quote="This excerpt is for internal verification only.";
+  const item={ value:"example",quote };
+  for (const field of ["areas","foci","evidenceStages","origin","documentType","clinicalPhase","claims"]) {
+    const pair = field === "claims" ? {...record.claims,object:{text:"A",quote}}
+      : ["areas","foci","evidenceStages"].includes(field) ? [item] : item;
+    const extra = {...initial,structure:JSON.stringify({...record,[field]:pair})};
+    for (const [a,b] of [[extra,corrected],[corrected,extra]]) {
+      assert.throws(()=>researchSubmission(a,b,custom,"replace","公开稿 "+quote.replace(" is ","\n is ")),/材料原文/);
+      assert.equal(researchSubmission(a,b,custom,"replace",replacement).fields.summary,replacement);
+    }
+  }
+});
+
+test("automatically obtained material is compared locally and never added to a request", () => {
+  const source="Original source text unavailable for republication.";
+  const a={...initial,material:null},b={...corrected,material:null};
+  assert.throws(()=>researchSubmission(a,b,custom,"replace",source,source),/材料原文/);
+  assert.deepEqual(researchSubmission(a,b,custom,"replace",replacement,source),{fields:{...changes,summary:replacement}});
 });

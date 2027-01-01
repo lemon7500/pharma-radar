@@ -61,3 +61,63 @@ export function researchChanges(initial: ResearchDraft, draft: ResearchDraft) {
   }
   return fields;
 }
+
+export class SummaryReviewError extends Error {}
+export type SummaryChoice = "" | "keep" | "replace" | "derive";
+
+function changesEvidence(initial: ResearchDraft, draft: ResearchDraft) {
+  return initial.material?.kind !== draft.material?.kind || initial.material?.text !== draft.material?.text;
+}
+
+export function summaryReviewMode(initial: ResearchDraft, draft: ResearchDraft, currentSummary: string) {
+  if (!currentSummary.trim()) return "none";
+  if (changesEvidence(initial, draft)) return "withdraw";
+  if (initial.structure === draft.structure) return "none";
+  try {
+    return canonical(parseStructure(initial.structure)) === canonical(parseStructure(draft.structure)) ? "none" : "review";
+  } catch {
+    // The submit path reports the invalid template before making any request.
+    return "none";
+  }
+}
+
+// Capture the editor's decision and the research correction under one version.
+export function researchSubmission(initial: ResearchDraft, draft: ResearchDraft,
+  currentSummary: string, choice: SummaryChoice, replacement: string, sourceMaterial = "") {
+  const fields: ReturnType<typeof researchChanges> & { summary?: string } = researchChanges(initial, draft);
+  if (!currentSummary.trim()) return { fields };
+  if (replacement.trim() !== currentSummary.trim() && (!fields.research || choice !== "replace")) {
+    throw new SummaryReviewError("还有未提交的概要草稿。请继续更正，或明确放弃草稿。");
+  }
+  if (!fields.research) return { fields };
+  if (choice === "derive") return { fields, clear: ["summary"] };
+  // New source text invalidates prior free-form conclusions. Keep the server's
+  // automatic withdrawal and require a separate review before re-adding one.
+  if (changesEvidence(initial, draft)) {
+    throw new SummaryReviewError("补核材料已改变。请选择撤销人工概要，再根据新材料复核。");
+  }
+  if (choice === "keep") return { fields };
+  if (choice !== "replace") throw new SummaryReviewError("请核对人工概要，选择处理方式后再发布。");
+  const summary = replacement.trim();
+  if (!summary || summary === currentSummary.trim() || summary.length > 2000) {
+    throw new SummaryReviewError("请填写修改后的概要，限 2000 字。如需保留原文，请选择保留。");
+  }
+  // Do not copy an entire private source or a verbatim evidence excerpt into
+  // a public field by mistake. This cannot replace an editor's review.
+  const compact = (s: string) => s.replace(/\s+/gu, " ").trim();
+  const publicText = compact(summary);
+  const copied = (value: string) => !!compact(value) && publicText.includes(compact(value));
+  // parseStructure already restricts the depth, shape and types of all pairs.
+  function includesQuote(node: unknown): boolean {
+    if (!node || typeof node !== "object") return false;
+    if ("quote" in node && typeof node.quote === "string") {
+      return compact(node.quote).length >= 12 && copied(node.quote);
+    }
+    return Object.values(node).some(includesQuote);
+  }
+  if (copied(sourceMaterial) || copied(draft.material?.text ?? "") ||
+      includesQuote(parseStructure(initial.structure)) || includesQuote(fields.research)) {
+    throw new SummaryReviewError("概要包含材料原文或引文，请改写为经核实的公开概述。");
+  }
+  return { fields: { ...fields, summary } };
+}
