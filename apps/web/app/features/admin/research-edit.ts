@@ -63,6 +63,20 @@ export function researchChanges(initial: ResearchDraft, draft: ResearchDraft) {
 }
 
 export class SummaryReviewError extends Error {}
+
+// Match the API's UTF-16 limits. Only the public summary is trimmed before sending.
+export const SUMMARY_LIMIT = 2_000;
+export const MATERIAL_LIMIT = 250_000;
+
+export function confirmsResearchSave(result: unknown, articleId: string) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const ack = result as Record<string, unknown>;
+  return !("error" in ack) && ack.articleId === articleId &&
+    typeof ack.changed === "boolean" && typeof ack.selected === "boolean" && typeof ack.reduced === "boolean" &&
+    (ack.visibility === "public" || ack.visibility === "summary-only" || ack.visibility === "withdrawn") &&
+    (ack.ledger === null || ack.ledger === "upsert" || ack.ledger === "remove");
+}
+
 export type SummaryChoice = "" | "keep" | "replace" | "derive";
 
 function changesEvidence(initial: ResearchDraft, draft: ResearchDraft) {
@@ -85,6 +99,9 @@ export function summaryReviewMode(initial: ResearchDraft, draft: ResearchDraft, 
 export function researchSubmission(initial: ResearchDraft, draft: ResearchDraft,
   currentSummary: string, choice: SummaryChoice, replacement: string, sourceMaterial = "") {
   const fields: ReturnType<typeof researchChanges> & { summary?: string } = researchChanges(initial, draft);
+  if (fields.researchMaterial && draft.material && draft.material.text.length > MATERIAL_LIMIT) {
+    throw new SummaryReviewError("补核材料超过 " + MATERIAL_LIMIT + " 字符，请精简后再发布。");
+  }
   if (!currentSummary.trim()) return { fields };
   if (replacement.trim() !== currentSummary.trim() && (!fields.research || choice !== "replace")) {
     throw new SummaryReviewError("还有未提交的概要草稿。请继续更正，或明确放弃草稿。");
@@ -99,8 +116,11 @@ export function researchSubmission(initial: ResearchDraft, draft: ResearchDraft,
   if (choice === "keep") return { fields };
   if (choice !== "replace") throw new SummaryReviewError("请核对人工概要，选择处理方式后再发布。");
   const summary = replacement.trim();
-  if (!summary || summary === currentSummary.trim() || summary.length > 2000) {
-    throw new SummaryReviewError("请填写修改后的概要，限 2000 字。如需保留原文，请选择保留。");
+  if (summary.length > SUMMARY_LIMIT) {
+    throw new SummaryReviewError("概要超过 " + SUMMARY_LIMIT + " 字符，已保留全文。请精简后再发布。");
+  }
+  if (!summary || summary === currentSummary.trim()) {
+    throw new SummaryReviewError("请填写修改后的概要。如需保留原文，请选择保留。");
   }
   // Do not copy an entire private source or a verbatim evidence excerpt into
   // a public field by mistake. This cannot replace an editor's review.

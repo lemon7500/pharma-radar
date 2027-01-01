@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { researchChanges, researchSubmission, summaryReviewMode, SummaryReviewError, type ResearchDraft } from "../app/features/admin/research-edit.ts";
+import { confirmsResearchSave, researchChanges, researchSubmission, summaryReviewMode, SummaryReviewError, type ResearchDraft } from "../app/features/admin/research-edit.ts";
 
 const metadata = {
   publishedDate: "2026-12-10", doi: null, pmid: null, journal: "Journal",
@@ -203,4 +203,31 @@ test("automatically obtained material is compared locally and never added to a r
   const a={...initial,material:null},b={...corrected,material:null};
   assert.throws(()=>researchSubmission(a,b,custom,"replace",source,source),/材料原文/);
   assert.deepEqual(researchSubmission(a,b,custom,"replace",replacement,source),{fields:{...changes,summary:replacement}});
+});
+
+test("keep meaningful suffixes and apply the API limit to the submitted summary", () => {
+  const submit = (text: string) => researchSubmission(initial, corrected, custom, "replace", text);
+  for (const size of [1999, 2000]) {
+    const text = "研".repeat(size - 4) + "仅限动物";
+    assert.equal(submit(" " + text + " ").fields.summary, text);
+  }
+  assert.throws(() => submit("研".repeat(1997) + "仅限动物"), /概要超过 2000/);
+  assert.throws(() => submit("a".repeat(1999) + "🧪"), /概要超过 2000/);
+  assert.equal(submit("a".repeat(1998) + "🧪").fields.summary?.length, 2000);
+});
+
+test("reject overlong source material even without a manual summary", () => {
+  const submit = (text:string) => researchSubmission(initial, { ...initial, material:{ ...material, text } }, "", "", "");
+  const text = "a".repeat(249996) + "仅限动物";
+  assert.deepEqual(submit(text).fields.researchMaterial, { ...material, text, sources:JSON.parse(material.sources) });
+  assert.throws(() => submit(text + " "), /补核材料超过 250000/);
+});
+
+test("only a publication receipt for this article confirms an edit", () => {
+  const ack = {articleId:"a", changed:true, selected:false, reduced:false, visibility:"public", ledger:null};
+  for (const visibility of ["public","summary-only","withdrawn"]) {
+    assert.equal(confirmsResearchSave({...ack,visibility},"a"),true);
+  }
+  for (const value of [null, {}, [], {...ack,error:"invalid"}, {...ack,changed:null}, {...ack,ledger:true},
+    {...ack,articleId:"b"}, {...ack,visibility:"pending"}]) assert.equal(confirmsResearchSave(value,"a"),false);
 });
