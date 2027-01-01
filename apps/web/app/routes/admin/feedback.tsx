@@ -1,3 +1,4 @@
+import { allowsFeedbackForwarding } from "@aihot/contracts/feedback";
 import { SITE } from "@aihot/industry/site";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Form, redirectDocument, useSearchParams } from "react-router";
@@ -245,8 +246,17 @@ interface NoteDraft {
   erased: boolean;
 }
 
+// A delayed erase response may arrive after the operator has opened the
+// erased record and started a new note. Only discard pre-erasure drafts.
+export function afterFeedbackErase(prev: Map<number, NoteDraft>, id: number) {
+  if (prev.get(id)?.erased !== false) return prev;
+  const next = new Map(prev);
+  next.delete(id);
+  return next;
+}
+
 function FeedbackCard({ f, draft, changeDraft, onConflict, locked, onErase }: {
-  onErase: () => void;
+  onErase: (id: number) => void;
   onConflict: () => void;
   locked: boolean;
   f: Feedback;
@@ -269,23 +279,23 @@ function FeedbackCard({ f, draft, changeDraft, onConflict, locked, onErase }: {
         <span className="num font-medium text-ink-2">#{f.id}</span>
         <Badge tone={TONE[f.status] ?? "muted"}>{FEEDBACK_STATUS[f.status] ?? f.status}</Badge>
         <Time at={f.created_at} />
-        {f.email && <a className="text-accent" href={`mailto:${f.email}`}>{f.email}</a>}
-        {f.page_url && <a className="min-w-0 max-w-[320px] truncate hover:text-accent" href={f.page_url} target="_blank" rel="noreferrer">{f.page_url}</a>}
+        {!f.erased && f.email && <a className="text-accent" href={`mailto:${f.email}`}>{f.email}</a>}
+        {!f.erased && f.page_url && <a className="min-w-0 max-w-[320px] truncate hover:text-accent" href={f.page_url} target="_blank" rel="noreferrer">{f.page_url}</a>}
         {f.from_source > 1 && <Badge tone="info" title="同一来源（IP 与浏览器家族的不可逆标识）">同来源 {f.from_source} 条</Badge>}
         {f.banned && <Badge tone="bad">来源已封禁</Badge>}
         {f.erased && <Badge tone="muted">资料已删除</Badge>}
-        {!f.erased && !f.forwarded_at && f.status === "new" && (
-          <Badge tone="warn" title={f.forward_error && f.forward_error !== "pending" ? `还没有转发到内部飞书群：${f.forward_error}` : "还没有转发到内部飞书群"}>未转发</Badge>
+        {allowsFeedbackForwarding() && !f.erased && !f.forwarded_at && f.forward_error != null && f.status === "new" && (
+          <Badge tone="warn" title="还没有转发到内部飞书群">未转发</Badge>
         )}
       </div>
-      <p className="mt-2.5 whitespace-pre-wrap text-[14px] leading-relaxed text-ink">{f.content}</p>
-      {f.screenshot === "local" && (
+      <p className="mt-2.5 whitespace-pre-wrap text-[14px] leading-relaxed text-ink">{f.erased ? "（已按要求删除）" : f.content}</p>
+      {!f.erased && f.screenshot === "local" && (
         <a href={`${base}/screenshot`} target="_blank" rel="noreferrer" className="mt-2 inline-block max-w-full">
           <img src={`${base}/screenshot`} alt="反馈截图" loading="lazy" className="max-h-48 rounded-control ring-1 ring-line" />
         </a>
       )}
-      {f.screenshot === "feishu" && <p className="mt-2 text-[12.5px] text-ink-4">截图已随反馈转到内部飞书群。</p>}
-      {f.screenshot === "gone" && <p className="mt-2 text-[12.5px] text-ink-4">截图未能转到飞书，已删除。</p>}
+      {!f.erased && f.screenshot === "feishu" && <p className="mt-2 text-[12.5px] text-ink-4">{f.forwarded_at && Number.isFinite(Date.parse(f.forwarded_at)) ? "截图已随反馈转到内部飞书群。" : "截图已上传至飞书，尚未确认消息送达。"}</p>}
+      {!f.erased && f.screenshot === "gone" && <p className="mt-2 text-[12.5px] text-ink-4">这张历史截图目前无法在后台查看。</p>}
       <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-[144px_minmax(0,1fr)_auto] md:items-start">
         <Select
           aria-label={`处理状态 #${f.id}`}
@@ -338,8 +348,7 @@ function FeedbackCard({ f, draft, changeDraft, onConflict, locked, onErase }: {
           try {
             const result = await run("POST", `${base}/erase`, { reason }, { label: "erase", success: "资料已删除", revalidate: false });
             if (result === null) return false;
-            changeDraft(f.id, null);
-            onErase();
+            onErase(f.id);
             return true;
           } finally {
             erasing.current = false;
@@ -353,11 +362,15 @@ function FeedbackCard({ f, draft, changeDraft, onConflict, locked, onErase }: {
 export default function FeedbackAdmin({ loaderData }: Route.ComponentProps) {
   const { data, check, checking, failed, refresh, clearList } = useFeedbackList(loaderData);
   const locked = checking || failed;
-  const onErase = useFeedbackRefresh(refresh, clearList);
+  const notifyErase = useFeedbackRefresh(refresh, clearList);
   const { rows, counts, bans, page } = data;
   // Keep notes in this route only. A background refresh may move a row out of
   // the filter or page. Never reattach its pre-erasure draft to an erased record.
   const [drafts, setDrafts] = useState(() => new Map<number, NoteDraft>());
+  const onErase = useCallback((id: number) => {
+    setDrafts(prev => afterFeedbackErase(prev, id));
+    notifyErase();
+  }, [notifyErase]);
   const changeDraft = useCallback((id: number, draft: NoteDraft | null) => {
     setDrafts(prev => {
       const next = new Map(prev);
@@ -384,7 +397,7 @@ export default function FeedbackAdmin({ loaderData }: Route.ComponentProps) {
   const { run } = useAdminAction();
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   return (
-    <AdminPage title="反馈" subtitle="查看提交者反馈，记录处理进度与回复结果；确认生产环境已修复后再标记解决。">
+    <AdminPage title="反馈" subtitle={allowsFeedbackForwarding() ? "记录处理进度和回复结果，确认线上问题已修复后再标记解决。" : "新反馈仅在本站后台处理。请记录回复结果，确认线上问题已修复后再标记解决。"}>
       <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between [&_a]:min-h-11">
         {!data.deferred && <FilterChips
           param="status"

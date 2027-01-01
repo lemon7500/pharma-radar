@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import sharp from "sharp";
 import { after, test } from "node:test";
+import { SITE } from "@aihot/industry/site";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { forwardFeedbackToFeishu } from "@aihot/backend/notify/feishu";
@@ -17,6 +18,10 @@ import { pendingFeedbackUploadCleanup, reserveFeedback } from "@aihot/backend/op
 import { eraseFeedback, feedbackScreenshot, listFeedback } from "@aihot/backend/admin/feedback";
 
 const T = tag();
+// Exercise the original integration for a legacy industry pack, isolated to this test file.
+const original = { ...SITE };
+Object.assign(SITE, { mcpPrefix: "fixture" });
+Reflect.deleteProperty(SITE, "allowFeedbackForwarding");
 config.dataDir = mkdtempSync(path.join(tmpdir(), "aihot-feedback-"));
 process.env.FEISHU_APP_ID = "test-app";
 process.env.FEISHU_APP_SECRET = "test-secret";
@@ -43,6 +48,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
 }) as typeof fetch;
 
 after(async () => {
+  Object.assign(SITE, original);
   globalThis.fetch = realFetch;
   await closeDb();
 });

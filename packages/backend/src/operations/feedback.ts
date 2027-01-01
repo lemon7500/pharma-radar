@@ -4,7 +4,7 @@ import sharp from "sharp";
 import { config, credential } from "../config.ts";
 import { sql } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
-import { awaitingForward, feishuInternalEnabled, forwardFeedbackToFeishu } from "../notify/feishu.ts";
+import { awaitingForward, feedbackForwardingEnabled, forwardFeedbackToFeishu } from "../notify/feishu.ts";
 import { putDurableFile } from "./durable-files.ts";
 import { cleanupFeedbackUploads, failFeedback, FEEDBACK_MAX_IMAGE_BYTES, finishFeedback, prepareFeedbackUpload, reserveFeedback } from "./feedback-abuse.ts";
 
@@ -127,7 +127,7 @@ export async function submitFeedback(input: FeedbackInput): Promise<{ id: number
  */
 export async function forwardPendingFeedback(): Promise<{ sent: number; failed: number }> {
   await cleanupFeedbackUploads();
-  if (!feishuInternalEnabled()) return { sent: 0, failed: 0 };
+  if (!feedbackForwardingEnabled()) return { sent: 0, failed: 0 };
   const rows = await sql<{ id: number }[]>`
     SELECT id FROM feedback WHERE ${awaitingForward()}
       AND created_at < now() - interval '5 minutes' AND created_at > now() - interval '7 days'
