@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { confirmsResearchSave, researchChanges, researchSubmission, summaryReviewMode, SummaryReviewError, type ResearchDraft } from "../app/features/admin/research-edit.ts";
+import { confirmsResearchSave, hasMaterialEdits, researchChanges, researchSubmission, summaryReviewMode, SummaryReviewError, type ResearchDraft } from "../app/features/admin/research-edit.ts";
 
 const metadata = {
   publishedDate: "2026-12-10", doi: null, pmid: null, journal: "Journal",
@@ -230,4 +230,19 @@ test("only a publication receipt for this article confirms an edit", () => {
   }
   for (const value of [null, {}, [], {...ack,error:"invalid"}, {...ack,changed:null}, {...ack,ledger:true},
     {...ack,articleId:"b"}, {...ack,visibility:"pending"}]) assert.equal(confirmsResearchSave(value,"a"),false);
+});
+
+test("protect unsaved material and unfinished source lists before hiding a new supplement", () => {
+  const empty = { kind:"abstract-supplement" as const, text:"", sources:"[]" };
+  assert.equal(hasMaterialEdits(null,empty),false);
+  assert.equal(hasMaterialEdits(null,{ ...empty, text:"new text" }),true);
+  assert.equal(hasMaterialEdits(null,{ ...empty, sources:"[{" }),true);
+  assert.equal(hasMaterialEdits(null,{ ...empty, kind:"publisher-summary" }),true);
+});
+
+test("distinguish unchanged saved material from clearing or editing the original", () => {
+  assert.equal(hasMaterialEdits(material,{ ...material }),false);
+  assert.equal(hasMaterialEdits(material,{ ...material, text:"" }),true);
+  assert.equal(hasMaterialEdits(material,{ ...material, text:material.text+" " }),true);
+  assert.equal(hasMaterialEdits(material,{ ...material, sources:"[]" }),true);
 });

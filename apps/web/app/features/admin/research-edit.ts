@@ -66,6 +66,13 @@ export class SummaryReviewError extends Error {}
 
 // Match the API's UTF-16 limits. Only the public summary is trimmed before sending.
 export const SUMMARY_LIMIT = 2_000;
+// Compare raw input so an unfinished source list is protected, too.
+export function hasMaterialEdits(original: ResearchDraft["material"], current: NonNullable<ResearchDraft["material"]>) {
+  return current.kind !== (original?.kind ?? "abstract-supplement")
+    || current.text !== (original?.text ?? "")
+    || current.sources !== (original?.sources ?? "[]");
+}
+
 export const MATERIAL_LIMIT = 250_000;
 
 export function confirmsResearchSave(result: unknown, articleId: string) {
