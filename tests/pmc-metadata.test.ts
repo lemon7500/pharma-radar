@@ -2150,7 +2150,11 @@ for (const variant of ["new", "legacy", "missing-history", "duplicate", "no-echo
     } });
     const w = cursor.windows[0]!;
     assert.deepEqual([w.read, w.hitCount, w.recentRecordHashes?.length], [37, 37, 37]);
-    if (variant === "missing-history") w.recentRecordHashes!.shift();
+    if (variant === "missing-history") {
+      cursor.version = 1;
+      delete cursor.recordHistory;
+      w.recentRecordHashes!.shift();
+    }
     const checkpoint = structuredClone(cursor);
     const calls: string[] = [], kept: string[] = [], paths: string[] = [], replays: string[] = [];
     let leaseChecks = 0;
@@ -2241,6 +2245,8 @@ for (const size of [68, 521, 975]) {
       assert.equal(calls, 0);
     }
     // A v1 checkpoint made before the extension still resumes with the known suffix.
+    cursor.version = 1;
+    delete cursor.recordHistory;
     delete w.earlierRecordHashes;
     calls = 0;
     await assert.rejects(fetchEuropePmc(resume, { now, read: pages(67) }), /duplicate window record/);
@@ -2398,3 +2404,106 @@ test("Europe PMC only resumes the first saved window", async () => {
   assert.deepEqual(marks.slice(3), ["*", "second-tail", "*"]);
   assert.deepEqual(end.cursor.windows, []);
 });
+
+for (const legacy of [false, true]) {
+  test("Europe PMC fences pending record history across upgrades, legacy=" + legacy, async () => {
+    const now = Date.parse("2026-12-13T12:00:00Z");
+    const url = config.url + "&format=json&resultType=core&pageSize=15" + (legacy ? "&sort_date=y" : "");
+    const src = { ...listing, config: { ...config, url, authorPaths: ["authorString"], externalIdPath: "id" } };
+    const calls: string[] = [];
+    const read = async (link: string) => {
+      const p = new URL(link).searchParams;
+      const mark = p.get("cursorMark")!;
+      calls.push(mark);
+      const start = mark === "*" ? 0 : Number(mark);
+      const end = Math.min(start + 15, 77);
+      const result = Array.from({ length: end - start }, (_, k) => ({
+        ...index, id: String(80000 + start + k), doi: "10.1234/scan." + (start + k),
+      }));
+      return { ...listingPage(result), hitCount: 77, nextCursorMark: end < 77 ? String(end) : null };
+    };
+    const initial = await fetchEuropePmc(src, { now, read });
+    assert.deepEqual(calls.splice(0), ["*", "15", "30"]);
+    assert.equal(initial.cursor.version, 2);
+    assert.deepEqual(initial.cursor.recordHistory, { format: "epmc-records", read: 45, retained: 45 });
+    const first = initial.cursor.windows[0]!;
+    for (const retained of [0, 2, 45]) {
+      const past = structuredClone(initial.cursor);
+      past.version = 1;
+      delete past.recordHistory;
+      if (retained) past.windows[0]!.recentRecordHashes = first.recentRecordHashes!.slice(-retained);
+      else delete past.windows[0]!.recentRecordHashes;
+      const before = structuredClone(past);
+      const run = (europePmc: unknown) => fetchEuropePmc({ ...src, cursor: { europePmc } }, { now, read });
+      const { cursor } = await run(past);
+      assert.deepEqual(calls.splice(0), ["*", "45", "60"]);
+      assert.deepEqual(past, before);
+      assert.equal(cursor.version, 2);
+      assert.deepEqual(cursor.recordHistory, { format: "epmc-records", read: 75, retained: retained + 30 });
+      const head = cursor.windows[0]!;
+      for (const bad of [
+        { ...cursor, version: 1 }, { ...cursor, version: 3 },
+        { ...cursor, recordHistory: undefined },
+        { ...cursor, recordHistory: { read: 75, retained: retained + 30 } },
+        { ...cursor, recordHistory: { ...cursor.recordHistory, format: "other" } },
+        { ...cursor, recordHistory: { ...cursor.recordHistory, schema: "other" } },
+        { ...cursor, windows: [{ ...head, cursor: 123 }] },
+        { ...cursor, recordHistory: { ...cursor.recordHistory, read: 76 } },
+        { ...cursor, recordHistory: { ...cursor.recordHistory, retained: retained + 31 } }, { ...cursor, windows: [] },
+        { ...cursor, windows: [{ ...head, recentRecordHashes: head.recentRecordHashes!.slice(1) }] },
+      ]) {
+        await assert.rejects(run(bad), /invalid saved progress/);
+        assert.equal(calls.length, 0);
+      }
+      const done = await run(cursor);
+      assert.deepEqual(calls.splice(0), ["*", "75"]);
+      assert.equal(done.cursor.version, 1);
+      assert(!Object.hasOwn(done.cursor, "recordHistory"));
+      assert.deepEqual(done.cursor.windows, []);
+      assert.equal(cursor.version, 2);
+    }
+  });
+
+  test("Europe PMC checks pending windows before treating a key change as a new search, legacy=" + legacy, async () => {
+    const now = Date.parse("2026-12-13T12:00:00Z");
+    const url = config.url + "&format=json&resultType=core&pageSize=15" + (legacy ? "&sort_date=y" : "");
+    const src = { ...listing, config: { ...config, url, authorPaths: ["authorString"], externalIdPath: "id" } };
+    const { cursor } = await fetchEuropePmc(src, { now, read: async link => {
+      const m = new URL(link).searchParams.get("cursorMark")!;
+      const i = m === "*" ? 1 : Number(m);
+      return { ...listingPage([{ ...index, id: String(80800 + i), doi: "10.1234/fence." + i }]),
+        hitCount: 4, nextCursorMark: String(i + 1) };
+    } });
+    const w = cursor.windows[0]!;
+    const before = structuredClone(cursor);
+    assert.equal(cursor.version, 2);
+    const run = (query: string, europePmc: EuropePmcCursor, calls: string[]) =>
+      fetchEuropePmc({ ...src, config: { ...src.config, url: query }, cursor: { europePmc } }, {
+        now, read: async link => { calls.push(link); return listingPage([]); },
+      });
+    const changed = url.replace("drug", "herb");
+    for (const bad of [
+      { ...cursor, queryKey: "x" + cursor.queryKey },
+      { ...cursor, queryKey: w.query },
+      { ...cursor, windows: [{ ...w, query: "x" + w.query }] },
+      { ...cursor, queuedThrough: "2026-12-12" },
+      { ...cursor, windows: [w, { ...w, from: w.to, read: 0, cursor: "*", hitCount: 0, recentRecordHashes: [] }] },
+    ]) {
+      const calls: string[] = [];
+      await assert.rejects(run(changed, bad, calls), /invalid saved progress/);
+      assert.equal(calls.length, 0);
+      await assert.rejects(run(url, bad, calls), /invalid saved progress/);
+      assert.equal(calls.length, 0);
+    }
+    const calls: string[] = [];
+    const next = await run(changed, cursor, calls);
+    assert.equal(calls.length, 1);
+    const p = new URL(calls[0]!).searchParams;
+    assert.equal(p.get("cursorMark"), "*");
+    assert.equal(p.get("query"), europePmcQuery(changed, w.from, w.to));
+    assert.equal(next.cursor.queryKey, europePmcQuery(changed, "DATE_FROM", "DATE_TO"));
+    assert.equal(next.cursor.version, 1);
+    assert.deepEqual(next.cursor.windows, []);
+    assert.deepEqual(cursor, before);
+  });
+}

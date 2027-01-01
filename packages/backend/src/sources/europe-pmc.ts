@@ -19,14 +19,54 @@ const recordLimit = 45; // Three pages. Never infer coverage of the full result 
 const historyLimit = 960;
 const recordHash = (row: Candidate) => createHash("sha256").update("epmc-record\0").update(row.url).digest("hex");
 const cursorHash = (cursor: string) => createHash("sha256").update(cursor).digest("hex");
-export interface EuropePmcCursor { version: 1; queryKey: string; windows: Window[]; queuedThrough: string; }
+export interface EuropePmcCursor {
+  version: 1 | 2; queryKey: string; windows: Window[]; queuedThrough: string;
+  recordHistory?: { format: "epmc-records"; read: number; retained: number };
+}
+
+// An older writer may retain the count but forget identities. Its existing
+// version check must stop it before it can consume a protected checkpoint.
+// A v1 import can be sparse: retained is not a claim of complete coverage.
+function knownFormat(saved: EuropePmcCursor): boolean {
+  if (saved.version === 1) return !Object.hasOwn(saved, "recordHistory");
+  if (saved.version !== 2 || !Array.isArray(saved.windows)) return false;
+  const head = saved.windows[0], history = saved.recordHistory;
+  if (!history || !head || typeof head.cursor !== "string" || !head.cursor.trim()
+    || !Number.isSafeInteger(head.read) || head.read < 1
+    || history.read !== head.read || !Array.isArray(head.recentRecordHashes)
+    || !head.recentRecordHashes.length || !validPosition(head)) return false;
+  return isDeepStrictEqual(history, describeHistory(head));
+}
+
+function describeHistory(head: Window): NonNullable<EuropePmcCursor["recordHistory"]> {
+  return {
+    format: "epmc-records", read: head.read,
+    retained: (head.recentRecordHashes?.length ?? 0) + (head.earlierRecordHashes?.length ?? 0),
+  };
+}
+
+function checkpoint(state: EuropePmcCursor): EuropePmcCursor {
+  const head = state.windows[0];
+  if (head?.recentRecordHashes?.length) {
+    state.version = 2;
+    state.recordHistory = describeHistory(head);
+  } else {
+    state.version = 1;
+    delete state.recordHistory;
+  }
+  return state;
+}
 const day = (time: number) => new Date(time).toISOString().slice(0, 10);
 const validDay = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v)
   && Number.isFinite(Date.parse(v)) && day(Date.parse(v)) === v;
 
+function windowQuery(key: string, from: string, to: string): string {
+  return key.replace(/FIRST_PDATE:\[[^\]]+\]/gi, "FIRST_PDATE:[" + from + " TO " + to + "]");
+}
+
 export function europePmcQuery(url: string, from: string, to: string): string {
   const query = new URL(url).searchParams.get("query") || "";
-  return `${query.replace(/\s*sort_date:[yn]\b/gi, "").replace(/FIRST_PDATE:\[[^\]]+\]/gi, `FIRST_PDATE:[${from} TO ${to}]`)} sort_date:y`;
+  return windowQuery(query.replace(/\s*sort_date:[yn]\b/gi, ""), from, to) + " sort_date:y";
 }
 
 function validHashes(values: unknown, limit: number): boolean {
@@ -50,7 +90,9 @@ function validPosition(w: Window): boolean {
 
 /** Validate the entire saved chain before the newest request. Dropping a damaged
  * window or trusting its query could lose earlier pages even if this run succeeds. */
-function validProgress(saved: EuropePmcCursor, url: string): boolean {
+function validProgress(saved: EuropePmcCursor): boolean {
+  // A dated query can equal a single saved window without being a valid key.
+  if (windowQuery(saved.queryKey, "DATE_FROM", "DATE_TO") !== saved.queryKey) return false;
   if (!Array.isArray(saved.windows) || !validDay(saved.queuedThrough)) return false;
   // Only the head is consumed. Trusting a token on a later window could skip
   // its first pages once it reaches the front, even with a valid query and date.
@@ -58,7 +100,7 @@ function validProgress(saved: EuropePmcCursor, url: string): boolean {
   for (const w of saved.windows) {
     if (!w || !validDay(w.from) || !validDay(w.to) || w.from > w.to
       || (previousEnd !== undefined && (w.from !== previousEnd || w.read !== 0 || w.earlierRecordHashes !== undefined))
-      || w.query !== europePmcQuery(url, w.from, w.to)
+      || w.query !== windowQuery(saved.queryKey, w.from, w.to)
       || typeof w.cursor !== "string" || !w.cursor.trim()
       || !Number.isSafeInteger(w.read) || w.read < 0
       || !Number.isSafeInteger(w.hitCount) || w.hitCount < 0 || !validPosition(w)) return false;
@@ -409,11 +451,12 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   // A changed source query starts a new bounded window instead of applying an old cursor to it.
   // All v1 keys include the sort directive. Unknown formats are not evidence
   // that the user changed the search. Keep the old boundary for inspection.
-  if (saved != null && (saved.version !== 1 || typeof saved.queryKey !== "string" || !saved.queryKey.endsWith(" sort_date:y"))) {
+  if (saved != null && (!knownFormat(saved) || typeof saved.queryKey !== "string" || !saved.queryKey.endsWith(" sort_date:y"))) {
     throw new FetchError("Europe PMC invalid saved progress");
   }
   const resume = saved?.queryKey === queryKey;
-  if (resume && !validProgress(saved, String(source.config.url))) throw new FetchError("Europe PMC invalid saved progress");
+  // Check a protected chain against its own canonical key even if the source changed.
+  if ((resume || saved?.version === 2) && !validProgress(saved)) throw new FetchError("Europe PMC invalid saved progress");
   const state: EuropePmcCursor = resume ? structuredClone(saved) : { version: 1, queryKey, windows: [], queuedThrough: today };
   const makeWindow = (start: string, end: string): Window => ({ from: start, to: end, query: europePmcQuery(String(source.config.url), start, end), cursor: "*", read: 0, hitCount: 0 });
   if (!state.windows.length) {
@@ -722,7 +765,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
   }
   const { accepted, conflicts } = partitionIdentities(candidates, invalidIdentifiers);
   const unique = await consolidatePages(accepted, printed, options.readOwners);
-  return { candidates: unique, cursor: state, detail: {
+  return { candidates: unique, cursor: checkpoint(state), detail: {
     provider: "europe-pmc", pages, ...(requests !== pages ? { requests } : {}), pageSize: 15, read: seen, duplicates: candidates.length - unique.length - conflicts,
     ...(conflicts ? { bibliographyConflicts: conflicts } : {}),
     latestHitCount: latest.hitCount, truncated: state.windows.length > 0,
