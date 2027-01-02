@@ -99,7 +99,7 @@ async function pendingWindow() {
   assert.equal(seed.status, "ok");
   const [prev] = await sql`SELECT cursor, last_ok_at FROM sources WHERE id=${sid}`;
   assert.equal(prev!.cursor.europePmc.windows[0].cursor, "p3");
-  return { sid, id, update, lead, tail, prev: prev! };
+  return { sid, id, paper, update, lead, tail, prev: prev! };
 }
 const listingPage = (result: Record<string, unknown>[]) => ({ hitCount: result.length, resultList: { result } });
 const timedOut = () => new DOMException("do-not-record-test-value", "TimeoutError");
@@ -108,7 +108,7 @@ const timedOut = () => new DOMException("do-not-record-test-value", "TimeoutErro
 // The saved search was unfinished yesterday. Today's independent paper
 // can disappear from the newest page while the old search is unavailable.
 async function olderScan(t: import("node:test").TestContext) {
-  const { sid, id, lead, tail, prev } = await pendingWindow();
+  const { sid, id, paper, lead, tail, prev } = await pendingWindow();
   // The suites share a database. Do not crowd later admin checks out of the first page.
   t.after(async () => { await sql`UPDATE sources SET enabled=false WHERE id=${sid}`; });
   const cursor = structuredClone(prev.cursor);
@@ -119,7 +119,7 @@ async function olderScan(t: import("node:test").TestContext) {
   window.to = cursor.europePmc.queuedThrough = prior;
   await sql`UPDATE sources SET cursor=${sql.json(cursor)} WHERE id=${sid}`;
   const entry = { ...lead, firstPublicationDate: today, electronicPublicationDate: today };
-  return { sid, id, entry, tail, prev, cursor, prior, today };
+  return { sid, id, paper, entry, tail, prev, cursor, prior, today };
 }
 
 for (const mode of ["saved", "start", "legacy", "latest", "boundary", "canonical", "third", "fake"] as const) {
@@ -1763,11 +1763,12 @@ for (const kind of ["shrink-final", "shrink-more", "overrun", "overrun-more", "s
   });
 }
 
-for (const kind of ["first", "last", "after-empty", "after-growth", "late-third"]) {
-  test("Europe PMC rejects previously consumed rows across collections: " + kind, async t => {
-    const { sid, id, cursor, prior, entry, tail } = await olderScan(t);
+for (const kind of ["first", "last", "after-empty", "after-growth", "late-third", "gap-final", "gap-more"]) {
+  test("Europe PMC rejects duplicate or unverifiable rows across collections: " + kind, async t => {
+    const { sid, id, paper, cursor, prior, entry, tail } = await olderScan(t);
     const canonical = { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" };
-    const total = kind === "late-third" ? 7 : 6;
+    const sparse = kind === "gap-final" || kind === "gap-more";
+    const total = kind === "late-third" || kind === "gap-more" ? 7 : 6;
     cursor.europePmc.windows[0].hitCount = total;
     await sql`UPDATE sources SET config=${sql.json(canonical)},cursor=${sql.json(cursor)} WHERE id=${sid}`;
     const first = { ...entry, firstPublicationDate: prior, electronicPublicationDate: prior };
@@ -1789,7 +1790,10 @@ for (const kind of ["first", "last", "after-empty", "after-growth", "late-third"
         if (phase === "seed") return calls === 2 ? reply([first], total, "private-4") : reply([last], total, "private-5");
         if (calls === 2) assert.equal(request.cursorMark, "private-5");
         if (phase === "recover") return calls === 2 ? reply(total === 7 ? [fresh, extra] : [fresh], total) : reply([last], 1);
-        if (kind === "after-empty" && calls === 2) return reply([], total);
+        if ((kind === "after-empty" || sparse) && calls === 2) return reply([], total);
+        // The imported v1 prefix includes paper, but only first and last have saved hashes.
+        if (kind === "gap-final") return reply([{ ...paper, firstPublicationDate: prior }], total);
+        if (kind === "gap-more") return reply([fresh], total, "private-6");
         if (kind === "late-third" && calls === 2) return reply([fresh], total, "private-6");
         const replay = kind === "last" ? { ...last, id: Number(last.id) } : first;
         return kind === "after-growth" ? reply([replay], total + 1, "private-6") : reply([replay], total);
@@ -1801,15 +1805,18 @@ for (const kind of ["first", "last", "after-empty", "after-growth", "late-third"
       assert.deepEqual(await snapshot(id), before);
       if (phase === "seed") {
         assert.deepEqual([result.status, calls, result.created], ["ok", 3, 2]);
+        assert.deepEqual(s.cursor.europePmc.recordHistory, { format: "epmc-records", read: 5, retained: 2 });
         const w = s.cursor.europePmc.windows[0];
         assert.deepEqual([w.read, w.cursor, w.recentRecordHashes.length], [5, "private-5", 2]);
         assert(w.recentRecordHashes.every((h: string) => /^[a-f0-9]{64}$/.test(h)));
         assert(!s.cursor.europePmc.windows[1].recentRecordHashes);
         saved = s;
       } else if (phase === "repeat") {
-        assert.equal(calls, ["late-third", "after-empty"].includes(kind) ? 3 : 2);
+        assert.equal(calls, sparse || ["late-third", "after-empty"].includes(kind) ? 3 : 2);
         assert.deepEqual([result.status, result.created, s.fail_count], ["failed", 0, 1]);
-        assert.equal(result.error, `Europe PMC · 第 ${calls} 次请求（固定窗口）· 同一窗口重复记录，保留原进度`);
+        if (sparse) assert.equal(receipt!.detail.savedEmpty.replay, "requested");
+        const reason = sparse ? "缺少完整的已读记录" : "同一窗口重复记录";
+        assert.equal(result.error, `Europe PMC · 第 ${calls} 次请求（固定窗口）· ${reason}，保留原进度`);
         assert.deepEqual([s.cursor, s.last_ok_at], [saved!.cursor, saved!.last_ok_at]);
         assert.equal((await sql`SELECT id FROM articles WHERE source_id=${sid}`).length, 3);
       } else {
@@ -1819,6 +1826,32 @@ for (const kind of ["first", "last", "after-empty", "after-growth", "late-third"
     }
   });
 }
+
+test("Europe PMC accepts a confirmed replay from a short complete v2 history", async () => {
+  const now = Date.parse("2026-01-09T12:00:00Z");
+  const src = { ...listing, config: { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" } };
+  const record = (n: number) => ({ ...index, id: String(2000 + n), doi: "10.1234/replay." + n,
+    firstPublicationDate: "2026-01-09", electronicPublicationDate: "2026-01-09" });
+  let pages = 0;
+  const seed = await fetchEuropePmc(src, { now, read: async () =>
+    ({ ...listingPage([record(++pages)]), hitCount: 4, nextCursorMark: "page-" + pages }) });
+  assert.deepEqual(seed.cursor.recordHistory, { format: "epmc-records", read: 3, retained: 3 });
+  const replays: string[] = [];
+  let calls = 0;
+  const resumed = await fetchEuropePmc({ ...src, cursor: { initializedAt: "2026-01-09", europePmc: seed.cursor } }, {
+    now: now + 86_400_000, onSavedEmpty: d => { replays.push(d.replay); }, read: async url => {
+      const p = new URL(url).searchParams;
+      const request = { queryString: p.get("query"), cursorMark: p.get("cursorMark"), pageSize: 15, resultType: "core" };
+      assert.equal(request.cursorMark, ++calls === 1 ? "*" : "page-3");
+      return { ...listingPage(calls === 3 ? [record(4)] : []), request, hitCount: calls === 1 ? 0 : 4 };
+    },
+  });
+  assert.equal(calls, 3);
+  assert.deepEqual(replays, ["none", "requested", "rows"]);
+  assert.deepEqual(resumed.candidates.map(row => row.url), ["https://europepmc.org/article/MED/2004"]);
+  assert.deepEqual(resumed.cursor.windows.map(w => [w.from, w.to, w.cursor, w.read]),
+    [["2026-01-09", "2026-01-10", "*", 0]]);
+});
 
 test("Europe PMC bounds history only at commit and rejects invalid checkpoints before fetching", async () => {
   const now = Date.parse("2026-01-09T12:00:00Z");
@@ -2505,5 +2538,100 @@ for (const legacy of [false, true]) {
     assert.equal(next.cursor.version, 1);
     assert.deepEqual(next.cursor.windows, []);
     assert.deepEqual(cursor, before);
+  });
+}
+
+// Imported v1 scan: three old records have no retained identities. A
+// contradictory page must not be counted even on successive retries.
+for (const more of [false, true]) {
+  test("Europe PMC keeps a partial v2 checkpoint over two contradictory replies then resumes " + (more ? "mid-scan" : "on the last row"), async t => {
+    const { sid, id, paper, cursor, prior, entry, tail } = await olderScan(t);
+    const total = more ? 7 : 6;
+    const canonical = { ...config, url: config.url + "&format=json&resultType=core&pageSize=15" };
+    cursor.europePmc.windows[0].hitCount = total;
+    await sql`UPDATE sources SET config=${sql.json(canonical)},cursor=${sql.json(cursor)} WHERE id=${sid}`;
+    const first = { ...entry, firstPublicationDate: prior, electronicPublicationDate: prior };
+    const last = { ...tail, firstPublicationDate: prior, electronicPublicationDate: prior };
+    const make = (n: number) => ({ ...last, id: String(Number(last.id) + n), doi: "10.1234/" + tag() });
+    const target = make(1), end = make(2);
+    const original = await snapshot(id);
+    const readState = async () => (await sql`SELECT cursor,last_ok_at,fail_count,health,last_error,
+      extract(epoch FROM next_fetch_at-last_fetch_at)::int AS wait_s FROM sources WHERE id=${sid}`)[0]!;
+    const count = async () => (await sql`SELECT id,bibliography->>'doi' AS doi FROM articles WHERE source_id=${sid}`);
+    const owned = async () => {
+      const items = await sql`SELECT a.id, a.bibliography->>'doi' AS doi, j.id AS job
+        FROM articles a LEFT JOIN pgboss.job j ON j.data->>'articleId'=a.id
+        WHERE a.source_id=${sid} AND a.id<>${id} ORDER BY a.id,j.id`;
+      return items.map(row => [row.id, row.doi, row.job] as const);
+    };
+    let retained: Awaited<ReturnType<typeof owned>> = [];
+    let resumed: Awaited<ReturnType<typeof owned>> = [];
+    let saved: Awaited<ReturnType<typeof readState>> | undefined;
+    for (const turn of [0, 1, 2, 3, 4]) {
+      const seen: string[] = [];
+      const result = await collectSource(sid, { europePmcRead: async url => {
+        const p = new URL(url).searchParams;
+        const request = { queryString: p.get("query"), cursorMark: p.get("cursorMark"), pageSize: 15, resultType: "core" };
+        const reply = (rows: Record<string, unknown>[], hitCount: number, nextCursorMark: string | null = null) =>
+          ({ ...listingPage(rows), request, hitCount, nextCursorMark });
+        seen.push(request.cursorMark!);
+        assert(seen.length <= 3);
+        if (seen.length === 1) return turn === 0 ? reply([], 0) : reply([turn === 4 ? target : first], 1);
+        if (turn === 0) return seen.length === 2 ? reply([first], total, "fixed-4") : reply([last], total, "fixed-5");
+        if (turn === 4) return reply([target], 1);
+        if (seen.length === 2 || turn < 3 || more) assert.equal(request.queryString, cursor.europePmc.windows[0].query);
+        if (turn < 3) {
+          if (seen.length === 2) return reply([], total);
+          return more ? reply([target], total, "fixed-6") : reply([{ ...paper, firstPublicationDate: prior }], total);
+        }
+        if (seen.length === 2) return reply([target], total, more ? "fixed-6" : null);
+        return more ? reply([end], total) : reply([last], 1);
+      } });
+      const state = await readState();
+      const [receipt] = await sql`SELECT status,new_count,detail,error FROM fetch_runs WHERE source_id=${sid} ORDER BY id DESC LIMIT 1`;
+      assert.deepEqual([receipt!.status, receipt!.new_count], [result.status, result.created]);
+      assert.doesNotMatch(JSON.stringify(receipt), /recentRecord|fixed-|cursorMark|FIRST_PDATE|[a-f0-9]{64}/);
+      assert.deepEqual(await snapshot(id), original);
+      const articles = await count();
+      if (turn === 0) {
+        assert.deepEqual([result.status, result.created, articles.length], ["ok", 2, 3]);
+        assert.deepEqual(state.cursor.europePmc.recordHistory, { format: "epmc-records", read: 5, retained: 2 });
+        retained = await owned();
+        assert.equal(retained.length, 2);
+        assert.deepEqual(retained.map(r => r[1]).sort(), [first.doi, last.doi].sort());
+        assert(retained.every(r => r[2]));
+        saved = state;
+        continue;
+      }
+      if (turn < 3) {
+        assert.deepEqual(seen, ["*", "fixed-5", "fixed-5"]);
+        assert.deepEqual([result.status, result.created, result.revised, articles.length], ["failed", 0, 0, 3]);
+        assert.deepEqual([state.cursor, state.last_ok_at, state.fail_count, state.health, state.wait_s],
+          [saved!.cursor, saved!.last_ok_at, turn, "degraded", 360 * 60]);
+        assert.equal(receipt!.detail.savedEmpty.replay, "requested");
+        assert.deepEqual(await owned(), retained);
+        assert.match(result.error!, /缺少完整的已读记录/);
+        continue;
+      }
+      if (turn === 3) assert.deepEqual(seen, ["*", "fixed-5", more ? "fixed-6" : "*"]);
+      assert.deepEqual([result.status, result.created, result.revised, articles.length],
+        ["ok", turn === 3 ? total - 5 : 0, 0, total - 2]);
+      assert.deepEqual([state.fail_count, state.health, state.last_error, state.wait_s], [0, "ok", null, 180 * 60]);
+      assert(state.last_ok_at > saved!.last_ok_at);
+      if (!more || turn === 4) assert.deepEqual(state.cursor.europePmc.windows, []);
+      else assert.deepEqual(state.cursor.europePmc.windows.map((w: { read: number }) => w.read), [0]);
+      const ids = await owned();
+      assert.equal(ids.length, total - 3);
+      assert.deepEqual(ids.filter(r => r[1] === first.doi || r[1] === last.doi), retained);
+      assert(ids.every(r => r[2]));
+      if (turn === 3) resumed = ids;
+      else assert.deepEqual(ids, resumed);
+      for (const item of more ? [target, end] : [target]) {
+        const matched = articles.filter(row => row.doi === item.doi);
+        assert.equal(matched.length, 1);
+        const restored = await snapshot(matched[0]!.id);
+        assert.deepEqual([restored.bibliography.publishedDate, Number(restored.jobs)], [prior, 1]);
+      }
+    }
   });
 }

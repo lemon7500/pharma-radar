@@ -541,7 +541,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     let page = inspectPage(data, query, cursor);
     if (pages === 1) latestEcho = page.exact && (page.token == null || (!!page.next && page.next.trim() === page.next));
     const prior: Window | undefined = resume ? saved.windows[0] : undefined;
-    let recoveredPage = false;
+    let recoveredPage: SavedEmpty | undefined;
     const canonical = profile !== null;
     // An empty reply reporting fewer records cannot establish coverage of
     // an outstanding position, even if the new total is at or below "read".
@@ -603,12 +603,10 @@ export async function fetchEuropePmc(source: SourceRow, options: {
           if (page.hitCount !== firstTotal) throw new FetchError("Europe PMC inconsistent window count");
           // The additional history may have gaps after a rollback. Do not
           // use it to authorize a contradictory replay.
-          // Keep compatibility for short standard v1 windows only.
           if ((profile === "legacy" || prior.read > recordLimit) && prior.recentRecordHashes?.length !== prior.read) {
             throw new FetchError("Europe PMC incomplete replay history");
           }
-          recoveredPage = true;
-          options.onSavedEmpty?.({ ...diagnostic, replay: "rows" });
+          recoveredPage = diagnostic;
         } else {
           if (page.hitCount !== firstTotal || page.token != null) throw new FetchError("Europe PMC inconsistent replay");
           options.onSavedEmpty?.({ ...diagnostic, replay: "empty-again" });
@@ -693,7 +691,7 @@ export async function fetchEuropePmc(source: SourceRow, options: {
     const ids = trackRecords
       ? mapped.map(row => recordHash(row))
       : undefined;
-    return { next, hitCount, count, ids, badEnd: token != null && !next && !samePosition };
+    return { next, hitCount, count, ids, recoveredPage, badEnd: token != null && !next && !samePosition };
   };
   const byWindow = new Map<Window, Set<string>>();
   const advance = (window: Window, result: Awaited<ReturnType<typeof fetchPage>>) => {
@@ -716,6 +714,14 @@ export async function fetchEuropePmc(source: SourceRow, options: {
       for (const id of result.ids) {
         if (seen.has(id)) throw new FetchError("Europe PMC duplicate window record");
         seen.add(id);
+      }
+      if (result.recoveredPage) {
+        // Even a short v2 scan may lack the prefix imported from v1. Report
+        // known duplicates first, but never count an unverifiable replay.
+        if (state.version === 2 && window.recentRecordHashes?.length !== window.read) {
+          throw new FetchError("Europe PMC incomplete replay history");
+        }
+        options.onSavedEmpty?.({ ...result.recoveredPage, replay: "rows" });
       }
       byWindow.set(window, seen);
       if (result.next) {
