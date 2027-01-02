@@ -1,8 +1,9 @@
 import { useCallback, useRef, useState } from "react";
+import { useRevalidator } from "react-router";
 import type { Bibliography, ResearchProfile } from "@aihot/contracts/research";
 import { FACET_GROUPS, researchBasisLabel, RESEARCH_CLAIMS } from "@aihot/contracts/research";
 import { useAdminAction } from "./action";
-import { confirmsResearchSave, hasMaterialEdits, MATERIAL_LIMIT, SUMMARY_LIMIT, researchSubmission, summaryReviewMode, SummaryReviewError, type ResearchDraft, type SummaryChoice } from "./research-edit";
+import { needsResearchRefresh, confirmsResearchSave, hasMaterialEdits, MATERIAL_LIMIT, SUMMARY_LIMIT, researchSubmission, summaryReviewMode, SummaryReviewError, type ResearchDraft, type SummaryChoice } from "./research-edit";
 import { Badge, Button, Card, Field, Input, Json, ReasonDialog, Textarea } from "./ui";
 type Row = Record<string,any>;
 const emptyBibliography:Bibliography = {doi:null,pmid:null,authors:[],journal:null,publishedDate:null,publicationTypes:[],isPreprint:null};
@@ -21,6 +22,10 @@ export function AdminResearchPanel({ article,publication,override,base }: {artic
   const support = override?.fields?.researchSupport || article.research_support || {};
   const {run,pending} = useAdminAction(); const [open,setOpen] = useState(false); const [retry,setRetry] = useState(false);
   // ReasonDialog resets the audit reason and moves focus when its close handler changes.
+  // The write acknowledgement may arrive before the loader sees the new override.
+  const revalidator = useRevalidator();
+  const [savedFrom, setSavedFrom] = useState<number | null>(null);
+  const needsRefresh = needsResearchRefresh(savedFrom, override?.version);
   const saving = useRef(false);
   const [isSaving, setSaving] = useState(false);
   const edited = useRef(false);
@@ -40,7 +45,7 @@ export function AdminResearchPanel({ article,publication,override,base }: {artic
   const [materialKind,setMaterialKind] = useState<"fulltext"|"abstract-supplement"|"publisher-summary">("abstract-supplement");
   const [materialText,setMaterialText] = useState(""); const [materialSources,setMaterialSources] = useState("[]");
   const edit = () => {
-    if (open || saving.current) return;
+    if (open || saving.current || needsRefresh) return;
     const metadata:Bibliography = { ...emptyBibliography, ...(profile?.bibliography ?? article.bibliography), ...override?.fields?.researchBibliography };
     const structure = JSON.stringify(paired(profile,support),null,2);
     const material = override?.fields?.researchMaterial;
@@ -70,8 +75,14 @@ export function AdminResearchPanel({ article,publication,override,base }: {artic
   const overSummary = review === "review" && choice === "replace" && summaryLength > SUMMARY_LIMIT;
   const overMaterial = useMaterial && materialText.length > MATERIAL_LIMIT;
   const hasDraft = !!initial?.summary && replacement.trim() !== initial.summary;
-  return <div className="mb-5"><Card title="文献与研究结构" right={<div className="flex gap-2"><Button size="sm" onClick={edit}>修正文献与导读</Button><Button size="sm" onClick={() => setRetry(true)}>重试研究整理</Button></div>}>
+  return <div className="mb-5"><Card title="文献与研究结构" right={<div className="flex gap-2"><Button size="sm" onClick={edit} disabled={needsRefresh}>修正文献与导读</Button><Button size="sm" onClick={() => setRetry(true)}>重试研究整理</Button></div>}>
     <div className="mb-3 flex flex-wrap gap-2"><Badge>{profile ? researchBasisLabel(profile) : "待整理"}</Badge><Badge>{profile?.status === "ready" ? "导读已整理" : profile?.status === "insufficient" ? "材料不足，暂停深入导读" : "研究结构待整理"}</Badge>{article.research_retry_at && <Badge tone="warn">等待重试</Badge>}{article.canonical_article_id && <Badge>重复 DOI · 保留旧入口</Badge>}</div>
+    {needsRefresh && <div className="mb-3 flex flex-wrap items-center gap-2 text-[13px]">
+      <p role="status">{revalidator.state === "loading"
+        ? "修改已保存，正在读取最新版本。"
+        : "修改已保存，当前仍显示旧资料。请重新读取后再编辑。"}</p>
+      <Button size="sm" disabled={revalidator.state === "loading"} onClick={() => void revalidator.revalidate()}>重新读取</Button>
+    </div>}
     <p className="mb-3 text-[12px] text-ink-3">处理版本：{article.research_processing_version || "旧版本"} · 材料指纹：{article.research_material_fingerprint?.slice(0,12) || "待记录"}</p><Json value={article.research_validation} label="字段拒收原因（仅后台）" /><Json value={profile} label="公开研究结构" /><Json value={support} label="来源依据（仅后台）" />
     <details className="mt-3 text-[12px]"><summary className="cursor-pointer py-2 text-accent">查看已获取材料</summary><pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap rounded-control bg-bg-sunk p-3 leading-relaxed">{article.title}{"\n\n"}{article.research_material || "没有获取摘要或正文"}</pre></details>
     {override?.fields?.researchMaterial && <details className="mt-3 text-[12px]"><summary className="cursor-pointer py-2 text-accent">查看人工补核材料（仅后台）</summary><pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap rounded-control bg-bg-sunk p-3 leading-relaxed">{override.fields.researchMaterial.text}</pre></details>}
@@ -102,6 +113,7 @@ export function AdminResearchPanel({ article,publication,override,base }: {artic
         onConflict:() => { conflict = true; },
       });
       if (saved !== null) {
+        setSavedFrom(initial.version);
         edited.current = false;
         return true;
       }

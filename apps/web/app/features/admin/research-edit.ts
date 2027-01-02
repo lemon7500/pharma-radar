@@ -148,3 +148,8 @@ export function researchSubmission(initial: ResearchDraft, draft: ResearchDraft,
   }
   return { fields: { ...fields, summary } };
 }
+
+// The override version increments even when the public projection is unchanged.
+export function needsResearchRefresh(savedFrom: number | null, current: unknown) {
+  return savedFrom !== null && !(typeof current === "number" && Number.isSafeInteger(current) && current > savedFrom);
+}

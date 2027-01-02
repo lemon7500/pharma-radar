@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { confirmsResearchSave, hasMaterialEdits, researchChanges, researchSubmission, summaryReviewMode, SummaryReviewError, type ResearchDraft } from "../app/features/admin/research-edit.ts";
+import { needsResearchRefresh, confirmsResearchSave, hasMaterialEdits, researchChanges, researchSubmission, summaryReviewMode, SummaryReviewError, type ResearchDraft } from "../app/features/admin/research-edit.ts";
 
 const metadata = {
   publishedDate: "2026-12-10", doi: null, pmid: null, journal: "Journal",
@@ -245,4 +245,24 @@ test("distinguish unchanged saved material from clearing or editing the original
   assert.equal(hasMaterialEdits(material,{ ...material, text:"" }),true);
   assert.equal(hasMaterialEdits(material,{ ...material, text:material.text+" " }),true);
   assert.equal(hasMaterialEdits(material,{ ...material, sources:"[]" }),true);
+});
+
+test("a first edit does not require a preexisting override", () => {
+  assert.equal(needsResearchRefresh(null, undefined), false);
+  assert.equal(needsResearchRefresh(null, 4), false);
+});
+
+test("a saved research edit requires a newer override before reopening", () => {
+  assert.equal(needsResearchRefresh(0, 0), true);
+  assert.equal(needsResearchRefresh(0, 1), false);
+  assert.equal(needsResearchRefresh(4, 3), true);
+  assert.equal(needsResearchRefresh(4, 4), true);
+  assert.equal(needsResearchRefresh(4, 5), false);
+  assert.equal(needsResearchRefresh(4, 9), false);
+});
+
+test("missing and malformed versions cannot confirm the research refresh", () => {
+  for (const value of [undefined, null, "5", true, 4.2, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(needsResearchRefresh(4, value), true);
+  }
 });
